@@ -143,6 +143,7 @@ pub(super) fn spawn_loaded_placements(
         by_id,
         materials: mat_cache,
         pending_spawns,
+        wmos_changed,
         ..
     } = placements;
 
@@ -534,6 +535,7 @@ pub(super) fn spawn_loaded_placements(
                 }
             };
             p.spawned = true;
+            *wmos_changed |= matches!(p.model, ModelHandle::Wmo(_));
             p.entities = entities;
             p.root_entities = p.entities.len();
             // The model landed; a WMO's just-resolved props join the pending count.
