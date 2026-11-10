@@ -314,12 +314,18 @@ fn simulate_precip(
     );
 
     // The 1 Hz state log, while there is weather or anything left in the pools.
+    //
+    // Behind the level test, not just behind `debug!`: the lines are cheap but what they ASK is
+    // not -- a walk of every drop in both pools, the height cache's whole 17k-cell census, a
+    // terrain query and a 300 yd ray. `debug!` would discard the strings and still pay for all of
+    // it, once a second in every frame it rains on, for every player who will never read them.
     *census_frames += 1;
-    if (weather.effect_density > 0.0
-        || !rain.drops.is_empty()
-        || !snow.drops.is_empty()
-        || rain.pending_len() > 0
-        || snow.pending_len() > 0)
+    if bevy::log::tracing::enabled!(bevy::log::Level::DEBUG)
+        && (weather.effect_density > 0.0
+            || !rain.drops.is_empty()
+            || !snow.drops.is_empty()
+            || rain.pending_len() > 0
+            || snow.pending_len() > 0)
         && time.elapsed_secs().fract() < dt
     {
         debug!(
