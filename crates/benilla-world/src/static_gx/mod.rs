@@ -78,7 +78,7 @@ fn wmo_bias_disabled() -> bool {
 }
 
 /// `WOW_STATIC_GX_WMO=0`: WMO group batches fall back to the entity path; cells are unaffected.
-fn wmo_lane_disabled() -> bool {
+pub(crate) fn wmo_lane_disabled() -> bool {
     static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *OFF.get_or_init(|| matches!(std::env::var("WOW_STATIC_GX_WMO").as_deref(), Ok("0")))
 }

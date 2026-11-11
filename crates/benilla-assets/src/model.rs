@@ -116,17 +116,18 @@ pub struct Stage1 {
 }
 
 /// Bake a [`RenderSubmesh`] to a Bevy-space [`Mesh`]: authored normals, else flat ones.
-fn build_submesh_mesh(sub: &RenderSubmesh, usages: RenderAssetUsages) -> Mesh {
+/// A submesh's vertex positions as its mesh carries them, for the bound of a mesh not yet built.
+pub fn submesh_positions(sub: &RenderSubmesh) -> impl Iterator<Item = Vec3> + '_ {
     // A billboard batch is centred on its bone pivot, so the spawn site turns it in place.
     let center = sub
         .billboard
         .as_ref()
         .map_or(Vec3::ZERO, |b| wow_to_bevy(b.pivot));
-    let positions: Vec<[f32; 3]> = sub
-        .positions
-        .iter()
-        .map(|p| (wow_to_bevy(*p) - center).to_array())
-        .collect();
+    sub.positions.iter().map(move |p| wow_to_bevy(*p) - center)
+}
+
+fn build_submesh_mesh(sub: &RenderSubmesh, usages: RenderAssetUsages) -> Mesh {
+    let positions: Vec<[f32; 3]> = submesh_positions(sub).map(|p| p.to_array()).collect();
     let mut mesh = Mesh::new(PrimitiveTopology::TriangleList, usages);
     mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
     mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, sub.uvs.clone());

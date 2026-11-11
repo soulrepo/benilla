@@ -8,8 +8,10 @@ use std::collections::HashMap;
 use std::time::Instant;
 
 use benilla_assets::{
-    submesh_to_skinned_mesh, submesh_to_static_mesh, M2Model, ModelSubmesh, WmoModel,
+    submesh_positions, submesh_to_skinned_mesh, submesh_to_static_mesh, M2Model, ModelSubmesh,
+    WmoModel,
 };
+use benilla_formats::RenderSubmesh;
 use bevy::asset::AssetId;
 use bevy::camera::primitives::{Aabb, MeshAabb};
 use bevy::prelude::*;
@@ -18,6 +20,11 @@ use bevy::prelude::*;
 pub(crate) const WANT_STATIC: u8 = 1;
 /// Request bit: the skinned twin (rigged lanes only).
 pub(crate) const WANT_SKINNED: u8 = 2;
+/// Request bit: a static slot per submesh, its handle and bound with no mesh behind it. For the
+/// world WMO lane, whose batches the retained pass draws from its own bake: Stormwind's group
+/// forms were 70 MiB of uploaded meshes, of which 1 MiB was ever drawn.
+/// [`ModelForms::fill_static`] puts the mesh behind a slot whose batch draws as an entity.
+pub(crate) const WANT_SLOTS: u8 = 4;
 
 /// Per-frame build budget while live, in submeshes: it bounds the per-mesh fixed cost, so a city
 /// crossing's ~3000 small meshes land in about 0.5 s, inside the 5×5 window's two-tile fog margin.
@@ -25,6 +32,18 @@ const MESH_BUDGET: usize = 96;
 /// Per-frame build budget while live, in vertices, for the huge WMO group batches; a submesh over
 /// it builds alone in its frame.
 const VERT_BUDGET: usize = 16_384;
+/// How many bare slots' vertices cost one of [`VERT_BUDGET`]: a slot only bounds its positions.
+const SLOT_SHARE: usize = 16;
+
+/// What a build reads of a submesh; a test stands the bare geometry in for a loaded batch.
+trait Batch {
+    fn geo(&self) -> &RenderSubmesh;
+}
+impl Batch for ModelSubmesh {
+    fn geo(&self) -> &RenderSubmesh {
+        &self.geometry
+    }
+}
 
 /// A loaded model asset, M2 or WMO, as the forms cache keys it.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -51,6 +70,9 @@ struct Entry {
     /// consumers insert themselves: `calculate_bounds` races a `RENDER_WORLD` mesh, and the
     /// exterior cull fails open without a bound.
     stat: Vec<(Handle<Mesh>, Option<Aabb>)>,
+    /// The static build's cursor: every slot below it holds its mesh. A [`WANT_SLOTS`] build
+    /// leaves it at zero, its handles reserved and bare.
+    meshed: usize,
     /// The skinned twin per submesh, for rigged lanes only; it keeps main-world data because the
     /// mouseover picker skins it on the CPU (`target::hover`).
     skin: Vec<Handle<Mesh>>,
@@ -85,10 +107,25 @@ impl ModelForms {
         e.done & kinds == kinds
     }
 
-    /// The built static forms, or `None` until built.
+    /// The built static forms, or `None` until built; bare where only [`WANT_SLOTS`] was asked.
     pub(crate) fn static_meshes(&self, key: ModelKey) -> Option<&[(Handle<Mesh>, Option<Aabb>)]> {
         let e = self.entries.get(&key)?;
-        (e.done & WANT_STATIC != 0).then_some(e.stat.as_slice())
+        (e.done & WANT_SLOTS != 0).then_some(e.stat.as_slice())
+    }
+
+    /// Put the mesh behind static slot `idx`, which a [`WANT_SLOTS`] build left bare: its batch
+    /// draws as an entity after all. Every instance shares the slot, so the first to ask pays.
+    pub(crate) fn fill_static(
+        &self,
+        key: ModelKey,
+        idx: usize,
+        submeshes: &[ModelSubmesh],
+        meshes: &mut Assets<Mesh>,
+    ) {
+        let slot = self.entries.get(&key).and_then(|e| e.stat.get(idx));
+        if let (Some((slot, _)), Some(sub)) = (slot, submeshes.get(idx)) {
+            fill_slot(slot, &sub.geometry, meshes);
+        }
     }
 
     /// The built skinned twins, or `None` until built.
@@ -230,12 +267,23 @@ impl ModelForms {
     }
 }
 
+/// Store the mesh a bare slot's handle was reserved for; `false` if it is already there.
+fn fill_slot(slot: &Handle<Mesh>, geo: &RenderSubmesh, meshes: &mut Assets<Mesh>) -> bool {
+    if meshes.contains(slot) {
+        return false;
+    }
+    if meshes.insert(slot, submesh_to_static_mesh(geo)).is_err() {
+        warn!("model forms: a static slot outlived its handle, so its batch draws nothing");
+    }
+    true
+}
+
 /// Advance one entry's builds within `budget` submeshes and `vert_budget` vertices; returns the
 /// count.
-fn build_entry(
+fn build_entry<B: Batch>(
     e: &mut Entry,
     kinds: u8,
-    submeshes: &[ModelSubmesh],
+    submeshes: &[B],
     meshes: &mut Assets<Mesh>,
     budget: usize,
     verts: &mut usize,
@@ -243,25 +291,47 @@ fn build_entry(
 ) -> usize {
     let mut built = 0usize;
     if kinds & WANT_STATIC != 0 && e.done & WANT_STATIC == 0 {
-        while e.stat.len() < submeshes.len() {
+        while e.meshed < submeshes.len() {
             if built >= budget || *verts >= vert_budget {
                 return built;
             }
-            let geo = &submeshes[e.stat.len()].geometry;
-            let mesh = submesh_to_static_mesh(geo);
-            let aabb = mesh.compute_aabb();
-            *verts += geo.positions.len();
-            e.stat.push((meshes.add(mesh), aabb));
-            built += 1;
+            let geo = submeshes[e.meshed].geo();
+            let fresh = match e.stat.get(e.meshed) {
+                // A slot built bare fills under the handle its instances already hold.
+                Some((slot, _)) => fill_slot(slot, geo, meshes),
+                None => {
+                    let mesh = submesh_to_static_mesh(geo);
+                    let aabb = mesh.compute_aabb();
+                    e.stat.push((meshes.add(mesh), aabb));
+                    true
+                }
+            };
+            if fresh {
+                *verts += geo.positions.len();
+                built += 1;
+            }
+            e.meshed += 1;
         }
-        e.done |= WANT_STATIC;
+        e.done |= WANT_STATIC | WANT_SLOTS;
+    } else if kinds & WANT_SLOTS != 0 && e.done & WANT_SLOTS == 0 {
+        while e.stat.len() < submeshes.len() {
+            if *verts >= vert_budget {
+                return built;
+            }
+            let geo = submeshes[e.stat.len()].geo();
+            *verts += geo.positions.len() / SLOT_SHARE;
+            // The bound the mesh would report, off the positions the mesh would carry.
+            let aabb = Aabb::enclosing(submesh_positions(geo));
+            e.stat.push((meshes.reserve_handle(), aabb));
+        }
+        e.done |= WANT_SLOTS;
     }
     if kinds & WANT_SKINNED != 0 && e.done & WANT_SKINNED == 0 {
         while e.skin.len() < submeshes.len() {
             if built >= budget || *verts >= vert_budget {
                 return built;
             }
-            let geo = &submeshes[e.skin.len()].geometry;
+            let geo = submeshes[e.skin.len()].geo();
             *verts += geo.positions.len();
             e.skin.push(meshes.add(submesh_to_skinned_mesh(geo)));
             built += 1;
@@ -364,6 +434,85 @@ mod tests {
         forms.ensure_now(key, WANT_STATIC | WANT_SKINNED, &subs, &mut meshes);
         assert_eq!(forms.static_meshes(key).map(<[_]>::len), Some(2));
         assert_eq!(forms.skinned_meshes(key).map(<[_]>::len), Some(2));
+    }
+
+    impl Batch for RenderSubmesh {
+        fn geo(&self) -> &RenderSubmesh {
+            self
+        }
+    }
+
+    fn tris(n: usize) -> Vec<RenderSubmesh> {
+        (0..n)
+            .map(|i| {
+                let x = i as f32 * 3.0;
+                RenderSubmesh {
+                    positions: vec![[x, 0.0, 0.0], [x + 1.0, 0.0, 2.0], [x, 5.0, 0.0]],
+                    normals: vec![[0.0, 0.0, 1.0]; 3],
+                    uvs: vec![[0.0, 0.0]; 3],
+                    indices: vec![0, 1, 2],
+                    ..Default::default()
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_slot_build_stores_no_mesh_and_bounds_what_the_mesh_would() {
+        let mut meshes = Assets::<Mesh>::default();
+        let subs = tris(3);
+        let mut e = Entry::default();
+        let built = build_entry(
+            &mut e,
+            WANT_SLOTS,
+            &subs,
+            &mut meshes,
+            usize::MAX,
+            &mut 0,
+            usize::MAX,
+        );
+        assert_eq!((built, meshes.len(), e.stat.len()), (0, 0, 3));
+        assert_eq!(e.done, WANT_SLOTS, "a bare slot is not a static form");
+        for ((_, aabb), sub) in e.stat.iter().zip(&subs) {
+            assert!(aabb.is_some());
+            assert_eq!(*aabb, submesh_to_static_mesh(sub).compute_aabb());
+        }
+    }
+
+    #[test]
+    fn a_filled_slot_keeps_the_handle_its_instances_hold() {
+        let mut meshes = Assets::<Mesh>::default();
+        let subs = tris(3);
+        let mut e = Entry::default();
+        build_entry(
+            &mut e,
+            WANT_SLOTS,
+            &subs,
+            &mut meshes,
+            usize::MAX,
+            &mut 0,
+            usize::MAX,
+        );
+        let held: Vec<_> = e.stat.iter().map(|(h, _)| h.id()).collect();
+        assert!(fill_slot(&e.stat[1].0, &subs[1], &mut meshes));
+        assert!(!fill_slot(&e.stat[1].0, &subs[1], &mut meshes), "once");
+        assert!(meshes.contains(held[1]) && meshes.len() == 1);
+
+        // A lane that draws every batch asks for the lot: the bare slots fill, paced, in place.
+        let want = WANT_STATIC | WANT_SLOTS;
+        assert_eq!(
+            build_entry(&mut e, want, &subs, &mut meshes, 1, &mut 0, VERT_BUDGET),
+            1
+        );
+        assert_eq!(e.done, WANT_SLOTS, "one short of a static form");
+        assert_eq!(
+            build_entry(&mut e, want, &subs, &mut meshes, 1, &mut 0, VERT_BUDGET),
+            1
+        );
+        assert_eq!((e.done, meshes.len()), (want, 3));
+        let now: Vec<_> = e.stat.iter().map(|(h, _)| h.id()).collect();
+        assert_eq!(held, now);
+        assert!(held.iter().all(|&id| meshes.contains(id)));
     }
 
     /// The measured Stormwind crossing burst, ~3200 meshes, lands inside the fog margin at 60 Hz.
