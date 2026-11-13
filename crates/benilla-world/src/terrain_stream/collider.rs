@@ -466,6 +466,68 @@ mod tests {
         assert!(impassable_wall_data(&chunks).is_none());
     }
 
+    /// On the shipped terrain round Ironforge: the sight-line ray answers exactly as `ray_body`'s
+    /// `is_some()` over thousands of camera-to-unit spans across the mountain.
+    #[test]
+    fn the_sight_line_ray_matches_ray_body_on_dun_morogh() {
+        let data = benilla_formats::wow_data_or_skip!();
+        let mut chain = benilla_formats::open_chain(&data).expect("open chain");
+        let tiles: Vec<benilla_formats::TileMesh> = [(33, 40), (33, 41), (34, 40), (34, 41)]
+            .into_iter()
+            .filter_map(|(tx, ty)| {
+                benilla_formats::load_tile_mesh(&mut chain, "Azeroth", tx, ty).ok()
+            })
+            .collect();
+        assert!(!tiles.is_empty(), "Dun Morogh tiles");
+        let mut app = App::new();
+        app.init_resource::<crate::collision::MoverTraceExclusions>();
+        app.add_plugins((
+            MinimalPlugins,
+            bevy::transform::TransformPlugin,
+            bevy::asset::AssetPlugin::default(),
+            bevy::scene::ScenePlugin,
+            avian3d::prelude::PhysicsPlugins::new(bevy::app::PostUpdate),
+        ));
+        app.init_asset::<Mesh>();
+        let mut grounds = Vec::new();
+        for t in &tiles {
+            if let Some((v, i)) = terrain_collider_data(&t.chunks) {
+                grounds.extend(v.iter().step_by(37).copied());
+                app.world_mut().spawn((
+                    RigidBody::Static,
+                    Collider::trimesh(v, i),
+                    Transform::default(),
+                ));
+            }
+        }
+        app.update();
+        let (checked, hits, bad) = app
+            .world_mut()
+            .run_system_once(move |world: crate::collision::WorldCollision| {
+                let (mut checked, mut hits, mut bad) = (0usize, 0usize, 0usize);
+                for k in 0..grounds.len().min(4000) {
+                    let a = grounds[k] + Vec3::Y * (2.0 + (k % 13) as f32 * 2.0);
+                    let b = grounds[(k + 1 + (k * 7) % 61) % grounds.len()] + Vec3::Y * 1.0;
+                    let span = b - a;
+                    if span.length() > 120.0 {
+                        continue;
+                    }
+                    let Ok(dir) = Dir3::new(span) else { continue };
+                    let full = world.ray_body(a, dir, span.length()).is_some();
+                    checked += 1;
+                    hits += usize::from(full);
+                    bad += usize::from(full != world.ray_body_blocked(a, dir, span.length()));
+                }
+                (checked, hits, bad)
+            })
+            .unwrap();
+        assert!(
+            checked > 500 && hits > 50,
+            "checked {checked}, blocked {hits}"
+        );
+        assert_eq!(bad, 0, "{bad} of {checked} sight lines disagree");
+    }
+
     /// On the shipped data, through the real cast: a body walking east from the pin stops at the
     /// flagged chunk's boundary 1.46 yd away, as 1.12.1 stops it, and walks through without walls.
     #[test]

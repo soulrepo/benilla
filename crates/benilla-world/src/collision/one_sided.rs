@@ -26,7 +26,7 @@ use avian3d::character_controller::move_and_slide::{
     MoveAndSlide, MoveAndSlideConfig, MoveAndSlideHitData, MoveAndSlideHitResponse,
     MoveAndSlideOutput, MoveHitData,
 };
-use avian3d::parry::bounding_volume::Aabb as ParryAabb;
+use avian3d::parry::bounding_volume::{Aabb as ParryAabb, BoundingVolume};
 use avian3d::parry::math::Pose3;
 use avian3d::parry::query::{
     cast_shapes, contact, Ray, RayCast, ShapeCastOptions, ShapeCastStatus,
@@ -296,6 +296,93 @@ pub(crate) fn cast_ray(
         }
     }
     best
+}
+
+/// Slack on a tree node's box for [`cast_ray_blocked`]'s ray-vs-box prune, in local yards: far
+/// above the float error of a slab test at tile scale, so a node holding a triangle the exact ray
+/// test would hit is never pruned.
+const RAY_PRUNE_SLACK: f32 = 0.05;
+
+/// Whether `origin + t·dir`, `t ∈ [0, max]`, can meet the box `[mins, maxs]` grown by
+/// [`RAY_PRUNE_SLACK`]; a slab test, conservative by the slack.
+fn ray_may_meet(origin: Vec3, dir: Vec3, max: f32, mins: Vec3, maxs: Vec3) -> bool {
+    let (mins, maxs) = (mins - RAY_PRUNE_SLACK, maxs + RAY_PRUNE_SLACK);
+    let (mut lo, mut hi) = (0.0f32, max);
+    for axis in 0..3 {
+        let (o, d) = (origin[axis], dir[axis]);
+        if d == 0.0 {
+            if o < mins[axis] || o > maxs[axis] {
+                return false;
+            }
+            continue;
+        }
+        let (t1, t2) = ((mins[axis] - o) / d, (maxs[axis] - o) / d);
+        lo = lo.max(t1.min(t2));
+        hi = hi.min(t1.max(t2));
+        if lo > hi {
+            return false;
+        }
+    }
+    true
+}
+
+/// [`cast_ray`]'s `is_some()`, answered without the nearest hit: the same broadphase, the same
+/// candidate boxes, facing gate and triangle test, but a trimesh's tree is walked along the ray
+/// rather than over the whole swept box, and the walk stops at the first hit. A sight line asks
+/// only "is anything in the way", and a long diagonal one's swept box covers most of a city.
+pub(crate) fn cast_ray_blocked(
+    ms: &MoveAndSlide<'_, '_>,
+    origin: Vec3,
+    dir: Dir3,
+    max_distance: f32,
+    filter: &SpatialQueryFilter,
+) -> bool {
+    let end = origin + *dir * max_distance;
+    let swept = ColliderAabb {
+        min: origin.min(end),
+        max: origin.max(end),
+    };
+    for entity in ms.spatial_query.aabb_intersections_with_aabb(swept) {
+        let Ok((collider, pos, rot, layers)) = ms.colliders.get(entity) else {
+            continue;
+        };
+        if !filter.test(entity, layers.copied().unwrap_or_default()) {
+            continue;
+        }
+        let inv_rot = rot.0.inverse();
+        let local_ray = Ray::new(inv_rot * (origin - pos.0), inv_rot * *dir);
+        if let Some(trimesh) = collider.shape_scaled().as_trimesh() {
+            // The swept-box test of `cast_ray` stays, so the candidates are a subset of its own;
+            // the slab prune only drops nodes no ray point reaches.
+            let local_swept = aabb_to_local(swept, pos.0, inv_rot);
+            let (o, d) = (local_ray.origin, local_ray.dir);
+            for tri_id in trimesh.bvh().leaves(|node| {
+                node.aabb().intersects(&local_swept)
+                    && ray_may_meet(o, d, max_distance, node.mins(), node.maxs())
+            }) {
+                let tri = trimesh.triangle(tri_id);
+                let Some(n) = tri.normal() else {
+                    continue;
+                };
+                if n.dot(local_ray.dir) > FACING_EPS {
+                    continue;
+                }
+                if tri
+                    .cast_local_ray_and_get_normal(&local_ray, max_distance, true)
+                    .is_some_and(|hit| hit.time_of_impact < max_distance)
+                {
+                    return true;
+                }
+            }
+        } else if collider
+            .shape_scaled()
+            .cast_local_ray_and_get_normal(&local_ray, max_distance, true)
+            .is_some_and(|hit| hit.time_of_impact < max_distance)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// One-sided [`MoveAndSlide::move_and_slide`]: avian's sweep, plane collection and velocity
@@ -859,6 +946,123 @@ mod tests {
 
     fn capsule() -> Collider {
         Collider::capsule(0.4, 1.0)
+    }
+
+    /// A tiny deterministic generator, so a failing ray reproduces.
+    struct Lcg(u64);
+    impl Lcg {
+        fn unit(&mut self) -> f32 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((self.0 >> 40) as f32) / ((1u64 << 24) as f32)
+        }
+        fn range(&mut self, lo: f32, hi: f32) -> f32 {
+            lo + (hi - lo) * self.unit()
+        }
+    }
+
+    /// `cast_ray_blocked` is `cast_ray(..).is_some()`: on a rumpled, rotated, offset heightfield,
+    /// over random rays, axis-aligned rays (a zero direction component) and rays aimed exactly at
+    /// vertices and edge midpoints, where a grazing hit would expose an over-eager prune.
+    #[test]
+    fn the_blocked_ray_answers_as_the_nearest_hit_search_does() {
+        let mut rng = Lcg(0x5eed);
+        let n = 24usize;
+        let mut verts = Vec::new();
+        for i in 0..=n {
+            for j in 0..=n {
+                verts.push(Vec3::new(
+                    i as f32 * 2.0,
+                    rng.range(-3.0, 3.0),
+                    j as f32 * 2.0,
+                ));
+            }
+        }
+        let mut tris = Vec::new();
+        let at = |i: usize, j: usize| (i * (n + 1) + j) as u32;
+        for i in 0..n {
+            for j in 0..n {
+                tris.push([at(i, j), at(i, j + 1), at(i + 1, j)]);
+                tris.push([at(i + 1, j), at(i, j + 1), at(i + 1, j + 1)]);
+            }
+        }
+        let mut app = App::new();
+        app.add_plugins((
+            MinimalPlugins,
+            bevy::transform::TransformPlugin,
+            bevy::asset::AssetPlugin::default(),
+            bevy::scene::ScenePlugin,
+            PhysicsPlugins::new(bevy::app::PostUpdate),
+        ));
+        app.init_asset::<Mesh>();
+        app.world_mut().spawn((
+            RigidBody::Static,
+            Collider::trimesh(verts.clone(), tris),
+            Transform::from_xyz(-20.0, 4.0, 7.0).with_rotation(Quat::from_rotation_y(0.7)),
+        ));
+        app.finish();
+        app.cleanup();
+        app.update();
+        let place = Transform::from_xyz(-20.0, 4.0, 7.0).with_rotation(Quat::from_rotation_y(0.7));
+        let mut rays: Vec<(Vec3, Vec3)> = Vec::new();
+        for _ in 0..6000 {
+            let o = Vec3::new(
+                rng.range(-40.0, 40.0),
+                rng.range(-6.0, 14.0),
+                rng.range(-30.0, 60.0),
+            );
+            let t = Vec3::new(
+                rng.range(-40.0, 40.0),
+                rng.range(-6.0, 10.0),
+                rng.range(-30.0, 60.0),
+            );
+            rays.push((o, t));
+        }
+        for k in 0..1500 {
+            let v = place.transform_point(verts[k * 7 % verts.len()]);
+            let w = place.transform_point(verts[(k * 7 + 1) % verts.len()]);
+            let o = Vec3::new(
+                rng.range(-40.0, 40.0),
+                rng.range(2.0, 14.0),
+                rng.range(-30.0, 60.0),
+            );
+            rays.push((o, v));
+            rays.push((o, (v + w) * 0.5));
+            // Straight down and straight along an axis: direction components exactly zero.
+            rays.push((v + Vec3::Y * 10.0, v - Vec3::Y * 10.0));
+            rays.push((v - Vec3::X * 30.0, v + Vec3::X * 30.0));
+        }
+        let rays2 = rays.clone();
+        let (hits, disagree) = app
+            .world_mut()
+            .run_system_once(move |ms: MoveAndSlide| {
+                let filter = SpatialQueryFilter::default();
+                let (mut hits, mut disagree) = (0usize, Vec::new());
+                for &(o, t) in &rays2 {
+                    let Ok(dir) = Dir3::new(t - o) else { continue };
+                    let reach = (t - o).length();
+                    let full = cast_ray(&ms, o, dir, reach, &filter).is_some();
+                    let blocked = cast_ray_blocked(&ms, o, dir, reach, &filter);
+                    hits += usize::from(full);
+                    if full != blocked {
+                        disagree.push((o, t, full));
+                    }
+                }
+                (hits, disagree)
+            })
+            .unwrap();
+        assert!(
+            hits > 1000 && hits < rays.len() - 1000,
+            "a mix of hits and misses: {hits}"
+        );
+        assert!(
+            disagree.is_empty(),
+            "{} disagreements, first {:?}",
+            disagree.len(),
+            disagree[0]
+        );
     }
 
     fn world_with_mesh(verts: Vec<Vec3>, tris: Vec<[u32; 3]>) -> App {
