@@ -435,11 +435,24 @@ pub fn indoor_verdict_at<'a, K: Copy>(
     anchor_world: Vec3,
     attach: LightAttach,
 ) -> (IndoorVerdict, Option<(K, usize)>) {
-    let probe_world = anchor_world + Vec3::Y * POSITION_PROBE_LIFT;
     let instances: Vec<(K, &WmoPortalInstance)> = instances.into_iter().collect();
+    indoor_verdict_at_slice(wmos, &instances, streamer, adt_tiles, anchor_world, attach)
+}
+
+/// [`indoor_verdict_at`] over a pre-collected placement slice, avoiding per-anchor `Vec`
+/// allocations and enabling parallel batch queries across moving anchors.
+pub fn indoor_verdict_at_slice<'a, K: Copy>(
+    wmos: &Assets<WmoModel>,
+    instances: &[(K, &'a WmoPortalInstance)],
+    streamer: &TerrainStreamer,
+    adt_tiles: &Assets<AdtTile>,
+    anchor_world: Vec3,
+    attach: LightAttach,
+) -> (IndoorVerdict, Option<(K, usize)>) {
+    let probe_world = anchor_world + Vec3::Y * POSITION_PROBE_LIFT;
     let Some((claim, model, inst, probe_local, key)) = nearest_claim(
         wmos,
-        &instances,
+        instances,
         streamer,
         adt_tiles,
         probe_world,

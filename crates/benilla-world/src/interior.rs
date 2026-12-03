@@ -22,7 +22,7 @@ use crate::model_fade::{PendingAppearFade, RenderFade};
 use crate::terrain_stream::{
     fold_interior_probe, interior_light_up, PropLobeLight, TerrainStreamer,
 };
-use crate::wmo_portal::{indoor_verdict_at, IndoorVerdict, WmoPortalInstance};
+use crate::wmo_portal::{indoor_verdict_at_slice, IndoorVerdict, WmoPortalInstance};
 use benilla_assets::materials::WowModelMaterial;
 
 /// Squared distance (yd²) before a re-test: an epsilon, since the reference re-runs a unit's
@@ -346,11 +346,25 @@ pub fn classify_entity_interior(
     // (`FadeMaterials::material_for`), so the two writers never fight.
     mut parts: PartWrite,
 ) {
-    let _t0 = std::time::Instant::now();
+    // `WOW_INTERIOR_COST=1`: anchors visited and resolved, parts written, and the cost per frame.
+    static COST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let cost_on = *COST.get_or_init(|| std::env::var_os("WOW_INTERIOR_COST").is_some());
+    let t0 = cost_on.then(std::time::Instant::now);
     let (mut n_anchors, mut n_resolved, mut n_written) = (0usize, 0usize, 0usize);
     // Anchors with no part to ask, the tripwire for a fade lockout creeping back.
     let mut n_fade_blocked = 0usize;
     let mut resolve_us = 0.0f32;
+    struct PendingAnchor {
+        anchor: Entity,
+        pos: Vec3,
+        anchor_t: GlobalTransform,
+        attach: crate::wmo_portal::LightAttach,
+        attach_at: Vec3,
+        bake: Option<Vec3>,
+        seated: Option<u16>,
+        had_state: bool,
+    }
+    let mut pending: Vec<PendingAnchor> = Vec::new();
     for (
         anchor,
         anchor_t,
@@ -429,98 +443,164 @@ pub fn classify_entity_interior(
             }
         };
         let seated = seats.get(anchor).ok().map(|s| s.0);
-        n_resolved += 1;
-        let _r = std::time::Instant::now();
         let (attach, attach_at) = attach_anchor(containment, bake_center, anchor_t);
-        let (law, room) = resolve_anchor_law(
-            &mut commands,
-            &mut probes,
-            &wmos,
-            &instances,
-            &streamer,
-            &adt_tiles,
-            &lighting,
-            &mut nodes,
+        pending.push(PendingAnchor {
             anchor,
-            anchor_t,
+            pos,
+            anchor_t: *anchor_t,
             attach,
             attach_at,
             bake,
             seated,
-        );
-        resolve_us += _r.elapsed().as_secs_f32() * 1e6;
-        let fog = anchor_room_fogged(room, &instances);
-        let kind_bake = bake.is_some();
-        let changed = match state.as_deref_mut() {
-            Some(state) => {
-                let changed = state.law != law || state.fog != fog;
-                state.law = law;
-                state.room = room;
-                state.fog = fog;
-                state.last_pos = pos;
-                state.generation = residency.generation;
-                state.kind_bake = kind_bake;
-                changed
+            had_state,
+        });
+    }
+    if !pending.is_empty() {
+        n_resolved = pending.len();
+        let t_resolve = cost_on.then(std::time::Instant::now);
+        // Collect WMO placements once for the entire batch instead of once per anchor.
+        let inst_slice: Vec<(Entity, &WmoPortalInstance)> = instances.iter().collect();
+        let verdicts: Vec<(IndoorVerdict, Option<(Entity, usize)>)> = if pending.len() >= 4 {
+            let pool = bevy::tasks::ComputeTaskPool::get();
+            let chunks = pool.thread_num().max(1).min(pending.len());
+            let chunk_size = pending.len().div_ceil(chunks);
+            let wmos_ref = &*wmos;
+            let inst_ref = &inst_slice[..];
+            let streamer_ref = &*streamer;
+            let adt_ref = &*adt_tiles;
+            let mut out = Vec::with_capacity(pending.len());
+            let results = pool.scope(|s| {
+                for chunk in pending.chunks(chunk_size) {
+                    s.spawn(async move {
+                        let mut local = Vec::with_capacity(chunk.len());
+                        for p in chunk {
+                            local.push(indoor_verdict_at_slice(
+                                wmos_ref,
+                                inst_ref,
+                                streamer_ref,
+                                adt_ref,
+                                p.attach_at,
+                                p.attach,
+                            ));
+                        }
+                        local
+                    });
+                }
+            });
+            for local in results {
+                out.extend(local);
             }
-            None => {
-                // `try_insert`: the anchor may carry a same-frame despawn already queued.
-                commands.entity(anchor).try_insert(InteriorAnchor {
-                    law,
-                    room,
-                    fog,
-                    last_pos: pos,
-                    generation: residency.generation,
-                    kind_bake,
-                });
-                true
-            }
+            out
+        } else {
+            pending
+                .iter()
+                .map(|p| {
+                    indoor_verdict_at_slice(
+                        &wmos,
+                        &inst_slice,
+                        &streamer,
+                        &adt_tiles,
+                        p.attach_at,
+                        p.attach,
+                    )
+                })
+                .collect()
         };
-        // Write parts only on a change, so a unit moving mid-room does not churn extraction.
-        if !changed {
-            continue;
+        if let Some(t) = t_resolve {
+            resolve_us = t.elapsed().as_secs_f32() * 1e6;
         }
-        // `WOW_INTERIOR_LOG=1` prints interior verdicts and flips out of them, with the attach and
-        // the point it probed; `=all` adds the first-resolve exteriors.
         static LOG: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
         let log = LOG.get_or_init(|| std::env::var("WOW_INTERIOR_LOG").ok());
-        if log.is_some()
-            && (law != AppliedLaw::Exterior || had_state || log.as_deref() == Some("all"))
-        {
-            // The part and emitter counts show what joined: compare the model's batch count
-            // (`benilla-extract m2batch <model>`).
-            let room = match room {
-                Some(r) => format!(
-                    " room g{} of {:?} · fog {}",
-                    r.group,
-                    r.instance,
-                    if fog { "INTERIOR" } else { "scene (off-chain)" }
-                ),
-                None => String::new(),
-            };
-            eprintln!(
-                "[interior] t {:.2} anchor {anchor:?} ({} parts, {} emitters) at \
-                 ({:.1}, {:.1}, {:.1}) {} probe ({:.1}, {:.1}, {:.1}) -> {}{room}",
-                time.elapsed_secs(),
-                lit_parts.map_or(0, |p| p.len()),
-                lit_emitters.map_or(0, |e| e.len()),
-                pos.x,
-                pos.y,
-                pos.z,
-                match attach {
-                    crate::wmo_portal::LightAttach::Containment => "containment",
-                    crate::wmo_portal::LightAttach::DownRay => "down-ray",
-                },
-                attach_at.x,
-                attach_at.y,
-                attach_at.z,
-                match law {
-                    AppliedLaw::Exterior => "exterior".to_string(),
-                    AppliedLaw::Matte => "INTERIOR matte".to_string(),
-                    AppliedLaw::Bake(s) => format!("INTERIOR bake slot {s}"),
-                }
+        for (p, (verdict, claimed)) in pending.into_iter().zip(verdicts) {
+            let (law, room) = apply_anchor_verdict(
+                &mut commands,
+                &mut probes,
+                &lighting,
+                &mut nodes,
+                p.anchor,
+                &p.anchor_t,
+                p.bake,
+                p.seated,
+                verdict,
+                claimed,
             );
+            let fog = anchor_room_fogged(room, &instances);
+            let kind_bake = p.bake.is_some();
+            let Ok((_, _, lit_parts, mut state, _, _, lit_emitters, ..)) =
+                anchors.get_mut(p.anchor)
+            else {
+                continue;
+            };
+            let changed = match state.as_deref_mut() {
+                Some(state) => {
+                    let changed = state.law != law || state.fog != fog;
+                    state.law = law;
+                    state.room = room;
+                    state.fog = fog;
+                    state.last_pos = p.pos;
+                    state.generation = residency.generation;
+                    state.kind_bake = kind_bake;
+                    changed
+                }
+                None => {
+                    // `try_insert`: the anchor may carry a same-frame despawn already queued.
+                    commands.entity(p.anchor).try_insert(InteriorAnchor {
+                        law,
+                        room,
+                        fog,
+                        last_pos: p.pos,
+                        generation: residency.generation,
+                        kind_bake,
+                    });
+                    true
+                }
+            };
+            // Write parts only on a change, so a unit moving mid-room does not churn extraction.
+            if !changed {
+                continue;
+            }
+            // `WOW_INTERIOR_LOG=1` prints interior verdicts and flips out of them, with the attach
+            // and the point it probed; `=all` adds the first-resolve exteriors.
+            if log.is_some()
+                && (law != AppliedLaw::Exterior || p.had_state || log.as_deref() == Some("all"))
+            {
+                // The part and emitter counts show what joined: compare the model's batch count
+                // (`benilla-extract m2batch <model>`).
+                let room = match room {
+                    Some(r) => format!(
+                        " room g{} of {:?} · fog {}",
+                        r.group,
+                        r.instance,
+                        if fog { "INTERIOR" } else { "scene (off-chain)" }
+                    ),
+                    None => String::new(),
+                };
+                eprintln!(
+                    "[interior] t {:.2} anchor {:?} ({} parts, {} emitters) at \
+                     ({:.1}, {:.1}, {:.1}) {} probe ({:.1}, {:.1}, {:.1}) -> {}{room}",
+                    time.elapsed_secs(),
+                    p.anchor,
+                    lit_parts.map_or(0, |lp| lp.len()),
+                    lit_emitters.map_or(0, |le| le.len()),
+                    p.pos.x,
+                    p.pos.y,
+                    p.pos.z,
+                    match p.attach {
+                        crate::wmo_portal::LightAttach::Containment => "containment",
+                        crate::wmo_portal::LightAttach::DownRay => "down-ray",
+                    },
+                    p.attach_at.x,
+                    p.attach_at.y,
+                    p.attach_at.z,
+                    match law {
+                        AppliedLaw::Exterior => "exterior".to_string(),
+                        AppliedLaw::Matte => "INTERIOR matte".to_string(),
+                        AppliedLaw::Bake(s) => format!("INTERIOR bake slot {s}"),
+                    }
+                );
+            }
+            n_written += write_anchor_parts(law, fog, lit_parts, &mut parts);
         }
-        n_written += write_anchor_parts(law, fog, lit_parts, &mut parts);
     }
     // Drain the queue past each part's change gate: a transient writer (a fade, the zoom
     // feather) may have overwritten its material or tag while `applied` stayed current.
@@ -553,9 +633,7 @@ pub fn classify_entity_interior(
             fade,
         ));
     }
-    // `WOW_INTERIOR_COST=1`: anchors visited and resolved, parts written, and the cost per frame.
-    static COST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *COST.get_or_init(|| std::env::var_os("WOW_INTERIOR_COST").is_some()) {
+    if cost_on {
         // `WOW_COLUMN_COST=1` adds this lane's column-grid queries; `spanning` (oversized floor
         // slabs tested on every query) should read near zero.
         let column = if benilla_assets::column_grid::column_cost_enabled() {
@@ -576,7 +654,7 @@ pub fn classify_entity_interior(
         eprintln!(
             "[interior-cost] anchors={n_anchors} resolved={n_resolved} fade_blocked={n_fade_blocked} parts_written={n_written} resolve_ms={:.2} total_ms={:.2}{column}",
             resolve_us / 1000.0,
-            _t0.elapsed().as_secs_f32() * 1000.0
+            t0.map_or(0.0, |t| t.elapsed().as_secs_f32() * 1000.0)
         );
     }
 }
@@ -691,34 +769,23 @@ fn attach_anchor(
     }
 }
 
-/// Rays one anchor and resolves its law, updating its node and, on the Bake law, folding into the
-/// anchor's own probe slot. `seated`, the anchor's live [`PropProbeSlot`], is the only authority
-/// on that slot: a part's cached `Bake(slot)` is never believed, or a fresh part could free the
-/// slot under its siblings and leave them black.
-fn resolve_anchor_law(
+/// Applies one anchor's resolved [`IndoorVerdict`], updating its node and, on the Bake law,
+/// folding into the anchor's own probe slot. `seated`, the anchor's live [`PropProbeSlot`], is the
+/// only authority on that slot: a part's cached `Bake(slot)` is never believed, or a fresh part
+/// could free the slot under its siblings and leave them black.
+#[allow(clippy::too_many_arguments)]
+fn apply_anchor_verdict(
     commands: &mut Commands,
     probes: &mut PropProbes,
-    wmos: &Assets<WmoModel>,
-    instances: &Query<(Entity, &WmoPortalInstance)>,
-    streamer: &TerrainStreamer,
-    adt_tiles: &Assets<AdtTile>,
     lighting: &crate::lighting::WowLighting,
     nodes: &mut Query<&mut crate::entity_shade::GroundShade>,
     anchor: Entity,
     anchor_t: &GlobalTransform,
-    attach: crate::wmo_portal::LightAttach,
-    attach_at: Vec3,
     bake_center: Option<Vec3>,
     seated: Option<u16>,
+    verdict: IndoorVerdict,
+    claimed: Option<(Entity, usize)>,
 ) -> (AppliedLaw, Option<crate::wmo_portal::WmoRoom>) {
-    let (verdict, claimed) = indoor_verdict_at(
-        wmos,
-        instances.iter(),
-        streamer,
-        adt_tiles,
-        attach_at,
-        attach,
-    );
     // An outdoor-class WMO surface (street, deck, porch) sets the node's skip-shadow bit: the lit
     // 2.5 target with no MCSH beneath, which `entity_shade` reads.
     let on_wmo = matches!(verdict, IndoorVerdict::OutdoorsOnWmo);
