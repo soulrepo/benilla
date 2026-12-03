@@ -598,11 +598,18 @@ pub struct FarSideOfWater;
 /// pair's life while walking's steady despawns cost ~0.5 full walks/s.
 const GC_DEADLINE_SECS: f32 = 2.0;
 
+/// Minimum squared translation delta (yd²) before a moving [`WaterBlendPart`] re-queries the
+/// water plane; skips pure-rotation and sub-centimetre transform propagation churn.
+const WATER_RESAMPLE_DIST_SQ: f32 = 1e-4;
+
 /// Marker placed by [`classify_water_side`] on transparent non-WMO M2 batches that qualify for
 /// water-plane side classification, so per-frame transform/layer change scans touch only the
-/// ~hundreds of transparent M2 batches rather than all ~15k opaque WMO/doodad/creature meshes.
+/// ~hundreds of transparent M2 batches rather than all ~15k opaque WMO/doodad/creature meshes,
+/// and skip re-querying water when `GlobalTransform::translation()` moved by less than 0.01 yd.
 #[derive(Component)]
-pub(crate) struct WaterBlendPart;
+pub(crate) struct WaterBlendPart {
+    last_pos: Vec3,
+}
 
 /// Reusable scratch buffers for [`classify_water_side`].
 #[derive(Default)]
@@ -625,9 +632,10 @@ pub(crate) fn classify_water_side(
     mut near_edits: MessageReader<AssetEvent<WowModelMaterial>>,
     mut commands: Commands,
     // A ParamSet: the `Changed` queries would conflict with the walk's `&mut`.
-    // - p0: newly spawned or material-swapped batches (O(1) table skip on unchanged archetypes).
+    // - p0: newly spawned or material-swapped batches.
     // - p1: all batches, used on first frame or when a new Blend material asset is added.
-    // - p2: only qualifying `WaterBlendPart` batches, used for movement and steady-state full walks.
+    // - p2: only qualifying `WaterBlendPart` batches, used for steady-state full walks.
+    // - p3: moved/re-layered `WaterBlendPart` batches, filtered by translation delta.
     mut set: ParamSet<(
         Query<
             Entity,
@@ -647,7 +655,7 @@ pub(crate) fn classify_water_side(
                 Has<FarSideOfWater>,
                 Option<&MeshTag>,
                 Has<crate::straddle::StraddlesWater>,
-                Has<WaterBlendPart>,
+                Option<&mut WaterBlendPart>,
             ),
             // A straddle twin is the classification's output, never its input.
             Without<crate::straddle::StraddleTwinOf>,
@@ -662,25 +670,29 @@ pub(crate) fn classify_water_side(
                 Has<FarSideOfWater>,
                 Option<&MeshTag>,
                 Has<crate::straddle::StraddlesWater>,
-                Has<WaterBlendPart>,
+                Option<&mut WaterBlendPart>,
             ),
             (
                 With<WaterBlendPart>,
                 Without<crate::straddle::StraddleTwinOf>,
             ),
         >,
+        Query<
+            (
+                Entity,
+                &GlobalTransform,
+                &WaterBlendPart,
+                Option<Ref<bevy::camera::visibility::RenderLayers>>,
+            ),
+            (
+                Without<crate::straddle::StraddleTwinOf>,
+                Or<(
+                    Changed<GlobalTransform>,
+                    Changed<bevy::camera::visibility::RenderLayers>,
+                )>,
+            ),
+        >,
     )>,
-    moved_blend: Query<
-        Entity,
-        (
-            With<WaterBlendPart>,
-            Without<crate::straddle::StraddleTwinOf>,
-            Or<(
-                Changed<GlobalTransform>,
-                Changed<bevy::camera::visibility::RenderLayers>,
-            )>,
-        ),
-    >,
     reclaimed: Query<Entity, Changed<crate::wmo_portal::UnitWmoRoom>>,
     // An instance entering or leaving its water band re-classifies its whole subtree.
     rebanded: Query<Entity, Changed<crate::straddle::ModelWaterBand>>,
@@ -810,12 +822,18 @@ pub(crate) fn classify_water_side(
             }
         }
     } else {
-        // Steady state: only material-changed entities (O(1) table skip when untouched) + moved
-        // `WaterBlendPart` entities (~200 blend M2 batches instead of ~15k opaque world meshes).
+        // Steady state: material-changed entities + moved `WaterBlendPart` entities whose world
+        // translation actually moved (or whose `RenderLayers` changed).
         let WaterSideScratch { dirty, stack } = &mut *scratch;
         dirty.clear();
         dirty.extend(set.p0().iter());
-        dirty.extend(moved_blend.iter());
+        for (e, gt, blend, layers) in set.p3().iter() {
+            if layers.is_some_and(|l| l.is_changed())
+                || gt.translation().distance_squared(blend.last_pos) >= WATER_RESAMPLE_DIST_SQ
+            {
+                dirty.push(e);
+            }
+        }
         let mut parts = set.p1();
         for &e in dirty.iter() {
             if let Ok(item) = parts.get_mut(e) {
@@ -872,7 +890,7 @@ type PartItem<'a> = (
     bool,
     Option<&'a MeshTag>,
     bool,
-    bool,
+    Option<Mut<'a, WaterBlendPart>>,
 );
 
 /// Classify one batch. `used` collects the live near identities for the twin GC's mark; the
@@ -884,12 +902,12 @@ fn classify_part(
     materials: &mut Assets<WowModelMaterial>,
     commands: &mut Commands,
     used: Option<&mut std::collections::HashSet<AssetId<WowModelMaterial>>>,
-    (entity, gt, layers, mut mat, authority_owned, marked, tag, straddling, is_blend): PartItem<'_>,
+    (entity, gt, layers, mut mat, authority_owned, marked, tag, straddling, mut blend): PartItem<'_>,
 ) {
     use bevy::camera::visibility::RenderLayers;
     // A booth-layered batch has its own camera and scene, with no world water.
     if layers.is_some_and(|l| !l.intersects(&RenderLayers::default())) {
-        if is_blend {
+        if blend.is_some() {
             commands.entity(entity).remove::<WaterBlendPart>();
         }
         return;
@@ -904,7 +922,7 @@ fn classify_part(
     let qualifies = materials.get(near_id).is_some_and(material_qualifies);
     if !qualifies {
         // A part back on its opaque cutout has no side until it blends again.
-        if is_blend {
+        if blend.is_some() {
             commands.entity(entity).remove::<WaterBlendPart>();
         }
         if marked {
@@ -917,8 +935,14 @@ fn classify_part(
         }
         return;
     }
-    if !is_blend {
-        commands.entity(entity).insert(WaterBlendPart);
+    let pos = gt.translation();
+    match blend.as_deref_mut() {
+        Some(b) => b.last_pos = pos,
+        None => {
+            commands
+                .entity(entity)
+                .insert(WaterBlendPart { last_pos: pos });
+        }
     }
     if let Some(used) = used {
         used.insert(near_id);
