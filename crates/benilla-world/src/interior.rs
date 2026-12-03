@@ -481,7 +481,8 @@ pub fn classify_entity_interior(
         }
         // `WOW_INTERIOR_LOG=1` prints interior verdicts and flips out of them, with the attach and
         // the point it probed; `=all` adds the first-resolve exteriors.
-        let log = std::env::var("WOW_INTERIOR_LOG").ok();
+        static LOG: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+        let log = LOG.get_or_init(|| std::env::var("WOW_INTERIOR_LOG").ok());
         if log.is_some()
             && (law != AppliedLaw::Exterior || had_state || log.as_deref() == Some("all"))
         {

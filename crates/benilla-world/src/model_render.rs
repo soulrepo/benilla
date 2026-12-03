@@ -598,26 +598,41 @@ pub struct FarSideOfWater;
 /// pair's life while walking's steady despawns cost ~0.5 full walks/s.
 const GC_DEADLINE_SECS: f32 = 2.0;
 
+/// Reusable scratch buffers for [`classify_water_side`].
+#[derive(Default)]
+pub(crate) struct WaterSideScratch {
+    dirty: Vec<Entity>,
+    stack: Vec<Entity>,
+}
+
 /// Swap each transparent M2 batch onto or off its far-side twin: the reference draws a model's
 /// transparents on the eye's far side before the water pass (`0x707680`), split per model, and
 /// every batch carries its model's transform. An instance inside the `±r` band draws on both
 /// sides, clipped at the waterline (`M2UseClipPlanes`, [`crate::straddle`]); WMO translucents
 /// never classify. Only changed batches re-classify; the eye crossing the surface or surfaces
 /// streaming walk them all.
-#[allow(clippy::type_complexity)]
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
 pub(crate) fn classify_water_side(
     interleave: crate::particles::WaterInterleave,
     mut twins: ResMut<FarSideTwins>,
     mut materials: ResMut<Assets<WowModelMaterial>>,
     mut near_edits: MessageReader<AssetEvent<WowModelMaterial>>,
     mut commands: Commands,
-    // A ParamSet: the `Changed` query would conflict with the walk's `&mut`.
+    // A ParamSet: the `Changed` query would conflict with the walk's `&mut`. Merging transform,
+    // layer, and material change checks into one query avoids scanning all model-batch tables
+    // twice per frame.
     mut set: ParamSet<(
         Query<
             Entity,
             (
                 With<GlobalTransform>,
-                Changed<MeshMaterial3d<WowModelMaterial>>,
+                With<MeshMaterial3d<WowModelMaterial>>,
+                Without<crate::straddle::StraddleTwinOf>,
+                Or<(
+                    Changed<GlobalTransform>,
+                    Changed<bevy::camera::visibility::RenderLayers>,
+                    Changed<MeshMaterial3d<WowModelMaterial>>,
+                )>,
             ),
         >,
         Query<
@@ -635,16 +650,6 @@ pub(crate) fn classify_water_side(
             Without<crate::straddle::StraddleTwinOf>,
         >,
     )>,
-    moved: Query<
-        Entity,
-        (
-            With<MeshMaterial3d<WowModelMaterial>>,
-            Or<(
-                Changed<GlobalTransform>,
-                Changed<bevy::camera::visibility::RenderLayers>,
-            )>,
-        ),
-    >,
     reclaimed: Query<Entity, Changed<crate::wmo_portal::UnitWmoRoom>>,
     // An instance entering or leaving its water band re-classifies its whole subtree.
     rebanded: Query<Entity, Changed<crate::straddle::ModelWaterBand>>,
@@ -654,6 +659,7 @@ pub(crate) fn classify_water_side(
     time: Res<bevy::time::Time>,
     mut eye_was_submerged: Local<Option<bool>>,
     mut gc_due: Local<Option<f32>>,
+    mut scratch: Local<WaterSideScratch>,
 ) {
     // Mirror a near-asset edit into its live twin. Animation needs none (the twin's clone shares
     // the table slot), and twin writes touch only far ids, so this cannot feed back.
@@ -718,10 +724,12 @@ pub(crate) fn classify_water_side(
             }
         }
     } else {
-        // Only the changed set; an entity dirty on two legs classifies twice, the second a no-op.
-        let handle_dirty: Vec<Entity> = set.p0().iter().collect();
+        // Only the changed set, collected in one table scan into reusable scratch.
+        let WaterSideScratch { dirty, stack } = &mut *scratch;
+        dirty.clear();
+        dirty.extend(set.p0().iter());
         let mut parts = set.p1();
-        for e in moved.iter().chain(handle_dirty) {
+        for &e in dirty.iter() {
             if let Ok(item) = parts.get_mut(e) {
                 classify_part(
                     &interleave,
@@ -736,7 +744,8 @@ pub(crate) fn classify_water_side(
         }
         // A changed room claim or straddle band re-classifies the holder's subtree: both live on
         // the unit root, above its batches, and a claim can change with the unit standing still.
-        let mut stack: Vec<Entity> = reclaimed.iter().chain(rebanded.iter()).collect();
+        stack.clear();
+        stack.extend(reclaimed.iter().chain(rebanded.iter()));
         while let Some(e) = stack.pop() {
             if let Ok(ch) = children.get(e) {
                 stack.extend(ch.iter());
@@ -786,13 +795,13 @@ fn classify_part(
         return;
     }
     let cur = mat.0.id();
-    let (near, swapped) = match twins.to_near.get(&cur) {
-        Some(n) => (n.clone(), true),
-        None => (mat.0.clone(), false),
+    let (near_id, swapped) = match twins.to_near.get(&cur) {
+        Some(n) => (n.id(), true),
+        None => (cur, false),
     };
     // The current verdict: the marker, or the handle for the batches this system swaps itself.
     let far_now = marked || swapped;
-    let qualifies = match materials.get(near.id()) {
+    let qualifies = match materials.get(near_id) {
         Some(m) => {
             matches!(m.base.alpha_mode, AlphaMode::Blend)
                 && m.extension.model_flags.x <= 0.5
@@ -814,7 +823,7 @@ fn classify_part(
         return;
     }
     if let Some(used) = used {
-        used.insert(near.id());
+        used.insert(near_id);
     }
     // A straddler keeps its near identity, clipped to the eye's half, and `sync_straddle_twins`
     // hangs its far twin beside it; the verdict is the word the clip itself reads.
@@ -835,8 +844,12 @@ fn classify_part(
                 .remove::<crate::straddle::StraddlesWater>();
         }
     }
+    let clone_near = |twins: &FarSideTwins, mat: &MeshMaterial3d<WowModelMaterial>| {
+        twins.to_near.get(&cur).cloned().unwrap_or_else(|| mat.0.clone())
+    };
     if straddles {
         // Built here, where the store is writable; the twin sync only reads the map.
+        let near = clone_near(twins, &mat);
         far_twin(twins, materials, &near);
     }
     let far = !straddles
@@ -845,6 +858,7 @@ fn classify_part(
         return;
     }
     trace_side(if far { "far-side" } else { "near-side" }, entity, gt);
+    let near = clone_near(twins, &mat);
     if far {
         // Built for an authority-owned batch too: its owner's pick resolves through the map.
         let far_h = far_twin(twins, materials, &near);
