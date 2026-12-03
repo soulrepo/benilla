@@ -359,6 +359,15 @@ fn scene_frozen(booth: Option<(bool, bool)>, owner_frozen: bool, draining: bool)
         || (owner_frozen && !draining)
 }
 
+// Per-frame cache of `model_far_side` verdicts keyed by `(anchor_entity, bound_radius_bits)` so
+// a model carrying multiple emitters (weapon enchants, shoulder/helm glows) queries the water
+// plane at most once per frame.
+thread_local! {
+    static MODEL_WATER_SIDE_CACHE: std::cell::RefCell<
+        bevy::platform::collections::HashMap<(Entity, u32), bool>,
+    > = std::cell::RefCell::new(bevy::platform::collections::HashMap::new());
+}
+
 /// Per frame: emit, integrate and expand each emitter's pool into the shared stream.
 #[allow(clippy::type_complexity)] // one Bevy system's full input set
 pub(super) fn simulate_particles(
@@ -455,6 +464,7 @@ pub(super) fn simulate_particles(
     let (farclip, exterior_gate, camera_instance) = gates.scene(Some((&*cam_tf, &*projection)));
     let dump_frame = dumps.depth_frame(time.elapsed_secs());
     let emit_dump = dumps.emit.due(time.elapsed_secs());
+    MODEL_WATER_SIDE_CACHE.with(|c| c.borrow_mut().clear());
 
     for (
         entity,
@@ -556,7 +566,18 @@ pub(super) fn simulate_particles(
             // model's hierarchy never reaches it.
             let owner_hidden = emitter.owner.is_some_and(|o| owners.hidden(o));
             if let Some(at) = subject {
-                if owner_hidden || !crate::view::within_farclip(farclip, cam_pos, cam_fwd, at, 0.0)
+                // Generous sphere radius (at least 12 yd) prevents pop-in on camera turns while
+                // freezing off-screen / behind-camera character and creature emitters.
+                let cull_radius = emitter.water_bound.1.max(12.0);
+                if owner_hidden
+                    || !crate::view::within_farclip(farclip, cam_pos, cam_fwd, at, cull_radius)
+                    || !frustum.intersects_sphere(
+                        &CullSphere {
+                            center: at.into(),
+                            radius: cull_radius,
+                        },
+                        false,
+                    )
                 {
                     if !emitter.gated {
                         emitter.gated = true;
@@ -632,11 +653,12 @@ pub(super) fn simulate_particles(
         // `anchored` is world mode (file flag `0x10` clear); see [`Particle`].
         let anchored = !def.model_space();
 
-        // 0. Track a streamed owner's transform; once it is gone, free or drain per
-        //    `on_owner_loss`.
-        if let Some(o) = *owner {
+        // 0. Check a streamed owner's liveness before the dormant gate; defer the expensive
+        //    `GlobalTransform::compute_transform()` decomposition until we know the emitter is
+        //    actually active this frame.
+        let owner_gt = if let Some(o) = *owner {
             match owners.transforms.get(o) {
-                Ok(gt) => *placement = gt.compute_transform(),
+                Ok(gt) => Some(*gt),
                 Err(_) => {
                     *owner = None;
                     match *on_owner_loss {
@@ -666,9 +688,12 @@ pub(super) fn simulate_particles(
                             }
                         }
                     }
+                    None
                 }
             }
-        }
+        } else {
+            None
+        };
         if *draining && particles.is_empty() && children.iter().all(|c| c.particles.is_empty()) {
             for slot in model_instances.iter() {
                 for (e, _) in &slot.meshes {
@@ -686,6 +711,9 @@ pub(super) fn simulate_particles(
             && !def.timing.emitting(clock_seq, elapsed_s, gseq_now)
         {
             continue;
+        }
+        if let Some(gt) = owner_gt {
+            *placement = gt.compute_transform();
         }
         // The model's render alpha (`emitter+0x1a8 = Model+0x19c`, `0x718960` at `0x719073`): an
         // entity cloud's composed model alpha, or a placed doodad's distance fade.
@@ -966,16 +994,41 @@ pub(super) fn simulate_particles(
         };
         // A geometry emitter draws instances ([`super::model`]), never quads.
         let want_quads = def.geometry_model.is_none() && images.contains(&*texture);
+        let any_quads = (want_quads && !particles.is_empty())
+            || children
+                .iter()
+                .any(|c| !c.particles.is_empty() && images.contains(&c.texture));
         // One rung for every effect of a model, plus the water interleave: a cloud on the eye's
         // far side sorts under the water pass, classified once per model (`0x7084a0`).
-        let far = !is_booth
-            && model_far_side(
+        let far = if !any_quads || is_booth {
+            false
+        } else if let (Some(anchor_e), Some(_)) = (water_model, water_gt) {
+            let key = (anchor_e, water_bound.1.to_bits());
+            MODEL_WATER_SIDE_CACHE.with(|cell| {
+                let mut cache = cell.borrow_mut();
+                if let Some(&cached) = cache.get(&key) {
+                    cached
+                } else {
+                    let v = model_far_side(
+                        &interleave,
+                        water_model,
+                        water_gt.as_ref(),
+                        water_bound,
+                        placement.translation,
+                    );
+                    cache.insert(key, v);
+                    v
+                }
+            })
+        } else {
+            model_far_side(
                 &interleave,
                 water_model,
                 water_gt.as_ref(),
                 water_bound,
                 placement.translation,
-            );
+            )
+        };
         // Trace tag `fx`: which clouds sorted under the water pass this frame.
         if far && !particles.is_empty() && benilla_assets::trace::enabled() {
             benilla_assets::trace::line(

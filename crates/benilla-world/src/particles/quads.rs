@@ -115,15 +115,32 @@ pub(super) fn particle_half(
     def.over_life.sample(u_age).size * def.twinkle(noise) * scale
 }
 
+/// Reusable heap + output order buffers for sorted particle emitters (`expand_quads`).
+#[derive(Default)]
+struct DepthScratch {
+    heap: Vec<(f32, usize)>,
+    order: Vec<usize>,
+}
+
+thread_local! {
+    static DEPTH_SCRATCH: std::cell::RefCell<DepthScratch> =
+        std::cell::RefCell::new(DepthScratch::default());
+}
+
 /// The order `0x7b3a10` writes a sorted cloud in, given each particle's view depth in live-list
 /// order: pushed onto a 1-based binary heap, sifted up while not below its parent (`0x7b3ac2`),
 /// then popped root first, the last entry sifted down toward the larger child, the right one on a
 /// tie (`0x7b3b87`), while it is below that child (`0x7b3b9c`). So the farthest comes first. The
 /// x87 compares count an unordered pair as below (`test ah,1`).
-fn depth_order(depths: impl Iterator<Item = f32>) -> Vec<usize> {
+fn depth_order_into(
+    depths: impl Iterator<Item = f32>,
+    heap: &mut Vec<(f32, usize)>,
+    order: &mut Vec<usize>,
+) {
     let below = |a: f32, b: f32| a.partial_cmp(&b).is_none_or(std::cmp::Ordering::is_lt);
     // Slot 0 is the heap's unused root parent.
-    let mut heap: Vec<(f32, usize)> = vec![(0.0, usize::MAX)];
+    heap.clear();
+    heap.push((0.0, usize::MAX));
     for (i, depth) in depths.enumerate() {
         heap.push((depth, i));
         let mut at = heap.len() - 1;
@@ -133,7 +150,8 @@ fn depth_order(depths: impl Iterator<Item = f32>) -> Vec<usize> {
         }
         heap[at] = (depth, i);
     }
-    let mut order = Vec::with_capacity(heap.len() - 1);
+    order.clear();
+    order.reserve(heap.len() - 1);
     while heap.len() > 1 {
         order.push(heap[1].1);
         let last = heap.pop().expect("a heap entry");
@@ -155,6 +173,13 @@ fn depth_order(depths: impl Iterator<Item = f32>) -> Vec<usize> {
         }
         heap[at] = last;
     }
+}
+
+#[cfg(test)]
+fn depth_order(depths: impl Iterator<Item = f32>) -> Vec<usize> {
+    let mut heap = Vec::new();
+    let mut order = Vec::new();
+    depth_order_into(depths, &mut heap, &mut order);
     order
 }
 
@@ -201,27 +226,11 @@ pub(super) fn expand_quads(
     };
     // A sorted emitter writes its particles back to front (`0x7b3a1b`), every other one in its
     // live-list order (`0x7b3bf2`); between clouds, each draw record's anchor sorts it.
-    let (mut by_depth, mut in_pool);
-    let ordered: &mut dyn Iterator<Item = &Particle> = if def.sorted() {
-        // `0x7b3a5b`: `((m22·z + m12·y) + m02·x) + m32` over the stored position, in that order.
-        let [m02, m12, m22, m32] = depth_column(frame, placement, cam);
-        by_depth = depth_order(
-            particles
-                .iter()
-                .map(|p| m22 * p.pos.z + m12 * p.pos.y + m02 * p.pos.x + m32),
-        )
-        .into_iter()
-        .map(|i| &particles[i]);
-        &mut by_depth
-    } else {
-        in_pool = particles.iter();
-        &mut in_pool
-    };
-    for p in ordered {
+    let mut emit_particle = |p: &Particle| {
         let noise = twinkle_noise(def.twinkle_speed, p.age, p.phase);
         // The twinklePercent gate (`0x7b2adc`): below 1, a sample above it draws no quad.
         if def.twinkle_percent < 1.0 && noise > def.twinkle_percent {
-            continue;
+            return;
         }
         let u_age = (p.age / p.life).clamp(0.0, 1.0);
         let ol = def.over_life.sample(u_age);
@@ -311,6 +320,32 @@ pub(super) fn expand_quads(
                     [[u0, v1], [u0, v0], [u1, v0], [u1, v1]],
                 );
             }
+        }
+    };
+    if def.sorted() {
+        // `0x7b3a5b`: `((m22·z + m12·y) + m02·x) + m32` over the stored position, in that order.
+        let [m02, m12, m22, m32] = depth_column(frame, placement, cam);
+        DEPTH_SCRATCH.with(|cell| {
+            let mut fallback = None;
+            let mut guard = cell.try_borrow_mut().ok();
+            let sc = match guard.as_deref_mut() {
+                Some(sc) => sc,
+                None => fallback.get_or_insert_with(DepthScratch::default),
+            };
+            depth_order_into(
+                particles
+                    .iter()
+                    .map(|p| m22 * p.pos.z + m12 * p.pos.y + m02 * p.pos.x + m32),
+                &mut sc.heap,
+                &mut sc.order,
+            );
+            for &i in &sc.order {
+                emit_particle(&particles[i]);
+            }
+        });
+    } else {
+        for p in particles {
+            emit_particle(p);
         }
     }
 }
