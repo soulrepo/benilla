@@ -426,6 +426,76 @@ pub(in crate::net) struct Reckoned {
 /// keeps a standing mover from sinking where a WMO floor collider has not attached yet. A swimmer
 /// (the wire Z is its depth) and a rider (a deck-local pose) are not resolved either; with no
 /// `world`, nothing is. `modes` is the whole flags word, granted modes included.
+/// Resolve one already-advanced step against the world collision geometry (`grounded_step` or
+/// `airborne_step`). Pure read-only query so several moving units can resolve in parallel.
+fn reckon_world_step(
+    e: Entity,
+    from_wow: [f32; 3],
+    pos: [f32; 3],
+    airborne: bool,
+    modes: u32,
+    dt: std::time::Duration,
+    world: &MoverWorld,
+) -> ([f32; 3], f32) {
+    let dt_s = dt.as_secs_f32();
+    let MoverWorld {
+        world,
+        liquid,
+        capsule,
+    } = world;
+    let half_h = Vec3::Y * (crate::player::CAPSULE_HEIGHT * 0.5);
+    let from = wow_to_bevy(from_wow) + half_h;
+    // Grounded this is horizontal; airborne it carries the arc's vertical.
+    let vel = if dt_s > 1.0e-6 {
+        (wow_to_bevy(pos) + half_h - from) / dt_s
+    } else {
+        Vec3::ZERO
+    };
+    let resolved_center = if airborne {
+        crate::player::mover::airborne_step(world, &capsule.0, from, vel, dt)
+    } else {
+        // The mover's granted modes: `HOVER` raises it a yard (`0x636e81`), and
+        // `WATER_WALKING` makes the liquid plane floor (`0x63162e`) unless swimming
+        // (`0x631617`). The local mover's aim-pitch gate has no meaning here. No steep-support
+        // bit is carried between packets; the next packet's Z corrects that.
+        let water = (modes & move_flags::WATER_WALKING != 0
+            && modes & move_flags::SWIMMING == 0)
+            .then(|| {
+                liquid
+                    .liquid_at(e, pos)
+                    .map(|hit| wow_to_bevy(pos).y + (hit.surface_z - pos[2]))
+            })
+            .flatten();
+        let g = crate::player::mover::grounded_step(
+            world,
+            &capsule.0,
+            from,
+            vel,
+            dt,
+            crate::player::mover::Support {
+                // `0x5fa550` is true for an uncharmed player, so the step height is 1.0.
+                rise: crate::player::STEP_UP_HEIGHT,
+                offset: if modes & move_flags::HOVER != 0 {
+                    crate::player::HOVER_HEIGHT
+                } else {
+                    0.0
+                },
+                water,
+                steep: false,
+            },
+        );
+        // No floor found: a remote has no fall election, so keep the packet's height and
+        // take only the horizontal.
+        match g.unsupported {
+            Some(_) => Vec3::new(g.center.x, from.y, g.center.z),
+            None => g.center,
+        }
+    };
+    let resolved = bevy_to_wow(resolved_center - half_h);
+    let held = (pos[0] - resolved[0]).hypot(pos[1] - resolved[1]);
+    (resolved, held)
+}
+
 pub(in crate::net) fn reckon(
     e: Entity,
     rm: &RemoteMotion,
@@ -441,64 +511,9 @@ pub(in crate::net) fn reckon(
     let airborne = rm.flags & move_flags::FALLING != 0;
     let afloat = rm.flags & move_flags::SWIMMING != 0;
     let integrating = rm.flags & move_flags::INTEGRATED != 0 || idle_gate_disabled();
-    let resolver = world.filter(|_| integrating && !afloat && !riding && !flat_extrapolation());
-    if let Some(MoverWorld {
-        world,
-        liquid,
-        capsule,
-    }) = resolver
+    if let Some(world) = world.filter(|_| integrating && !afloat && !riding && !flat_extrapolation())
     {
-        let half_h = Vec3::Y * (crate::player::CAPSULE_HEIGHT * 0.5);
-        let from = wow_to_bevy(rm.wow_pos) + half_h;
-        // Grounded this is horizontal; airborne it carries the arc's vertical.
-        let vel = if dt_s > 1.0e-6 {
-            (wow_to_bevy(pos) + half_h - from) / dt_s
-        } else {
-            Vec3::ZERO
-        };
-        let resolved_center = if airborne {
-            crate::player::mover::airborne_step(world, &capsule.0, from, vel, dt)
-        } else {
-            // The mover's granted modes: `HOVER` raises it a yard (`0x636e81`), and
-            // `WATER_WALKING` makes the liquid plane floor (`0x63162e`) unless swimming
-            // (`0x631617`). The local mover's aim-pitch gate has no meaning here. No steep-support
-            // bit is carried between packets; the next packet's Z corrects that.
-            let water = (modes & move_flags::WATER_WALKING != 0
-                && modes & move_flags::SWIMMING == 0)
-                .then(|| {
-                    liquid
-                        .liquid_at(e, pos)
-                        .map(|hit| wow_to_bevy(pos).y + (hit.surface_z - pos[2]))
-                })
-                .flatten();
-            let g = crate::player::mover::grounded_step(
-                world,
-                &capsule.0,
-                from,
-                vel,
-                dt,
-                crate::player::mover::Support {
-                    // `0x5fa550` is true for an uncharmed player, so the step height is 1.0.
-                    rise: crate::player::STEP_UP_HEIGHT,
-                    offset: if modes & move_flags::HOVER != 0 {
-                        crate::player::HOVER_HEIGHT
-                    } else {
-                        0.0
-                    },
-                    water,
-                    steep: false,
-                },
-            );
-            // No floor found: a remote has no fall election, so keep the packet's height and
-            // take only the horizontal.
-            match g.unsupported {
-                Some(_) => Vec3::new(g.center.x, from.y, g.center.z),
-                None => g.center,
-            }
-        };
-        let resolved = bevy_to_wow(resolved_center - half_h);
-        held = (pos[0] - resolved[0]).hypot(pos[1] - resolved[1]);
-        pos = resolved;
+        (pos, held) = reckon_world_step(e, rm.wow_pos, pos, airborne, modes, dt, world);
     }
     Reckoned {
         pos,
@@ -539,10 +554,24 @@ pub(in crate::net) fn catch_up(
     true
 }
 
+/// One moving remote mover's world-sweep job, resolved in parallel when several players move.
+pub(crate) struct ReckonJob {
+    entity: Entity,
+    from_wow: [f32; 3],
+    pos: [f32; 3],
+    orientation: f32,
+    vertical_velocity: f32,
+    speed: f32,
+    held: f32,
+    airborne: bool,
+    modes: u32,
+    step: std::time::Duration,
+}
+
 /// Dead-reckons every remote mover each frame from its flags, then resolves the step against the
 /// world ([`reckon`]). The wire has no blocked bit: a mover held by a wall is held by ours. Real
 /// time, the clock the fire-times are on.
-#[allow(clippy::type_complexity)]
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
 pub(in crate::net) fn extrapolate_remote_units(
     time: Res<Time<Real>>,
     mut commands: Commands,
@@ -551,6 +580,7 @@ pub(in crate::net) fn extrapolate_remote_units(
     mut warned: Local<bevy::platform::collections::HashMap<Entity, u32>>,
     // When each mover last wrote a `rem` line.
     mut sampled: Local<bevy::platform::collections::HashMap<Entity, f64>>,
+    mut jobs: Local<Vec<ReckonJob>>,
     mut q: Query<
         (
             Entity,
@@ -575,6 +605,82 @@ pub(in crate::net) fn extrapolate_remote_units(
     use crate::creature_anim::{ease_strafe_yaw, strafe_body_offset, wrap_pi};
     let frame_dt = time.delta_secs();
     let now_ms = time.elapsed_secs_f64() * 1000.0;
+    let flat = flat_extrapolation();
+    let idle_off = idle_gate_disabled();
+
+    // Pass 1: collect integrating remote movers that require a world collision sweep.
+    jobs.clear();
+    if !flat {
+        for (e, _, rm, speeds, _, _, riding, _, granted, _, _) in q.iter() {
+            let afloat = rm.flags & move_flags::SWIMMING != 0;
+            let integrating = rm.flags & move_flags::INTEGRATED != 0 || idle_off;
+            if !integrating || afloat || riding {
+                continue;
+            }
+            let step = match rm.fired_at_ms {
+                Some(fired) => {
+                    let rest =
+                        ((now_ms - fired) / 1000.0).clamp(0.0, time.delta().as_secs_f64());
+                    std::time::Duration::from_secs_f64(rest)
+                }
+                None => time.delta(),
+            };
+            let s = speeds.map_or_else(MoveSpeeds::default, |u| u.0);
+            let modes = rm.flags | granted.map_or(0, |m| m.0);
+            let (pos, orientation, vertical_velocity, speed) = rm.advance(s, step.as_secs_f32());
+            jobs.push(ReckonJob {
+                entity: e,
+                from_wow: rm.wow_pos,
+                pos,
+                orientation,
+                vertical_velocity,
+                speed,
+                held: 0.0,
+                airborne: rm.flags & move_flags::FALLING != 0,
+                modes,
+                step,
+            });
+        }
+        // Pass 2: resolve world sweeps in parallel when several movers are active.
+        if jobs.len() >= 4 {
+            let pool = bevy::tasks::ComputeTaskPool::get();
+            let threads = pool.thread_num().max(1);
+            let chunk_size = jobs.len().div_ceil(threads).max(1);
+            let world_ref = &world;
+            pool.scope(|s| {
+                for chunk in jobs.chunks_mut(chunk_size) {
+                    s.spawn(async move {
+                        for job in chunk {
+                            (job.pos, job.held) = reckon_world_step(
+                                job.entity,
+                                job.from_wow,
+                                job.pos,
+                                job.airborne,
+                                job.modes,
+                                job.step,
+                                world_ref,
+                            );
+                        }
+                    });
+                }
+            });
+        } else {
+            for job in jobs.iter_mut() {
+                (job.pos, job.held) = reckon_world_step(
+                    job.entity,
+                    job.from_wow,
+                    job.pos,
+                    job.airborne,
+                    job.modes,
+                    job.step,
+                    &world,
+                );
+            }
+        }
+    }
+
+    // Pass 3: apply reckoned poses, pre-fire reconcile, and transform/twist updates.
+    let mut job_idx = 0usize;
     for (e, mut t, mut rm, speeds, twist, latched, riding, guid, granted, net, store) in &mut q {
         // The window this mover steps: the frame's, or its rest past a move the tick fired in it.
         let step = match rm.fired_at_ms.take() {
@@ -608,7 +714,19 @@ pub(in crate::net) fn extrapolate_remote_units(
             vertical_velocity,
             speed,
             held,
-        } = reckon(e, &rm, s, modes, riding, step, Some(&world));
+        } = if job_idx < jobs.len() && jobs[job_idx].entity == e {
+            let job = &jobs[job_idx];
+            job_idx += 1;
+            Reckoned {
+                pos: job.pos,
+                orientation: job.orientation,
+                vertical_velocity: job.vertical_velocity,
+                speed: job.speed,
+                held: job.held,
+            }
+        } else {
+            reckon(e, &rm, s, modes, riding, step, None)
+        };
         // The pre-fire reconcile toward the queued head, facing (armed by `0x619030`) and position
         // (`0x619090`); a teleport arms neither (`@0x61904b`, `@0x6190bb`).
         if let Some(ev) = rm.pending.front() {
