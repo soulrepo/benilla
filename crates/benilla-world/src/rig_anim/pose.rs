@@ -46,6 +46,9 @@ pub struct RigPose {
     pub(crate) palette_origin: Vec3,
     /// Bone count written to `palette_scratch` this frame (0 when not queued).
     pub(crate) palette_n: u32,
+    /// Reusable per-rig scratch buffers for special-bone (`billboard`/`parent_arm`) world passes.
+    pub(crate) worlds_scratch: Vec<GlobalTransform>,
+    pub(crate) touched_scratch: Vec<bool>,
 }
 
 impl RigPose {
@@ -79,6 +82,8 @@ impl RigPose {
             palette_scratch: Vec::new(),
             palette_origin: Vec3::ZERO,
             palette_n: 0,
+            worlds_scratch: Vec::new(),
+            touched_scratch: Vec::new(),
         };
         rig.compose();
         rig
