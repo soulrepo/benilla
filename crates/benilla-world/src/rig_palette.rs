@@ -366,6 +366,36 @@ impl RigPalettes {
         }
     }
 
+    /// Write precomputed rig-relative palette rows (`3 * n` entries) into `rig`'s slice.
+    pub(crate) fn write_rig_rows(
+        &mut self,
+        rig: &RigSkin,
+        src_rows: &[[f32; 4]],
+        n: u32,
+        origin: Vec3,
+    ) {
+        let n = n.min(rig.len).min((src_rows.len() / 3) as u32);
+        let (slot, base) = (rig.slot, rig.base);
+        self.cost_rows += n;
+        self.set_origin(slot, origin);
+        if n == 0 {
+            return;
+        }
+        let wm = self.bone_watermark();
+        let rows = rows_make_mut(
+            &mut self.rows,
+            &mut self.spare,
+            wm,
+            &mut self.cost_copies,
+            &mut self.cost_copy_us,
+        );
+        let dst0 = 3 * base as usize;
+        let count = 3 * n as usize;
+        rows[dst0..dst0 + count].copy_from_slice(&src_rows[..count]);
+        let mirrored = self.mirrored.get(slot as usize).copied().unwrap_or(false);
+        self.dirty.push((base, n, mirrored));
+    }
+
     /// The rider write: every row of `slot` gets one rigid frame in the host rig's space (a model
     /// at bind pose has one placement for every joint), with the host's position as origin. An
     /// unchanged frame is a no-op, by bit equality so a sub-epsilon move still lands.

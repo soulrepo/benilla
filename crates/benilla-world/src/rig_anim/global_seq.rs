@@ -69,40 +69,68 @@ impl GlobalSeqDrive {
 /// driven components, so the eyelid blinks over any gait.
 fn apply_global_sequences(
     time: Res<Time>,
-    mut drives: Query<(
-        Entity,
+    mut rig_drives: Query<(
         &mut GlobalSeqDrive,
         Has<super::AnimParked>,
         Option<&super::SceneClock>,
+        &mut super::RigPose,
     )>,
+    mut joint_drives: Query<
+        (
+            &mut GlobalSeqDrive,
+            Has<super::AnimParked>,
+            Option<&super::SceneClock>,
+        ),
+        Without<super::RigPose>,
+    >,
     mut joints: Query<&mut Transform>,
-    mut rigs: Query<&mut super::RigPose>,
 ) {
     let now = time.elapsed_secs_f64();
-    for (host, mut drive, parked, clock) in &mut drives {
+    // Collapsed rigs write only their own `RigPose`, so run in parallel.
+    rig_drives
+        .par_iter_mut()
+        .for_each(|(mut drive, parked, clock, rig)| {
+            let scene_now = clock.map_or(now, |c| c.0);
+            // Stamped even while parked: the reference stamps `+0x68` at attach, not at first draw.
+            let t = scene_now - *drive.anchor.get_or_insert(scene_now);
+            if drive.paused || parked || rig.lod_skip {
+                return;
+            }
+            let rig = rig.into_inner();
+            for (target, bone) in &drive.bones {
+                let SeqTarget::Bone(b) = target else {
+                    continue;
+                };
+                rig.pose_dirty = true;
+                let Some(tf) = rig.locals.get_mut(*b as usize) else {
+                    continue;
+                };
+                let at = |period: f32| (t % f64::from(period.max(1e-3))) as f32;
+                if let Some(c) = &bone.translation {
+                    tf.translation = c.sample(at(c.period));
+                }
+                if let Some(c) = &bone.rotation {
+                    tf.rotation = c.sample(at(c.period));
+                }
+                if let Some(c) = &bone.scale {
+                    tf.scale = c.sample(at(c.period));
+                }
+            }
+        });
+    // Legacy joint-entity drives (effects, tests).
+    for (mut drive, parked, clock) in &mut joint_drives {
         let scene_now = clock.map_or(now, |c| c.0);
         // Stamped even while parked: the reference stamps `+0x68` at attach, not at first draw.
         let t = scene_now - *drive.anchor.get_or_insert(scene_now);
         if drive.paused || parked {
             continue;
         }
-        let mut rig = rigs.get_mut(host).ok();
         for (target, bone) in &drive.bones {
-            let tf: &mut Transform = match target {
-                SeqTarget::Joint(joint) => {
-                    let Ok(tf) = joints.get_mut(*joint) else {
-                        continue;
-                    };
-                    tf.into_inner()
-                }
-                SeqTarget::Bone(b) => {
-                    let Some(rig) = rig.as_mut() else { continue };
-                    rig.pose_dirty = true;
-                    let Some(tf) = rig.locals.get_mut(*b as usize) else {
-                        continue;
-                    };
-                    tf
-                }
+            let SeqTarget::Joint(joint) = target else {
+                continue;
+            };
+            let Ok(mut tf) = joints.get_mut(*joint) else {
+                continue;
             };
             let at = |period: f32| (t % f64::from(period.max(1e-3))) as f32;
             if let Some(c) = &bone.translation {

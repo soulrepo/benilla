@@ -37,6 +37,15 @@ pub struct RigPose {
     pub anchors: Vec<(u16, Entity)>,
     /// `locals` changed since the last world pass; starts raised so the bind pose is written.
     pub pose_dirty: bool,
+    /// Distance-LOD rate gate: when set for this frame, pose evaluation, global sequences, and
+    /// model compose skip this rig while its clocks keep advancing.
+    pub lod_skip: bool,
+    /// Reusable scratch buffer for parallel palette-row computation in `finalize_rig_worlds`.
+    pub(crate) palette_scratch: Vec<[f32; 4]>,
+    /// Origin paired with `palette_scratch` on the parallel finalize lane.
+    pub(crate) palette_origin: Vec3,
+    /// Bone count written to `palette_scratch` this frame (0 when not queued).
+    pub(crate) palette_n: u32,
 }
 
 impl RigPose {
@@ -66,6 +75,10 @@ impl RigPose {
                 .any(|j| j.billboard.is_some() || j.parent_arm.is_some()),
             anchors: Vec::new(),
             pose_dirty: true,
+            lod_skip: false,
+            palette_scratch: Vec::new(),
+            palette_origin: Vec3::ZERO,
+            palette_n: 0,
         };
         rig.compose();
         rig
@@ -182,6 +195,9 @@ fn evaluate_rig_poses(
 ) {
     // Parallel: a rig reads shared clips and writes only its own pose.
     rigs.par_iter_mut().for_each(|(player, anims, mut rig)| {
+        if rig.lod_skip {
+            return;
+        }
         let src = &anims.pose;
         // The contributing animations in node order, in one scratch per worker thread.
         thread_local! {

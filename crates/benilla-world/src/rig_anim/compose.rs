@@ -29,12 +29,18 @@ fn compose_rig_models(
     mut rigs: Query<&mut RigPose, Without<AnimParked>>,
     mut anchors: Query<&mut Transform>,
 ) {
-    for rig in &mut rigs {
-        if !rig.pose_dirty {
+    // Parallel: each rig folds its own local chain into `model`.
+    rigs.par_iter_mut().for_each(|rig| {
+        if !rig.pose_dirty || rig.lod_skip {
+            return;
+        }
+        rig.into_inner().compose();
+    });
+    // Serial: re-seat consumer anchors (only rigs that actually hold anchors).
+    for rig in &rigs {
+        if !rig.pose_dirty || rig.lod_skip || rig.anchors.is_empty() {
             continue;
         }
-        let rig = rig.into_inner();
-        rig.compose();
         for &(bone, anchor) in &rig.anchors {
             let Some(m) = rig.model.get(bone as usize) else {
                 continue;
@@ -61,15 +67,19 @@ fn shift(g: GlobalTransform, origin: Vec3) -> GlobalTransform {
 
 /// One rig's chain and its replaced bones from `root_g`, the root frame `[model+0xfc]` (for a
 /// rider, its seat anchor, `0x714389`), passed translation-zeroed; mirrors
-/// `billboard_joint_palette`.
-fn rig_worlds(
+/// `billboard_joint_palette`. Writes into caller-owned scratch buffers.
+fn rig_worlds_into(
     rig: &RigPose,
     root_g: GlobalTransform,
     cam: Option<(Vec3, Vec3, Vec3)>,
-) -> (Vec<GlobalTransform>, Vec<bool>) {
+    worlds: &mut Vec<GlobalTransform>,
+    touched: &mut Vec<bool>,
+) {
     let n = rig.locals.len();
-    let mut worlds = Vec::with_capacity(n);
-    let mut touched = vec![false; n];
+    worlds.clear();
+    worlds.reserve(n.saturating_sub(worlds.capacity()));
+    touched.clear();
+    touched.resize(n, false);
     for i in 0..n {
         let parent = usize::try_from(rig.parents[i]).ok().filter(|&p| p < i);
         let parent_world = match parent {
@@ -103,6 +113,17 @@ fn rig_worlds(
         }
         worlds.push(g);
     }
+}
+
+/// Allocating wrapper around [`rig_worlds_into`] for one-shot callers and tests.
+fn rig_worlds(
+    rig: &RigPose,
+    root_g: GlobalTransform,
+    cam: Option<(Vec3, Vec3, Vec3)>,
+) -> (Vec<GlobalTransform>, Vec<bool>) {
+    let mut worlds = Vec::with_capacity(rig.locals.len());
+    let mut touched = Vec::with_capacity(rig.locals.len());
+    rig_worlds_into(rig, root_g, cam, &mut worlds, &mut touched);
     (worlds, touched)
 }
 
@@ -121,8 +142,21 @@ pub(crate) fn seed_rig_rows(
     palettes.write_rig_worlds(skin, &worlds, ibp, origin);
 }
 
+/// Reusable scratch buffers for [`finalize_rig_worlds`].
+#[derive(Default)]
+pub struct FinalizeScratch {
+    plain: Vec<Entity>,
+    plain_set: bevy::ecs::entity::EntityHashSet,
+    special: Vec<Entity>,
+    worlds: Vec<GlobalTransform>,
+    touched: Vec<bool>,
+    stack: Vec<(Entity, GlobalTransform)>,
+    cascade: Vec<Entity>,
+    fx_roots: bevy::platform::collections::HashSet<Entity>,
+}
+
 /// The world pass: palette rows, anchor re-seats and the seat-frame cascade.
-#[allow(clippy::type_complexity)]
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
 pub fn finalize_rig_worlds(
     cam: Query<&GlobalTransform, With<WorldCamera>>,
     // A slot-less doodad rig still needs `pose_dirty` cleared and its anchors re-seated; a
@@ -144,124 +178,203 @@ pub fn finalize_rig_worlds(
     frames: Query<&RigFrame>,
     ibps: Res<Assets<SkinnedMeshInverseBindposes>>,
     mut palettes: ResMut<RigPalettes>,
+    mut scratch: Local<FinalizeScratch>,
 ) {
     let cam_basis = cam
         .single()
         .ok()
         .map(|t| (*t.forward(), *t.right(), *t.up()));
+    let FinalizeScratch {
+        plain,
+        plain_set,
+        special,
+        worlds,
+        touched,
+        stack,
+        cascade,
+        fx_roots,
+    } = &mut *scratch;
+    plain.clear();
+    plain_set.clear();
+    special.clear();
     // Refresh a rig that is pose-dirty, whose model frame moved or that billboards, never a parked
     // one: its rows go stale on purpose, and the wake re-raises `pose_dirty` before this runs.
-    let refresh: Vec<Entity> = {
+    {
         let roots_changed = worlds_params.p0();
-        rigs.iter()
-            .filter(|(_, rig, _, parked, _)| {
-                !parked
-                    && (rig.pose_dirty
-                        || roots_changed.contains(rig.joints_root)
-                        || rig.has_billboard)
-            })
-            .map(|(holder, ..)| holder)
-            .collect()
-    };
-    if refresh.is_empty() {
+        for (holder, rig, skin, parked, rider) in rigs.iter() {
+            if parked {
+                continue;
+            }
+            let need = rig.pose_dirty
+                || roots_changed.contains(rig.joints_root)
+                || (rig.has_billboard && !rig.lod_skip);
+            if !need {
+                continue;
+            }
+            if !rig.has_special && !rider && skin.is_some() {
+                plain.push(holder);
+                plain_set.insert(holder);
+            } else {
+                special.push(holder);
+            }
+        }
+    }
+    let total_refreshed = plain.len() + special.len();
+    if total_refreshed == 0 {
         return;
     }
     let cost_t0 = crate::rig_palette::rig_cost_enabled().then(std::time::Instant::now);
     let mut globals = worlds_params.p1();
-    // As in the entity pass, the re-walk does not enter a nested rig with its own billboard output.
-    let fx_roots: bevy::platform::collections::HashSet<Entity> =
-        hosts.iter().map(|r| r.root()).collect();
-    let mut cascade: Vec<Entity> = Vec::new();
-    let mut finalize =
-        |rig: &mut RigPose,
-         skin: Option<&RigSkin>,
-         globals: &mut Query<(&Transform, &mut GlobalTransform), Without<WorldCamera>>,
-         cascade: &mut Vec<Entity>,
-         root_moved: bool| {
-            // A slot-less rig without special bones is done; the caller clears `pose_dirty`.
-            if skin.is_none() && !rig.has_special && !root_moved {
-                return;
-            }
-            let Ok(root_g) = globals.get(rig.joints_root).map(|(_, g)| *g) else {
-                return;
-            };
-            // Rig-relative, which translation-equivariant steps allow: at ~9.5 k yards an f32 ULP
-            // (~1 mm) per matmul, fresh each frame, shimmers. `WOW_NO_RIG_REBASE=1` turns it off.
-            let origin = crate::rig_palette::rebase_origin(root_g.translation());
-            let root_rel = crate::rig_palette::rebase_global(root_g, origin);
-            let (worlds, touched) = rig_worlds(rig, root_rel, cam_basis);
-            if let Some(skin) = skin {
-                if let Some(ibp) = ibps.get(&skin.ibp) {
-                    palettes.write_rig_worlds(skin, &worlds, ibp, origin);
+
+    // Fast parallel path for plain rigs (no billboards or parent arms): `rig.model` already holds
+    // the composed model-space chain from `compose_rig_models`, so multiply by `root_rel` and
+    // `ibp` in parallel into each rig's scratch buffer, then copy into `RigPalettes`.
+    if !plain.is_empty() {
+        let globals_ro = globals.as_readonly();
+        let plain_set_ref: &bevy::ecs::entity::EntityHashSet = plain_set;
+        let ibps_ref = &*ibps;
+        rigs.par_iter_mut()
+            .for_each(|(holder, rig, skin, parked, rider)| {
+                if parked || rider || !plain_set_ref.contains(&holder) {
+                    return;
                 }
-            }
-            if !rig.has_special && !root_moved {
-                return;
-            }
-            // Re-seat the anchors in replaced subtrees, or every anchor when a rider's seat moved
-            // after propagation, and re-compose their rigid children.
-            let mut stack: Vec<(Entity, GlobalTransform)> = Vec::new();
-            for &(bone, anchor) in &rig.anchors {
-                let b = bone as usize;
-                if !root_moved && !touched.get(b).copied().unwrap_or(false) {
-                    continue;
-                }
-                // Anchors are world-space scene entities; only the palette stays rig-relative.
-                let Some(world) = worlds.get(b).map(|&w| shift(w, origin)) else {
-                    continue;
+                let rig = rig.into_inner();
+                rig.palette_n = 0;
+                rig.pose_dirty = false;
+                let Some(skin) = skin else { return };
+                let Some(ibp) = ibps_ref.get(&skin.ibp) else {
+                    return;
                 };
-                if let Ok((_, mut g)) = globals.get_mut(anchor) {
-                    *g = world;
-                }
-                if let Ok(cs) = children.get(anchor) {
-                    stack.extend(
-                        cs.iter()
-                            .filter(|c| !fx_roots.contains(c))
-                            .map(|c| (c, world)),
-                    );
-                }
-            }
-            while let Some((e, parent_g)) = stack.pop() {
-                if let Ok(rf) = frames.get(e) {
-                    cascade.push(rf.0);
-                }
-                let Ok((local, mut global)) = globals.get_mut(e) else {
-                    continue;
+                let Ok((_, root_g)) = globals_ro.get(rig.joints_root) else {
+                    return;
                 };
-                let g = parent_g.mul_transform(*local);
-                *global = g;
-                if let Ok(cs) = children.get(e) {
-                    stack.extend(cs.iter().filter(|c| !fx_roots.contains(c)).map(|c| (c, g)));
+                let origin = crate::rig_palette::rebase_origin(root_g.translation());
+                let root_rel = crate::rig_palette::rebase_global(*root_g, origin).affine();
+                let n = (rig.model.len().min(ibp.len()) as u32).min(skin.bones()) as usize;
+                let row_count = 3 * n;
+                rig.palette_scratch.resize(row_count, [0.0; 4]);
+                for b in 0..n {
+                    let m = root_rel * rig.model[b] * bevy::math::Affine3A::from_mat4(ibp[b]);
+                    let (m3, t) = (m.matrix3, m.translation);
+                    let r = 3 * b;
+                    rig.palette_scratch[r] = [m3.x_axis.x, m3.y_axis.x, m3.z_axis.x, t.x];
+                    rig.palette_scratch[r + 1] = [m3.x_axis.y, m3.y_axis.y, m3.z_axis.y, t.y];
+                    rig.palette_scratch[r + 2] = [m3.x_axis.z, m3.y_axis.z, m3.z_axis.z, t.z];
                 }
-            }
-        };
-    for &holder in &refresh {
-        let Ok((_, rig, skin, _, rider)) = rigs.get_mut(holder) else {
-            continue;
-        };
-        let rig = rig.into_inner();
-        // A rider's rows are the rider lane's: no skin, so only the anchors.
-        let skin = skin.filter(|_| !rider);
-        finalize(rig, skin, &mut globals, &mut cascade, false);
-        rig.pose_dirty = false;
-    }
-    // Re-finalize each rig whose seat a patch walk moved; one level deep by construction.
-    if !cascade.is_empty() {
-        for (holder, rig, skin, _, rider) in &mut rigs {
-            if !cascade.contains(&holder) {
+                rig.palette_origin = origin;
+                rig.palette_n = n as u32;
+            });
+        for &holder in plain.iter() {
+            let Ok((_, rig, Some(skin), _, false)) = rigs.get(holder) else {
                 continue;
+            };
+            if rig.palette_n > 0 {
+                palettes.write_rig_rows(
+                    skin,
+                    &rig.palette_scratch,
+                    rig.palette_n,
+                    rig.palette_origin,
+                );
             }
+        }
+    }
+
+    if !special.is_empty() {
+        // As in the entity pass, the re-walk does not enter a nested rig with its own billboard output.
+        fx_roots.clear();
+        fx_roots.extend(hosts.iter().map(|r| r.root()));
+        cascade.clear();
+        let mut finalize =
+            |rig: &mut RigPose,
+             skin: Option<&RigSkin>,
+             globals: &mut Query<(&Transform, &mut GlobalTransform), Without<WorldCamera>>,
+             cascade: &mut Vec<Entity>,
+             root_moved: bool| {
+                // A slot-less rig without special bones is done; the caller clears `pose_dirty`.
+                if skin.is_none() && !rig.has_special && !root_moved {
+                    return;
+                }
+                let Ok(root_g) = globals.get(rig.joints_root).map(|(_, g)| *g) else {
+                    return;
+                };
+                // Rig-relative, which translation-equivariant steps allow: at ~9.5 k yards an f32 ULP
+                // (~1 mm) per matmul, fresh each frame, shimmers. `WOW_NO_RIG_REBASE=1` turns it off.
+                let origin = crate::rig_palette::rebase_origin(root_g.translation());
+                let root_rel = crate::rig_palette::rebase_global(root_g, origin);
+                rig_worlds_into(rig, root_rel, cam_basis, worlds, touched);
+                if let Some(skin) = skin {
+                    if let Some(ibp) = ibps.get(&skin.ibp) {
+                        palettes.write_rig_worlds(skin, worlds, ibp, origin);
+                    }
+                }
+                if !rig.has_special && !root_moved {
+                    return;
+                }
+                // Re-seat the anchors in replaced subtrees, or every anchor when a rider's seat moved
+                // after propagation, and re-compose their rigid children.
+                stack.clear();
+                for &(bone, anchor) in &rig.anchors {
+                    let b = bone as usize;
+                    if !root_moved && !touched.get(b).copied().unwrap_or(false) {
+                        continue;
+                    }
+                    // Anchors are world-space scene entities; only the palette stays rig-relative.
+                    let Some(world) = worlds.get(b).map(|&w| shift(w, origin)) else {
+                        continue;
+                    };
+                    if let Ok((_, mut g)) = globals.get_mut(anchor) {
+                        *g = world;
+                    }
+                    if let Ok(cs) = children.get(anchor) {
+                        stack.extend(
+                            cs.iter()
+                                .filter(|c| !fx_roots.contains(c))
+                                .map(|c| (c, world)),
+                        );
+                    }
+                }
+                while let Some((e, parent_g)) = stack.pop() {
+                    if let Ok(rf) = frames.get(e) {
+                        cascade.push(rf.0);
+                    }
+                    let Ok((local, mut global)) = globals.get_mut(e) else {
+                        continue;
+                    };
+                    let g = parent_g.mul_transform(*local);
+                    *global = g;
+                    if let Ok(cs) = children.get(e) {
+                        stack.extend(cs.iter().filter(|c| !fx_roots.contains(c)).map(|c| (c, g)));
+                    }
+                }
+            };
+        for &holder in special.iter() {
+            let Ok((_, rig, skin, _, rider)) = rigs.get_mut(holder) else {
+                continue;
+            };
             let rig = rig.into_inner();
-            let mut ignore = Vec::new();
+            // A rider's rows are the rider lane's: no skin, so only the anchors.
             let skin = skin.filter(|_| !rider);
-            finalize(rig, skin, &mut globals, &mut ignore, true);
+            finalize(rig, skin, &mut globals, cascade, false);
             rig.pose_dirty = false;
+        }
+        // Re-finalize each rig whose seat a patch walk moved; one level deep by construction.
+        if !cascade.is_empty() {
+            for (holder, rig, skin, _, rider) in &mut rigs {
+                if !cascade.contains(&holder) {
+                    continue;
+                }
+                let rig = rig.into_inner();
+                let mut ignore = Vec::new();
+                let skin = skin.filter(|_| !rider);
+                finalize(rig, skin, &mut globals, &mut ignore, true);
+                rig.pose_dirty = false;
+            }
         }
     }
     if let Some(t0) = cost_t0 {
         eprintln!(
             "[rig-finalize] refreshed={} ms={:.3}",
-            refresh.len(),
+            total_refreshed,
             t0.elapsed().as_secs_f32() * 1000.0
         );
     }
