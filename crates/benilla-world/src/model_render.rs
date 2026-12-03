@@ -598,6 +598,12 @@ pub struct FarSideOfWater;
 /// pair's life while walking's steady despawns cost ~0.5 full walks/s.
 const GC_DEADLINE_SECS: f32 = 2.0;
 
+/// Marker placed by [`classify_water_side`] on transparent non-WMO M2 batches that qualify for
+/// water-plane side classification, so per-frame transform/layer change scans touch only the
+/// ~hundreds of transparent M2 batches rather than all ~15k opaque WMO/doodad/creature meshes.
+#[derive(Component)]
+pub(crate) struct WaterBlendPart;
+
 /// Reusable scratch buffers for [`classify_water_side`].
 #[derive(Default)]
 pub(crate) struct WaterSideScratch {
@@ -618,21 +624,17 @@ pub(crate) fn classify_water_side(
     mut materials: ResMut<Assets<WowModelMaterial>>,
     mut near_edits: MessageReader<AssetEvent<WowModelMaterial>>,
     mut commands: Commands,
-    // A ParamSet: the `Changed` query would conflict with the walk's `&mut`. Merging transform,
-    // layer, and material change checks into one query avoids scanning all model-batch tables
-    // twice per frame.
+    // A ParamSet: the `Changed` queries would conflict with the walk's `&mut`.
+    // - p0: newly spawned or material-swapped batches (O(1) table skip on unchanged archetypes).
+    // - p1: all batches, used on first frame or when a new Blend material asset is added.
+    // - p2: only qualifying `WaterBlendPart` batches, used for movement and steady-state full walks.
     mut set: ParamSet<(
         Query<
             Entity,
             (
                 With<GlobalTransform>,
-                With<MeshMaterial3d<WowModelMaterial>>,
+                Changed<MeshMaterial3d<WowModelMaterial>>,
                 Without<crate::straddle::StraddleTwinOf>,
-                Or<(
-                    Changed<GlobalTransform>,
-                    Changed<bevy::camera::visibility::RenderLayers>,
-                    Changed<MeshMaterial3d<WowModelMaterial>>,
-                )>,
             ),
         >,
         Query<
@@ -645,31 +647,67 @@ pub(crate) fn classify_water_side(
                 Has<FarSideOfWater>,
                 Option<&MeshTag>,
                 Has<crate::straddle::StraddlesWater>,
+                Has<WaterBlendPart>,
             ),
             // A straddle twin is the classification's output, never its input.
             Without<crate::straddle::StraddleTwinOf>,
         >,
+        Query<
+            (
+                Entity,
+                &GlobalTransform,
+                Option<&bevy::camera::visibility::RenderLayers>,
+                &mut MeshMaterial3d<WowModelMaterial>,
+                Has<crate::model_fade::DoodadFade>,
+                Has<FarSideOfWater>,
+                Option<&MeshTag>,
+                Has<crate::straddle::StraddlesWater>,
+                Has<WaterBlendPart>,
+            ),
+            (
+                With<WaterBlendPart>,
+                Without<crate::straddle::StraddleTwinOf>,
+            ),
+        >,
     )>,
+    moved_blend: Query<
+        Entity,
+        (
+            With<WaterBlendPart>,
+            Without<crate::straddle::StraddleTwinOf>,
+            Or<(
+                Changed<GlobalTransform>,
+                Changed<bevy::camera::visibility::RenderLayers>,
+            )>,
+        ),
+    >,
     reclaimed: Query<Entity, Changed<crate::wmo_portal::UnitWmoRoom>>,
     // An instance entering or leaving its water band re-classifies its whole subtree.
     rebanded: Query<Entity, Changed<crate::straddle::ModelWaterBand>>,
     clips: Res<crate::straddle::WaterClips>,
     children: Query<&Children>,
-    mut removed: RemovedComponents<MeshMaterial3d<WowModelMaterial>>,
+    mut removed: RemovedComponents<WaterBlendPart>,
     time: Res<bevy::time::Time>,
     mut eye_was_submerged: Local<Option<bool>>,
     mut gc_due: Local<Option<f32>>,
     mut scratch: Local<WaterSideScratch>,
 ) {
-    // Mirror a near-asset edit into its live twin. Animation needs none (the twin's clone shares
-    // the table slot), and twin writes touch only far ids, so this cannot feed back.
-    let edited: Vec<AssetId<WowModelMaterial>> = near_edits
-        .read()
-        .filter_map(|ev| match ev {
-            AssetEvent::Modified { id } if twins.to_far.contains_key(id) => Some(*id),
-            _ => None,
-        })
-        .collect();
+    // Mirror a near-asset edit into its live twin, and notice if a lazy Blend material realized.
+    let mut edited: Vec<AssetId<WowModelMaterial>> = Vec::new();
+    let mut blend_asset_added = false;
+    for ev in near_edits.read() {
+        match ev {
+            AssetEvent::Modified { id } if twins.to_far.contains_key(id) => edited.push(*id),
+            AssetEvent::Added { id } => {
+                if !twins.to_near.contains_key(id)
+                    && materials.get(*id).is_some_and(material_qualifies)
+                {
+                    blend_asset_added = true;
+                }
+            }
+            _ => {}
+        }
+    }
     for id in edited {
         if let (Some(near), Some(far)) = (materials.get(id).cloned(), twins.to_far.get(&id)) {
             let far = far.id();
@@ -686,7 +724,9 @@ pub(crate) fn classify_water_side(
     if removed.read().last().is_some() {
         gc_due.get_or_insert(now + GC_DEADLINE_SECS);
     }
-    let full = *eye_was_submerged != Some(eye)
+    let first_run = eye_was_submerged.is_none();
+    let full = first_run
+        || *eye_was_submerged != Some(eye)
         || interleave.surfaces_changed()
         || gc_due.is_some_and(|due| now >= due);
     *eye_was_submerged = Some(eye);
@@ -695,10 +735,41 @@ pub(crate) fn classify_water_side(
         *gc_due = None;
     }
 
-    if full {
+    if first_run || blend_asset_added {
         let mut used: std::collections::HashSet<AssetId<WowModelMaterial>> =
             std::collections::HashSet::new();
         for item in set.p1().iter_mut() {
+            classify_part(
+                &interleave,
+                &clips,
+                &mut twins,
+                &mut materials,
+                &mut commands,
+                full.then_some(&mut used),
+                item,
+            );
+        }
+        if full && !twins.to_far.is_empty() {
+            let stale: Vec<AssetId<WowModelMaterial>> = twins
+                .to_far
+                .keys()
+                .filter(|k| !used.contains(*k))
+                .copied()
+                .collect();
+            for k in stale {
+                if let Some(f) = twins.to_far.remove(&k) {
+                    twins.to_near.remove(&f.id());
+                }
+            }
+        }
+    } else if full {
+        // Re-classify every known blend part and any newly changed materials, then run twin GC.
+        let WaterSideScratch { dirty, .. } = &mut *scratch;
+        dirty.clear();
+        dirty.extend(set.p0().iter());
+        let mut used: std::collections::HashSet<AssetId<WowModelMaterial>> =
+            std::collections::HashSet::new();
+        for item in set.p2().iter_mut() {
             classify_part(
                 &interleave,
                 &clips,
@@ -709,7 +780,22 @@ pub(crate) fn classify_water_side(
                 item,
             );
         }
-        // Drop pairs whose near identity no live batch carries; a respawn rebuilds its pair lazily.
+        if !dirty.is_empty() {
+            let mut parts = set.p1();
+            for &e in dirty.iter() {
+                if let Ok(item) = parts.get_mut(e) {
+                    classify_part(
+                        &interleave,
+                        &clips,
+                        &mut twins,
+                        &mut materials,
+                        &mut commands,
+                        Some(&mut used),
+                        item,
+                    );
+                }
+            }
+        }
         if !twins.to_far.is_empty() {
             let stale: Vec<AssetId<WowModelMaterial>> = twins
                 .to_far
@@ -724,10 +810,12 @@ pub(crate) fn classify_water_side(
             }
         }
     } else {
-        // Only the changed set, collected in one table scan into reusable scratch.
+        // Steady state: only material-changed entities (O(1) table skip when untouched) + moved
+        // `WaterBlendPart` entities (~200 blend M2 batches instead of ~15k opaque world meshes).
         let WaterSideScratch { dirty, stack } = &mut *scratch;
         dirty.clear();
         dirty.extend(set.p0().iter());
+        dirty.extend(moved_blend.iter());
         let mut parts = set.p1();
         for &e in dirty.iter() {
             if let Ok(item) = parts.get_mut(e) {
@@ -765,8 +853,16 @@ pub(crate) fn classify_water_side(
     }
 }
 
+fn material_qualifies(m: &WowModelMaterial) -> bool {
+    matches!(m.base.alpha_mode, AlphaMode::Blend)
+        && m.extension.model_flags.x <= 0.5
+        // A WMO skybox sits at the eye and the far depth, on no side of the water plane.
+        && (m.extension.clutter_fade.z as u16) & SKY_DEPTH_MARKER == 0
+}
+
 /// One candidate batch for [`classify_part`]: entity, transform, layers, handle, whether the
-/// Visibility authority owns the handle, marked far, tag (the straddle slot), marked straddling.
+/// Visibility authority owns the handle, marked far, tag (the straddle slot), marked straddling,
+/// marked blend-part.
 type PartItem<'a> = (
     Entity,
     &'a GlobalTransform,
@@ -775,6 +871,7 @@ type PartItem<'a> = (
     bool,
     bool,
     Option<&'a MeshTag>,
+    bool,
     bool,
 );
 
@@ -787,11 +884,14 @@ fn classify_part(
     materials: &mut Assets<WowModelMaterial>,
     commands: &mut Commands,
     used: Option<&mut std::collections::HashSet<AssetId<WowModelMaterial>>>,
-    (entity, gt, layers, mut mat, authority_owned, marked, tag, straddling): PartItem<'_>,
+    (entity, gt, layers, mut mat, authority_owned, marked, tag, straddling, is_blend): PartItem<'_>,
 ) {
     use bevy::camera::visibility::RenderLayers;
     // A booth-layered batch has its own camera and scene, with no world water.
     if layers.is_some_and(|l| !l.intersects(&RenderLayers::default())) {
+        if is_blend {
+            commands.entity(entity).remove::<WaterBlendPart>();
+        }
         return;
     }
     let cur = mat.0.id();
@@ -801,17 +901,12 @@ fn classify_part(
     };
     // The current verdict: the marker, or the handle for the batches this system swaps itself.
     let far_now = marked || swapped;
-    let qualifies = match materials.get(near_id) {
-        Some(m) => {
-            matches!(m.base.alpha_mode, AlphaMode::Blend)
-                && m.extension.model_flags.x <= 0.5
-                // A WMO skybox sits at the eye and the far depth, on no side of the water plane.
-                && (m.extension.clutter_fade.z as u16) & SKY_DEPTH_MARKER == 0
-        }
-        None => false,
-    };
+    let qualifies = materials.get(near_id).is_some_and(material_qualifies);
     if !qualifies {
         // A part back on its opaque cutout has no side until it blends again.
+        if is_blend {
+            commands.entity(entity).remove::<WaterBlendPart>();
+        }
         if marked {
             commands.entity(entity).remove::<FarSideOfWater>();
         }
@@ -821,6 +916,9 @@ fn classify_part(
                 .remove::<crate::straddle::StraddlesWater>();
         }
         return;
+    }
+    if !is_blend {
+        commands.entity(entity).insert(WaterBlendPart);
     }
     if let Some(used) = used {
         used.insert(near_id);
