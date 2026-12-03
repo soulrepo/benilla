@@ -239,6 +239,9 @@ pub(super) struct GateInputs {
     spans: Vec<u32>,
     /// The stitch's ping-pong buffer: last frame's emptied allocation.
     held: Vec<UiQuad>,
+    /// Ping-pong scratch buffer for `UiScript::extract_into` so steady-state frames do not
+    /// reallocate the extracted quad vector.
+    extracted_scratch: Vec<benilla_ui::script::ExtractedQuad>,
 }
 
 /// How this frame's entry list lines up with last frame's.
@@ -773,7 +776,8 @@ pub(super) fn paint_script(
         // and the blink phase (0.5 s, `0x77a790`).
         let text_ui = script.focused_editbox_text_ui();
         let _ = lap(); // re-arm: the editbox seam above is not the walk's cost
-        let extracted = script.extract();
+        let mut extracted = std::mem::take(&mut prev.extracted_scratch);
+        script.extract_into(&mut extracted);
         let us_exm = lap();
         let n_extracted = extracted.len();
         // ── The extract gate ──────────────────────────────────────────────────────
@@ -787,6 +791,7 @@ pub(super) fn paint_script(
             && booths.images.0 == prev.portraits
             && extracted == prev.extracted;
         if settled {
+            prev.extracted_scratch = extracted;
             drop(extract_span);
             let us_cmp = lap();
             if cost_on {
@@ -993,7 +998,8 @@ pub(super) fn paint_script(
             if dirtied {
                 quads.dirty = true;
             }
-            prev.extracted = extracted;
+            std::mem::swap(&mut prev.extracted, &mut extracted);
+            prev.extracted_scratch = extracted;
             if splice_verify_enabled() {
                 verify_splice(
                     prev,
@@ -1051,13 +1057,14 @@ pub(super) fn paint_script(
         prev.generation = generation;
         prev.text_ui = text_ui.clone();
         prev.portraits = booths.images.0.clone();
-        prev.extracted = extracted.clone();
+        prev.extracted.clear();
+        prev.extracted.extend(extracted.iter().cloned());
         // Cleared only on the full-conversion path: a settled frame's maps are still true, and
         // clearing them would put the character panes' cameras to sleep.
         booths.panes.0.clear();
         booths.character.reset(script.session());
         let mut spans: Vec<u32> = Vec::with_capacity(prev.extracted.len());
-        for eq in extracted {
+        for eq in extracted.drain(..) {
             convert_entry(
                 eq,
                 s,
@@ -1077,6 +1084,7 @@ pub(super) fn paint_script(
             );
             spans.push(out.len() as u32);
         }
+        prev.extracted_scratch = extracted;
         prev.spans = spans;
         // Capture mode only: the held payload's icon at the mouse, for the hardware cursor a
         // capture cannot show; every payload kind, as `crate::cursor`'s `payload_icon`.

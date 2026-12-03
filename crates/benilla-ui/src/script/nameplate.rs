@@ -1423,7 +1423,8 @@ fn font_string(
 /// slide, and their text must follow that rect, not the UI's coarser grid, or it jumps. Asked of
 /// the frame so an addon's strings on one get it too; a string on the plate's health bar does not.
 pub(super) fn is_world_seated(model: &Model, frame: FrameHandle) -> bool {
-    model.nameplates.by_frame.contains_key(&frame) || super::chat_bubble::is_bubble(model, frame)
+    (!model.nameplates.by_frame.is_empty() && model.nameplates.by_frame.contains_key(&frame))
+        || super::chat_bubble::is_bubble(model, frame)
 }
 
 /// Whether this is the plate's own glow art on its ADD mode, which the quad walk
@@ -1436,10 +1437,7 @@ pub(super) fn is_unpainted_glow(data: &RegionData) -> bool {
 
 /// The draw-time multiply of plate fill `rh`'s tint: [`LIT_BOOST`] while its plate is lit.
 pub(super) fn lit_fill_boost(model: &Model, rh: RegionHandle) -> Option<f32> {
-    model
-        .nameplates
-        .lit_fills
-        .contains(&rh)
+    (!model.nameplates.lit_fills.is_empty() && model.nameplates.lit_fills.contains(&rh))
         .then_some(LIT_BOOST)
 }
 

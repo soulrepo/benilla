@@ -58,11 +58,23 @@ impl UiScript {
 
     /// The render list in painter order, ascending by `ZKey`; call [`UiScript::resolve`] first.
     pub fn extract(&self) -> Vec<ExtractedQuad> {
+        let mut out = Vec::new();
+        self.extract_into(&mut out);
+        out
+    }
+
+    /// Populate `out` with the render list in painter order, reusing its allocation across frames.
+    pub fn extract_into(&self, out: &mut Vec<ExtractedQuad>) {
         // The files set since the last draw take their stamps: this draw forces them.
         self.model_mut().texels.flush();
         let model = self.model_ref();
         let list = order::traversal(&model.arena);
-        let mut out = Vec::with_capacity(list.len());
+        out.clear();
+        if out.capacity() == 0 {
+            out.reserve(list.len() / 2);
+        }
+        let default_data = super::RegionData::default();
+        let no_simple_html = model.simple_html.is_empty();
         // A scroll child's subtree clips to its ScrollFrames' rects, nested ones intersecting.
         let mut clips = DrawClips::new(&model, &list);
         // Every texture quad's batch and texture, for the batches' End sort below.
@@ -228,7 +240,7 @@ impl UiScript {
                     if data_ref.is_some_and(super::nameplate::is_unpainted_glow) {
                         continue;
                     }
-                    let mut data = data_ref.cloned().unwrap_or_default();
+                    let data = data_ref.unwrap_or(&default_data);
                     region_tex = data.tex.id();
                     // One hop (region combine `0x772180`): the region's alpha times its owner's
                     // byte, which `SetAlpha 0x76a690` already carries down the tree.
@@ -285,8 +297,17 @@ impl UiScript {
                         let text_height = data.text_height(model.layout_units());
                         let font_height = data.font_height_script(model.layout_units());
                         let text_color = data.vertex_color_or_white();
+                        let (edit_line, edit_multi_wrap) = match owner_frame.map(|f| &f.kind_state)
+                        {
+                            Some(crate::widget::KindState::EditBox(eb))
+                                if eb.text_region == Some(rh) =>
+                            {
+                                (!eb.multi_line, eb.multi_line)
+                            }
+                            _ => (false, false),
+                        };
                         QuadContent::Text {
-                            text: data.text,
+                            text: data.text.clone(),
                             // The slot's colour as `0x77f8c0` answers it: an empty one, or one
                             // set to white that stored nothing (`0x77f766`), draws white.
                             color: Some(text_color.to_f32()),
@@ -294,7 +315,7 @@ impl UiScript {
                             // CENTER/MIDDLE (`0x44d420`), where `GetJustifyH` says "UNKNOWN".
                             justify_h: data.justify.paint_h(),
                             justify_v: data.justify.paint_v(),
-                            font: data.font_path,
+                            font: data.font_path.clone(),
                             font_height,
                             text_height,
                             shadow: data.font_shadow.map(|s| s.drawn(model.layout_units())),
@@ -305,20 +326,20 @@ impl UiScript {
                             // The owner's property: an addon's strings on a plate slide with it.
                             world_seat: owner
                                 .is_some_and(|o| super::nameplate::is_world_seated(&model, o)),
-                            edit_line: matches!(
-                                owner_frame.map(|f| &f.kind_state),
-                                Some(crate::widget::KindState::EditBox(eb))
-                                    if eb.text_region == Some(rh) && !eb.multi_line
-                            ),
-                            non_space_wrap: model.non_space_wrap_of(rh),
+                            edit_line,
+                            non_space_wrap: data.non_space_wrap || edit_multi_wrap,
                             max_lines: data.max_lines,
                             // A block of the SimpleHTML's last `SetText` (`0x78b011`).
-                            link_owner: owner.filter(|o| {
-                                model
-                                    .simple_html
-                                    .get(o)
-                                    .is_some_and(|st| st.blocks.contains(&rh))
-                            }),
+                            link_owner: if no_simple_html {
+                                None
+                            } else {
+                                owner.filter(|o| {
+                                    model
+                                        .simple_html
+                                        .get(o)
+                                        .is_some_and(|st| st.blocks.contains(&rh))
+                                })
+                            },
                         }
                     } else {
                         // The draw gate is the texture slot, never the colour (`0x7706e0`: empty
@@ -328,7 +349,7 @@ impl UiScript {
                         let has_texture = has_path || fill.is_some();
                         let wrap = data.tex.wrap();
                         QuadContent::Texture {
-                            path: std::mem::take(&mut data.tex).into_path(),
+                            path: data.tex.path().clone(),
                             color: has_texture
                                 .then(|| {
                                     let mut tint =
@@ -358,7 +379,7 @@ impl UiScript {
                             tex_coords: data.tex_coords,
                             wrap,
                             circular: data.circular,
-                            portrait_unit: data.portrait_unit,
+                            portrait_unit: data.portrait_unit.clone(),
                             rotation: data.rotation,
                             // Real art only: a solid here is a tint on a white texel, where the
                             // reference's is a texel block it would grey. No stock caller
@@ -418,13 +439,12 @@ impl UiScript {
                     zkey.content(order::DrawLayer::Artwork).raw(),
                     paint,
                     clip,
-                    &mut out,
+                    &mut *out,
                 );
             }
         }
         // Each layer batch's End sorts its quads by texture (`0x7731a0`).
-        layer_batch::sort_batches(&mut out, &batch_quads);
-        out
+        layer_batch::sort_batches(out, &batch_quads);
     }
 }
 
