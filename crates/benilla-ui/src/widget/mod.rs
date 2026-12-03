@@ -354,6 +354,10 @@ pub struct WidgetArena {
     link_log: Option<Vec<FrameHandle>>,
     /// The draw list's fingerprint cache ([`crate::order::traversal`]).
     pub(crate) order_cache: crate::order::OrderCache,
+    /// Bumped only when a property that affects [`crate::order::traversal`] changes: frame/region
+    /// create or destroy, visibility, strata, level, link sequence, scroll membership, parent/child
+    /// link, draw layer, decl seq, or detach.
+    draw_order_mutations: u64,
     /// The live model panes, so the host's passes over them (the paint list, the implicit rects)
     /// skip the rest of the arena. Added at creation, as kinds never change; `destroy` removes its
     /// own.
@@ -412,6 +416,7 @@ impl WidgetArena {
             renumbers: 0,
             link_log: None,
             order_cache: Default::default(),
+            draw_order_mutations: 0,
             model_kinds: Vec::new(),
             walked_kinds: Vec::new(),
             tooltip_kinds: Vec::new(),
@@ -468,10 +473,40 @@ impl WidgetArena {
         self.frames.mutations
     }
 
-    /// How many times the regions could have changed: any region borrowed mutably, created or
-    /// destroyed.
-    pub(crate) fn region_mutations(&self) -> u64 {
-        self.regions.mutations
+    /// How many times a draw-order property changed; equal counts mean [`crate::order::traversal`]
+    /// is unchanged even if unrelated frame/region fields were mutated.
+    pub(crate) fn draw_order_mutations(&self) -> u64 {
+        self.draw_order_mutations
+    }
+
+    pub(crate) fn bump_draw_order(&mut self) {
+        self.draw_order_mutations = self.draw_order_mutations.wrapping_add(1);
+    }
+
+    /// Update a region's draw layer; returns whether it changed and invalidates the draw-order
+    /// cache when it did.
+    pub(crate) fn set_region_draw_layer(&mut self, rh: RegionHandle, layer: DrawLayer) -> bool {
+        let Some(r) = self.region_mut(rh) else {
+            return false;
+        };
+        if r.draw_layer == layer {
+            return false;
+        }
+        r.draw_layer = layer;
+        self.bump_draw_order();
+        true
+    }
+
+    /// Mark a region detached (`SetParent(nil)` / replaced title region) and invalidate the
+    /// draw-order cache when its state changed.
+    pub(crate) fn detach_region(&mut self, rh: RegionHandle) {
+        let Some(r) = self.region_mut(rh) else {
+            return;
+        };
+        if !r.detached {
+            r.detached = true;
+            self.bump_draw_order();
+        }
     }
 
     /// Every live frame, in arena order, not draw order.
@@ -504,6 +539,7 @@ impl WidgetArena {
             }
             self.next_insertion = order.len() as u32;
             self.renumbers += 1;
+            self.bump_draw_order();
         }
         let seq = self.next_insertion;
         let stamp = self.next_kb_stamp;
@@ -523,6 +559,7 @@ impl WidgetArena {
         }
         if let Some((strata, level)) = linked {
             self.link_bound(strata, level);
+            self.bump_draw_order();
         }
     }
 
@@ -727,6 +764,7 @@ impl WidgetArena {
         if matches!(kind, FrameKind::Minimap) {
             self.minimap_kinds.push(handle);
         }
+        self.bump_draw_order();
         handle
     }
 
@@ -784,6 +822,7 @@ impl WidgetArena {
             }
         }
         self.frames.remove(h.index, h.generation);
+        self.bump_draw_order();
     }
 
     pub fn create_region(
@@ -814,6 +853,7 @@ impl WidgetArena {
             .expect("live owner")
             .regions
             .push(handle);
+        self.bump_draw_order();
         Some(handle)
     }
 
@@ -833,6 +873,7 @@ impl WidgetArena {
                 }
             }
             self.frame_mut(owner)?.next_decl = next;
+            self.bump_draw_order();
         }
         let f = self.frame_mut(owner)?;
         let d = f.next_decl;
@@ -849,6 +890,7 @@ impl WidgetArena {
         if let Some(d) = self.take_decl(owner) {
             if let Some(r) = self.region_mut(rh) {
                 r.decl_seq = d;
+                self.bump_draw_order();
             }
         }
     }
@@ -868,7 +910,11 @@ impl WidgetArena {
                 f.title_region = None;
             }
         }
-        self.regions.remove(h.index, h.generation).is_some()
+        let removed = self.regions.remove(h.index, h.generation).is_some();
+        if removed {
+            self.bump_draw_order();
+        }
+        removed
     }
 }
 

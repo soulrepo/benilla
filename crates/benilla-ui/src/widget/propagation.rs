@@ -40,6 +40,7 @@ impl WidgetArena {
             }
         }
         f.effective_visible = true;
+        self.bump_draw_order();
         self.resequence_to_tail(h);
         // The show registers each region in list order (`0x76ae8a`-`0x76aeac` → `0x77fcb0`), which
         // takes only the shown ones. Every attached region is re-stamped here, hidden ones too: a
@@ -63,6 +64,7 @@ impl WidgetArena {
                 if let KindState::Model(m) = &mut f.kind_state {
                     m.release_on_hide();
                 }
+                self.bump_draw_order();
                 true
             }
             _ => false,
@@ -133,6 +135,7 @@ impl WidgetArena {
             }
             None => return,
         };
+        self.bump_draw_order();
         if visible {
             self.resequence_to_tail(h);
         }
@@ -157,6 +160,7 @@ impl WidgetArena {
             }
             None => return,
         };
+        self.bump_draw_order();
         // Only a visible frame relinks (`0x76a541`); a hidden one is in no bucket.
         if self.frame(h).is_some_and(|f| f.effective_visible) {
             self.resequence_to_tail(h);
@@ -354,6 +358,7 @@ impl WidgetArena {
         if let Some(np) = new_parent {
             self.frame_mut(np).unwrap().children.push(h);
         }
+        self.bump_draw_order();
 
         let (pstrata, plevel) = match new_parent {
             Some(np) => {
@@ -387,6 +392,9 @@ impl WidgetArena {
             return None;
         };
         let old = std::mem::replace(&mut s.child, child);
+        if old != child {
+            self.bump_draw_order();
+        }
         if let Some(old) = old {
             self.set_scroll_flags(old, false, Some(false));
         }
@@ -414,6 +422,7 @@ impl WidgetArena {
                 stack.extend_from_slice(&cf.children);
             }
         }
+        self.bump_draw_order();
     }
 
     /// `SetParent` whole, for a caller with no handler to fire: the frames that lost visibility,
@@ -466,6 +475,7 @@ impl WidgetArena {
             if let Some(r) = self.region_mut(rh) {
                 r.detached = true;
             }
+            self.bump_draw_order();
             return true;
         };
         if let Some(of) = self.frame_mut(old_owner) {
@@ -481,6 +491,7 @@ impl WidgetArena {
             .expect("live new owner")
             .regions
             .push(rh);
+        self.bump_draw_order();
         true
     }
 

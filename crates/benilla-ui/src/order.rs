@@ -447,9 +447,9 @@ pub type PickList = std::sync::Arc<[(FrameHandle, PickKey)]>;
 #[derive(Clone, Default, Debug)]
 pub struct OrderCache {
     draw: Memo<DrawEntry>,
-    /// The arena's `(frame_mutations, region_mutations)` when `draw` was last walked: with neither
-    /// changed since, its list stands without a walk.
-    draw_at: std::cell::Cell<Option<(u64, u64)>>,
+    /// The arena's [`WidgetArena::draw_order_mutations`] when `draw` was last walked: with no
+    /// draw-order property changed since, its list stands without a walk.
+    draw_at: std::cell::Cell<Option<u64>>,
     pick: Memo<(FrameHandle, PickKey)>,
     /// The arena's [`WidgetArena::frame_mutations`] when `pick` was last walked: with no frame
     /// changed since, its list stands without a walk.
@@ -666,7 +666,7 @@ fn walk(arena: &WidgetArena, out: &mut Vec<DrawEntry>) {
 /// `0x79ce70`) unlinks it from its layer list (`0x77fc60` → `0x77fc95` → `0x76a910`). An unchanged walk returns the last list.
 pub fn traversal(arena: &WidgetArena) -> DrawList {
     let cache = &arena.order_cache;
-    let at = (arena.frame_mutations(), arena.region_mutations());
+    let at = arena.draw_order_mutations();
     if cache.draw_at.get() == Some(at) {
         if let Some((_, list)) = cache.draw.borrow().last.as_ref() {
             return list.clone();
@@ -1274,6 +1274,36 @@ mod tests {
         // A direct edit is seen as well.
         a.frame_mut(high).expect("live").level = 4;
         assert_eq!(hit_test(&pick_order(&a), |_| true), Some(high));
+    }
+
+    #[test]
+    fn traversal_ignores_non_draw_order_mutations_and_invalidates_on_draw_order_changes() {
+        let mut a = WidgetArena::new();
+        let low = a.create(FrameKind::Frame, None, None);
+        let high = a.create(FrameKind::Frame, None, None);
+        let tex = a
+            .create_region(low, RegionKind::Texture, DrawLayer::Artwork, 0)
+            .unwrap();
+        let first = traversal(&a);
+        // Mutating alpha / layout_deferred does not invalidate the cached draw list.
+        a.frame_mut(low).unwrap().alpha = 128;
+        a.region_mut(tex).unwrap().layout_deferred = true;
+        assert!(std::sync::Arc::ptr_eq(&first, &traversal(&a)));
+        // Changing draw layer invalidates and updates the list.
+        assert!(a.set_region_draw_layer(tex, DrawLayer::Overlay));
+        let relayered = traversal(&a);
+        assert!(!std::sync::Arc::ptr_eq(&first, &relayered));
+        assert!(relayered
+            .iter()
+            .any(|e| e.target == ZTarget::Region(tex) && e.key.parts().layer == DrawLayer::Overlay.index()));
+        // Changing frame level invalidates and updates the list.
+        a.set_frame_level(high, 5, false);
+        let raised = traversal(&a);
+        assert!(!std::sync::Arc::ptr_eq(&relayered, &raised));
+        // Detaching a region removes it from the list.
+        a.detach_region(tex);
+        let detached = traversal(&a);
+        assert!(!detached.iter().any(|e| e.target == ZTarget::Region(tex)));
     }
 
     // ── Hit-testing (pure core) ─────────────────────────────────────────────────────────────────
