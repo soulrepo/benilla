@@ -447,14 +447,33 @@ pub type PickList = std::sync::Arc<[(FrameHandle, PickKey)]>;
 #[derive(Clone, Default, Debug)]
 pub struct OrderCache {
     draw: Memo<DrawEntry>,
+    /// The arena's `(frame_mutations, region_mutations)` when `draw` was last walked: with neither
+    /// changed since, its list stands without a walk.
+    draw_at: std::cell::Cell<Option<(u64, u64)>>,
     pick: Memo<(FrameHandle, PickKey)>,
     /// The arena's [`WidgetArena::frame_mutations`] when `pick` was last walked: with no frame
     /// changed since, its list stands without a walk.
     pick_at: std::cell::Cell<Option<u64>>,
 }
 
-/// One memo: the last walk, in arena order, and the sorted list built from it.
-type Memo<T> = std::cell::RefCell<Option<(Vec<T>, std::sync::Arc<[T]>)>>;
+/// One memo: the last walk in arena order, the sorted list built from it, and a reusable scratch
+/// buffer so steady-state walks allocate nothing.
+#[derive(Clone, Debug)]
+struct MemoInner<T> {
+    last: Option<(Vec<T>, std::sync::Arc<[T]>)>,
+    scratch: Vec<T>,
+}
+
+impl<T> Default for MemoInner<T> {
+    fn default() -> Self {
+        Self {
+            last: None,
+            scratch: Vec::new(),
+        }
+    }
+}
+
+type Memo<T> = std::cell::RefCell<MemoInner<T>>;
 
 /// How one frame's entries are keyed: by its own place in the flat pass, or by its preorder place
 /// in a scroll subtree.
@@ -646,7 +665,15 @@ fn walk(arena: &WidgetArena, out: &mut Vec<DrawEntry>) {
 /// draw time: hiding a region in a shown frame (`Texture::Hide` `0x79b830`, `FontString::Hide`
 /// `0x79ce70`) unlinks it from its layer list (`0x77fc60` → `0x77fc95` → `0x76a910`). An unchanged walk returns the last list.
 pub fn traversal(arena: &WidgetArena) -> DrawList {
-    memo(&arena.order_cache.draw, |v| walk(arena, v), |e| e.key)
+    let cache = &arena.order_cache;
+    let at = (arena.frame_mutations(), arena.region_mutations());
+    if cache.draw_at.get() == Some(at) {
+        if let Some((_, list)) = cache.draw.borrow().last.as_ref() {
+            return list.clone();
+        }
+    }
+    cache.draw_at.set(Some(at));
+    memo(&cache.draw, |v| walk(arena, v), |e| e.key)
 }
 
 /// Every shown frame in the mouse list's order (`0x764aa0`), scroll children included: by strata
@@ -657,7 +684,7 @@ pub fn pick_order(arena: &WidgetArena) -> PickList {
     let cache = &arena.order_cache;
     let at = arena.frame_mutations();
     if cache.pick_at.get() == Some(at) {
-        if let Some((_, list)) = cache.pick.borrow().as_ref() {
+        if let Some((_, list)) = cache.pick.borrow().last.as_ref() {
             return list.clone();
         }
     }
@@ -703,19 +730,20 @@ fn memo<T: Clone + PartialEq, K: Ord>(
     key: impl Fn(&T) -> K,
 ) -> std::sync::Arc<[T]> {
     let mut cache = cache.borrow_mut();
-    let mut walked = Vec::with_capacity(cache.as_ref().map_or(0, |(prev, _)| prev.len()));
-    walk(&mut walked);
+    let MemoInner { last, scratch } = &mut *cache;
+    scratch.clear();
+    walk(scratch);
     // An exact compare with the last walk, not a hash: a collision would draw in a wrong order.
-    if let Some((prev, list)) = cache.as_ref() {
-        if *prev == walked {
+    if let Some((prev, list)) = last.as_ref() {
+        if *prev == *scratch {
             return list.clone();
         }
     }
-    let mut out = walked.clone();
+    let mut out = scratch.clone();
     out.sort_by_key(|e| key(e));
     let list: std::sync::Arc<[T]> = out.into();
-    walked.shrink_to_fit();
-    *cache = Some((walked, list.clone()));
+    let prev = std::mem::take(scratch);
+    *last = Some((prev, list.clone()));
     list
 }
 

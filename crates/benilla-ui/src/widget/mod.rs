@@ -468,6 +468,12 @@ impl WidgetArena {
         self.frames.mutations
     }
 
+    /// How many times the regions could have changed: any region borrowed mutably, created or
+    /// destroyed.
+    pub(crate) fn region_mutations(&self) -> u64 {
+        self.regions.mutations
+    }
+
     /// Every live frame, in arena order, not draw order.
     pub fn iter_frames(&self) -> impl Iterator<Item = (FrameHandle, &Frame)> + '_ {
         self.frames
