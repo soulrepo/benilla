@@ -1328,21 +1328,22 @@ impl UiScript {
 
     /// Whether the frame with this global name is shown with every ancestor (`IsVisible()`).
     pub fn frame_visible(&self, name: &str) -> bool {
-        self.model_ref()
+        let model = self.model_ref();
+        model
             .arena
-            .iter_frames()
-            .any(|(_, f)| f.name.as_deref() == Some(name) && f.effective_visible)
+            .lookup(name)
+            .and_then(|h| model.arena.frame(h))
+            .is_some_and(|f| f.effective_visible)
     }
 
     /// The named frame's alpha byte as a fraction (`+0xc8`, which the walk `0x76a690` hands down
     /// as the effective alpha) while it is effectively visible: the app's minimap ping sprite
     /// follows the stock `MiniMapPing` `<Model>` this way.
     pub fn frame_alpha(&self, name: &str) -> Option<f32> {
-        self.model_ref()
-            .arena
-            .iter_frames()
-            .find(|(_, f)| f.name.as_deref() == Some(name) && f.effective_visible)
-            .map(|(_, f)| crate::color::alpha_f32(f.alpha))
+        let model = self.model_ref();
+        let f = model.arena.lookup(name).and_then(|h| model.arena.frame(h))?;
+        f.effective_visible
+            .then(|| crate::color::alpha_f32(f.alpha))
     }
 
     /// The layout drain (`0x768ed0`), which [`Self::tick`] runs before and after its walk: resolve
