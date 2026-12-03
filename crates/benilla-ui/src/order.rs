@@ -423,6 +423,9 @@ pub struct DrawEntry {
 /// The sorted draw list, shared so an unchanged frame hands out the same one.
 pub type DrawList = std::sync::Arc<[DrawEntry]>;
 
+/// Each frame's ScrollFrame scope, for frames drawn under one; built once per draw-list rebuild.
+pub(crate) type ScopeMap = std::sync::Arc<std::collections::HashMap<FrameHandle, FrameHandle>>;
+
 /// A frame's place in a hit sweep: its `(strata, level)` plane, then its stamp in that plane's
 /// list, the earlier stamp probed first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -447,6 +450,8 @@ pub type PickList = std::sync::Arc<[(FrameHandle, PickKey)]>;
 #[derive(Clone, Default, Debug)]
 pub struct OrderCache {
     draw: Memo<DrawEntry>,
+    /// Each frame's ScrollFrame scope in `draw`, rebuilt only when `draw`'s sorted list changes.
+    scopes: std::cell::RefCell<ScopeMap>,
     /// The arena's [`WidgetArena::draw_order_mutations`] when `draw` was last walked: with no
     /// draw-order property changed since, its list stands without a walk.
     draw_at: std::cell::Cell<Option<u64>>,
@@ -665,15 +670,36 @@ fn walk(arena: &WidgetArena, out: &mut Vec<DrawEntry>) {
 /// draw time: hiding a region in a shown frame (`Texture::Hide` `0x79b830`, `FontString::Hide`
 /// `0x79ce70`) unlinks it from its layer list (`0x77fc60` → `0x77fc95` → `0x76a910`). An unchanged walk returns the last list.
 pub fn traversal(arena: &WidgetArena) -> DrawList {
+    traversal_with_scopes(arena).0
+}
+
+/// [`traversal`] paired with the cached per-frame ScrollFrame scope map (`DrawClips`'s input),
+/// rebuilt only when the draw list actually changes.
+pub(crate) fn traversal_with_scopes(arena: &WidgetArena) -> (DrawList, ScopeMap) {
     let cache = &arena.order_cache;
     let at = arena.draw_order_mutations();
     if cache.draw_at.get() == Some(at) {
         if let Some((_, list)) = cache.draw.borrow().last.as_ref() {
-            return list.clone();
+            return (list.clone(), cache.scopes.borrow().clone());
         }
     }
     cache.draw_at.set(Some(at));
-    memo(&cache.draw, |v| walk(arena, v), |e| e.key)
+    let (list, changed) = memo_checked(&cache.draw, |v| walk(arena, v), |e| e.key);
+    let scopes = if changed {
+        let map: ScopeMap = std::sync::Arc::new(
+            list.iter()
+                .filter_map(|e| match (e.target, e.scope) {
+                    (ZTarget::Frame(fh), Some(scope)) => Some((fh, scope)),
+                    _ => None,
+                })
+                .collect(),
+        );
+        *cache.scopes.borrow_mut() = map.clone();
+        map
+    } else {
+        cache.scopes.borrow().clone()
+    };
+    (list, scopes)
 }
 
 /// Every shown frame in the mouse list's order (`0x764aa0`), scroll children included: by strata
@@ -729,6 +755,15 @@ fn memo<T: Clone + PartialEq, K: Ord>(
     walk: impl FnOnce(&mut Vec<T>),
     key: impl Fn(&T) -> K,
 ) -> std::sync::Arc<[T]> {
+    memo_checked(cache, walk, key).0
+}
+
+/// [`memo`] returning whether the sorted list changed from the previous cached walk.
+fn memo_checked<T: Clone + PartialEq, K: Ord>(
+    cache: &Memo<T>,
+    walk: impl FnOnce(&mut Vec<T>),
+    key: impl Fn(&T) -> K,
+) -> (std::sync::Arc<[T]>, bool) {
     let mut cache = cache.borrow_mut();
     let MemoInner { last, scratch } = &mut *cache;
     scratch.clear();
@@ -736,7 +771,7 @@ fn memo<T: Clone + PartialEq, K: Ord>(
     // An exact compare with the last walk, not a hash: a collision would draw in a wrong order.
     if let Some((prev, list)) = last.as_ref() {
         if *prev == *scratch {
-            return list.clone();
+            return (list.clone(), false);
         }
     }
     let mut out = scratch.clone();
@@ -744,7 +779,7 @@ fn memo<T: Clone + PartialEq, K: Ord>(
     let list: std::sync::Arc<[T]> = out.into();
     let prev = std::mem::take(scratch);
     *last = Some((prev, list.clone()));
-    list
+    (list, true)
 }
 
 // ── Hit-testing: the mouse-focus capture walk ────────────────────────────────────────────────

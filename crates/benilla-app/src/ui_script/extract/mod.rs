@@ -777,7 +777,11 @@ pub(super) fn paint_script(
         let text_ui = script.focused_editbox_text_ui();
         let _ = lap(); // re-arm: the editbox seam above is not the walk's cost
         let mut extracted = std::mem::take(&mut prev.extracted_scratch);
-        script.extract_into(&mut extracted);
+        if ui_pick_point().is_some() {
+            script.extract_into(&mut extracted);
+        } else {
+            script.extract_paint_into(&mut extracted);
+        }
         let us_exm = lap();
         let n_extracted = extracted.len();
         // ── The extract gate ──────────────────────────────────────────────────────

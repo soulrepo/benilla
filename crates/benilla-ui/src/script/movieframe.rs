@@ -196,6 +196,12 @@ impl Model {
         Some(playback.caption.is_some())
     }
 
+    /// Whether any `MovieFrame` has active movie state; lets `extract` skip per-frame map lookups.
+    #[inline]
+    pub(crate) fn has_movies(&self) -> bool {
+        !self.movies.frames.is_empty()
+    }
+
     /// Frame `h` draws a movie picture: a movie plays there and has shown one.
     pub(crate) fn movie_drawn(&self, h: FrameHandle) -> bool {
         self.movies
