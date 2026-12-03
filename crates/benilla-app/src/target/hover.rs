@@ -2,8 +2,6 @@
 //! GameObject into [`super::HoveredObject`], as the reference's pick (`0x481190` → `0x7089c0`)
 //! finds them.
 
-use std::collections::HashSet;
-
 use benilla_assets::ModelAnimations;
 use benilla_protocol::EntityKind;
 use bevy::camera::primitives::Aabb;
@@ -245,7 +243,7 @@ type PickRoots<'w, 's> = Query<
     (
         Entity,
         Has<SelfPlayer>,
-        &'static GlobalTransform,
+        Option<&'static GlobalTransform>,
         &'static NetEntity,
         Option<&'static ModelAnimations>,
         Option<&'static AnimDriver>,
@@ -258,6 +256,18 @@ type PickRoots<'w, 's> = Query<
     With<Guid>,
 >;
 
+/// Mount bounds read during the broad phase for mounted units.
+type MountBounds<'w, 's> = Query<
+    'w,
+    's,
+    (
+        &'static GlobalTransform,
+        Option<&'static ModelAnimations>,
+        Option<&'static AnimDriver>,
+    ),
+    With<crate::entities::mount::MountBody>,
+>;
+
 /// The unit pick's inputs, as one [`SystemParam`] the hover and the press share.
 #[derive(bevy::ecs::system::SystemParam)]
 pub(super) struct UnitPicker<'w, 's> {
@@ -266,6 +276,7 @@ pub(super) struct UnitPicker<'w, 's> {
     // Our own body joins the pick only while a targeting word takes it (`0x6e61a0`).
     target_state: TargetHoverState<'w, 's>,
     roots: PickRoots<'w, 's>,
+    mount_bounds: MountBounds<'w, 's>,
     // The part children of every pick model root: body, worn items and mount.
     child_sets: Query<'w, 's, &'static Children>,
     parts: PosedParts<'w, 's>,
@@ -275,7 +286,6 @@ pub(super) struct UnitPicker<'w, 's> {
         'w,
         's,
         (
-            &'static ChildOf,
             &'static Aabb,
             &'static GlobalTransform,
             Option<&'static InheritedVisibility>,
@@ -322,6 +332,7 @@ impl UnitPicker<'_, '_> {
             pose,
             target_state,
             roots,
+            mount_bounds,
             child_sets,
             parts,
             meshes,
@@ -330,8 +341,9 @@ impl UnitPicker<'_, '_> {
 
         // ── Broad phase, then pass 1 and pass 2 ──
         let mut candidates: Vec<Candidate> = Vec::new();
-        // Units with skinned parts: out of the box fallback even when the broad phase rejects them.
-        let mut faithful: HashSet<Entity> = HashSet::new();
+        // Candidate units with no skinned parts: tested by the AABB box fallback below without
+        // scanning every skinned unit's `CreaturePickPart` children.
+        let mut skinless: Vec<Entity> = Vec::new();
         for (entity, is_self, gt, net, anims, drv, store, children, mount_child, drawn, held) in
             roots.iter()
         {
@@ -340,27 +352,47 @@ impl UnitPicker<'_, '_> {
             if !target_state.is_candidate(entity, net.kind, is_self, store) {
                 continue;
             }
-            // Not drawn, not clickable. Checked before `faithful.insert`, so an undrawn unit is out
-            // by this rule, not by its exclusion from the box fallback.
+            // Not drawn, not clickable. Checked before `skinless` / broad phase so an undrawn
+            // unit is excluded everywhere.
             if !drawn.is_none_or(|v| v.get()) {
                 continue;
             }
             let Some(children) = children else { continue };
             let worn = held.map_or(&[][..], |h| h.spawned_slots().as_slice());
-            // Membership in `faithful` is decided before the broad phase rejects; the parts are
-            // collected below, for the survivors only.
             if !children.iter().any(|c| parts.contains(c)) && worn.iter().all(Option::is_none) {
+                skinless.push(entity);
                 continue; // static/cube unit → the AABB fallback below
             }
-            faithful.insert(entity);
             // Broad phase: the playing sequence's bounds sphere, scaled by `OBJECT_FIELD_SCALE_X`.
-            // An unauthored radius passes (the reference uses the header sphere), as does a mounted
-            // unit (the reference sizes it from the mount's box).
+            // An unauthored radius passes (the reference uses the header sphere); a mounted unit
+            // uses a conservative sphere around its mount's bounds padded for the rider.
             let clip = match (anims, drv) {
                 (Some(a), Some(d)) => d.active_anim().and_then(|id| a.find(id)),
                 _ => None,
             };
-            if let Some(c) = clip.filter(|c| c.bounds_radius > 0.0 && mount_child.is_none()) {
+            if let Some(mc) = mount_child {
+                if let Ok((m_gt, m_anims, m_drv)) = mount_bounds.get(mc.0) {
+                    let m_clip = match (m_anims, m_drv) {
+                        (Some(a), Some(d)) => d.active_anim().and_then(|id| a.find(id)),
+                        _ => None,
+                    };
+                    if let Some(mc_clip) = m_clip.filter(|c| c.bounds_radius > 0.0) {
+                        let m_centre = m_gt.transform_point(mc_clip.bounds_center);
+                        let rider_r = match (gt, clip) {
+                            (Some(gt), Some(c)) if c.bounds_radius > 0.0 => {
+                                c.bounds_radius * gt.scale().max_element()
+                            }
+                            _ => 2.5,
+                        };
+                        let radius =
+                            mc_clip.bounds_radius * m_gt.scale().max_element() + rider_r + 2.5;
+                        let along = (m_centre - origin).dot(dir).max(0.0);
+                        if (m_centre - origin - dir * along).length_squared() > radius * radius {
+                            continue;
+                        }
+                    }
+                }
+            } else if let (Some(gt), Some(c)) = (gt, clip.filter(|c| c.bounds_radius > 0.0)) {
                 let centre = gt.transform_point(c.bounds_center);
                 let radius = c.bounds_radius * gt.scale().max_element();
                 // Reject when the ray's closest approach exceeds the radius; a centre behind the
@@ -423,30 +455,24 @@ impl UnitPicker<'_, '_> {
 
         // ── The box fallback, for skinless units only ──
         // The nearest part per parent is the union's hit; `dir` is normalized, so `t` is a world
-        // distance like the hits above.
-        for (child_of, aabb, gt, drawn) in meshes.iter() {
-            // Not drawn, not clickable: a part inherits its root's visibility.
-            if !drawn.is_none_or(|v| v.get()) {
-                continue;
-            }
-            let parent = child_of.parent();
-            if faithful.contains(&parent) {
-                continue; // posed-mesh-tested above
-            }
-            // The same candidates as the posed pick. A bone pile lands here: its corpse model has
-            // no skeleton, so only this box test can pick it.
-            let Ok((_, parent_net)) = units.get(parent) else {
+        // distance like the hits above. A bone pile lands here: its corpse model has no skeleton,
+        // so only this box test can pick it.
+        for &parent in &skinless {
+            let Ok(kids) = child_sets.get(parent) else {
                 continue;
             };
-            let root = roots.get(parent).ok();
-            let is_self = root.as_ref().is_some_and(|root| root.1);
-            let store = root.and_then(|root| root.6);
-            if !target_state.is_candidate(parent, parent_net.kind, is_self, store) {
-                continue;
-            }
-            if let Some(t) = ray_mesh_bounds(origin, dir, aabb, gt) {
-                if best.is_none_or(|(bt, _)| t < bt) {
-                    best = Some((t, parent));
+            for child in kids.iter() {
+                let Ok((aabb, gt, drawn)) = meshes.get(child) else {
+                    continue;
+                };
+                // Not drawn, not clickable: a part inherits its root's visibility.
+                if !drawn.is_none_or(|v| v.get()) {
+                    continue;
+                }
+                if let Some(t) = ray_mesh_bounds(origin, dir, aabb, gt) {
+                    if best.is_none_or(|(bt, _)| t < bt) {
+                        best = Some((t, parent));
+                    }
                 }
             }
         }
