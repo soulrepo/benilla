@@ -29,31 +29,42 @@ fn compose_rig_models(
     mut rigs: Query<&mut RigPose, Without<AnimParked>>,
     mut anchors: Query<&mut Transform>,
 ) {
-    // Parallel: each rig folds its own local chain into `model`.
+    // Parallel: each rig folds its own local chain into `model` and decomposes its anchor
+    // transforms off the main thread.
     rigs.par_iter_mut().for_each(|rig| {
         if !rig.pose_dirty || rig.lod_skip {
             return;
         }
-        rig.into_inner().compose();
-    });
-    // Serial: re-seat consumer anchors (only rigs that actually hold anchors).
-    for rig in &rigs {
-        if !rig.pose_dirty || rig.lod_skip || rig.anchors.is_empty() {
-            continue;
-        }
+        let rig = rig.into_inner();
+        rig.compose();
+        rig.anchor_transforms.clear();
         for &(bone, anchor) in &rig.anchors {
             let Some(m) = rig.model.get(bone as usize) else {
                 continue;
             };
-            let Ok(mut t) = anchors.get_mut(anchor) else {
-                continue;
-            };
             let (scale, rotation, translation) = m.to_scale_rotation_translation();
-            *t = Transform {
-                translation,
-                rotation,
-                scale,
-            };
+            rig.anchor_transforms.push((
+                anchor,
+                Transform {
+                    translation,
+                    rotation,
+                    scale,
+                },
+            ));
+        }
+    });
+    // Serial: apply pre-decomposed transforms only when changed so static anchors do not dirty
+    // transform propagation trees.
+    for rig in &rigs {
+        if !rig.pose_dirty || rig.lod_skip || rig.anchor_transforms.is_empty() {
+            continue;
+        }
+        for &(anchor, tf) in &rig.anchor_transforms {
+            if let Ok(mut t) = anchors.get_mut(anchor) {
+                if *t != tf {
+                    *t = tf;
+                }
+            }
         }
     }
 }

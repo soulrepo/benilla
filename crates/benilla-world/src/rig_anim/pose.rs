@@ -35,6 +35,8 @@ pub struct RigPose {
     pub(crate) has_special: bool,
     /// Consumer anchors by bone, children of [`Self::joints_root`], re-seated by the compose pass.
     pub anchors: Vec<(u16, Entity)>,
+    /// Pre-decomposed anchor transforms written in parallel by `compose_rig_models`.
+    pub(crate) anchor_transforms: Vec<(Entity, Transform)>,
     /// `locals` changed since the last world pass; starts raised so the bind pose is written.
     pub pose_dirty: bool,
     /// Distance-LOD rate gate: when set for this frame, pose evaluation, global sequences, and
@@ -77,6 +79,7 @@ impl RigPose {
                 .iter()
                 .any(|j| j.billboard.is_some() || j.parent_arm.is_some()),
             anchors: Vec::new(),
+            anchor_transforms: Vec::new(),
             pose_dirty: true,
             lod_skip: false,
             palette_scratch: Vec::new(),
@@ -93,6 +96,17 @@ impl RigPose {
     /// from it; a model frame is a similarity, so this agrees with the world pass's arm. M2 bones
     /// are parent-sorted; a malformed child whose parent follows it composes from the root.
     pub(crate) fn compose(&mut self) {
+        if !self.has_special {
+            for i in 0..self.locals.len() {
+                let local = self.locals[i].compute_affine();
+                let parent = match usize::try_from(self.parents[i]).ok().filter(|&p| p < i) {
+                    Some(p) => self.model[p],
+                    None => Affine3A::IDENTITY,
+                };
+                self.model[i] = parent * local;
+            }
+            return;
+        }
         for i in 0..self.locals.len() {
             let local = self.locals[i].compute_affine();
             let parent = match usize::try_from(self.parents[i]).ok().filter(|&p| p < i) {
