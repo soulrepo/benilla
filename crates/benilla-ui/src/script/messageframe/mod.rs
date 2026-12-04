@@ -15,7 +15,7 @@ use crate::widget::{FrameHandle, InsertMode, KindState, MessageLine, Viewport};
 
 use super::layout::FramePaint;
 use super::{
-    ExtractedQuad, FontShadow, JustifyH, JustifyV, LineMeasureRequest, Model, Outline, QuadContent,
+    FontShadow, JustifyH, JustifyV, LineMeasureRequest, Model, Outline,
     UiScript,
 };
 
@@ -644,7 +644,7 @@ impl UiScript {
         z: u128,
         paint: FramePaint,
         clip: Option<Rect>,
-        out: &mut Vec<ExtractedQuad>,
+        out: &mut super::extract::QuadSink<'_>,
     ) {
         let Some(frame) = model.arena.frame(fh) else {
             return;
@@ -717,50 +717,46 @@ impl UiScript {
             if !line.shown || line.alpha <= 0.0 {
                 continue; // faded: holds its rows, draws nothing
             }
-            out.push(ExtractedQuad {
-                target: ZTarget::Frame(fh),
+            let shown = shown_text(model.european_numbers, &frame.kind_state, &line.text);
+            out.push_text(
+                ZTarget::Frame(fh),
                 z,
-                rect: Some(Rect::new(bottom, fr.left, top, fr.right)),
-                alpha: paint.alpha,
-                clip: line_clip,
-                content: QuadContent::Text {
-                    text: Some(
-                        shown_text(model.european_numbers, &frame.kind_state, &line.text)
-                            .into_owned(),
-                    ),
-                    color: Some([
-                        f32::from(line.color[0]) / 255.0,
-                        f32::from(line.color[1]) / 255.0,
-                        f32::from(line.color[2]) / 255.0,
-                        line.alpha,
-                    ]),
-                    // Each line string follows the frame's font, its justify included (`0x7888fd`).
-                    justify_h: font.justify_h,
-                    // The band is exactly the wrapped block's height, so Top fills it.
-                    justify_v: JustifyV::Top,
-                    font: font.path.clone(),
-                    // The font's own shadow, ChatFontNormal's black at `(1,-1)`.
-                    shadow: font.shadow.map(|s| s.drawn(model.layout_units())),
-                    font_height: font.height,
-                    text_height: None, // message lines have no SetTextHeight
-                    outline: font.outline,
-                    monochrome: font.monochrome,
-                    // The line string's own field, clamped; the host snaps it.
-                    spacing: font.spacing.max(0.0),
-                    alpha_gradient: None,
-                    world_seat: false, // interface, not world
-                    edit_line: false,
-                    // A line is a FontString with the flag off and no `maxLines` (`0x7865f0`).
-                    non_space_wrap: false,
-                    max_lines: 0,
-                    // Only the scrolling class gives its lines link buttons (`0x788ce7`).
-                    link_owner: reverse.then_some(fh),
-                },
-                scale: paint.scale,
-            });
+                Some(Rect::new(bottom, fr.left, top, fr.right)),
+                paint.alpha,
+                line_clip,
+                paint.scale,
+                Some(shown.as_ref()),
+                Some([
+                    f32::from(line.color[0]) / 255.0,
+                    f32::from(line.color[1]) / 255.0,
+                    f32::from(line.color[2]) / 255.0,
+                    line.alpha,
+                ]),
+                // Each line string follows the frame's font, its justify included (`0x7888fd`).
+                font.justify_h,
+                // The band is exactly the wrapped block's height, so Top fills it.
+                JustifyV::Top,
+                font.path.as_deref(),
+                font.height,
+                None, // message lines have no SetTextHeight
+                // The font's own shadow, ChatFontNormal's black at `(1,-1)`.
+                font.shadow.map(|s| s.drawn(model.layout_units())),
+                font.outline,
+                font.monochrome,
+                // The line string's own field, clamped; the host snaps it.
+                font.spacing.max(0.0),
+                None,
+                false, // interface, not world
+                false,
+                // A line is a FontString with the flag off and no `maxLines` (`0x7865f0`).
+                false,
+                0,
+                // Only the scrolling class gives its lines link buttons (`0x788ce7`).
+                reverse.then_some(fh),
+            );
         }
         if reverse {
-            out[first..].reverse();
+            out.reverse_from(first);
         }
     }
 }

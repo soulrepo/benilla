@@ -8,6 +8,277 @@ use crate::widget::FrameHandle;
 use super::clip::DrawClips;
 use super::{colorselect, layer_batch, slider, ExtractedQuad, QuadContent, TexCoords, UiScript};
 
+/// Copy `src` into `dst`, reusing `dst`'s heap allocation (and skipping the copy when equal).
+#[inline]
+fn reuse_opt_string(dst: &mut Option<String>, src: Option<&str>) {
+    match (dst.as_mut(), src) {
+        (Some(d), Some(s)) => {
+            if d.as_str() != s {
+                d.clear();
+                d.push_str(s);
+            }
+        }
+        (None, Some(s)) => *dst = Some(s.to_owned()),
+        (Some(_), None) => *dst = None,
+        (None, None) => {}
+    }
+}
+
+/// In-place writer over a caller-owned `Vec<ExtractedQuad>` that reuses existing slots and their
+/// heap-allocated `String` buffers inside `QuadContent::Texture` / `QuadContent::Text` across
+/// frames instead of dropping and re-allocating thousands of strings every frame.
+pub(super) struct QuadSink<'a> {
+    out: &'a mut Vec<ExtractedQuad>,
+    len: usize,
+}
+
+impl<'a> QuadSink<'a> {
+    fn new(out: &'a mut Vec<ExtractedQuad>) -> Self {
+        Self { out, len: 0 }
+    }
+
+    #[inline]
+    pub(super) fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    pub(super) fn reverse_from(&mut self, first: usize) {
+        self.out[first..self.len].reverse();
+    }
+
+    fn finish(self) -> &'a mut Vec<ExtractedQuad> {
+        self.out.truncate(self.len);
+        self.out
+    }
+
+    fn push_other(&mut self, quad: ExtractedQuad) {
+        if self.len < self.out.len() {
+            self.out[self.len] = quad;
+        } else {
+            self.out.push(quad);
+        }
+        self.len += 1;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_texture(
+        &mut self,
+        target: ZTarget,
+        z: u128,
+        rect: Option<Rect>,
+        alpha: f32,
+        clip: Option<Rect>,
+        scale: f32,
+        path: Option<&str>,
+        color: Option<[f32; 4]>,
+        gradient: Option<[[f32; 4]; 4]>,
+        blend: crate::script::BlendMode,
+        tex_coords: Option<TexCoords>,
+        wrap: bool,
+        circular: bool,
+        portrait_unit: Option<&str>,
+        rotation: f32,
+        desaturated: bool,
+    ) {
+        if self.len < self.out.len() {
+            let slot = &mut self.out[self.len];
+            slot.target = target;
+            slot.z = z;
+            slot.rect = rect;
+            slot.alpha = alpha;
+            slot.clip = clip;
+            slot.scale = scale;
+            if let QuadContent::Texture {
+                path: dst_path,
+                color: dst_color,
+                gradient: dst_grad,
+                blend: dst_blend,
+                tex_coords: dst_tc,
+                wrap: dst_wrap,
+                circular: dst_circ,
+                portrait_unit: dst_pu,
+                rotation: dst_rot,
+                desaturated: dst_desat,
+            } = &mut slot.content
+            {
+                reuse_opt_string(dst_path, path);
+                *dst_color = color;
+                *dst_grad = gradient;
+                *dst_blend = blend;
+                *dst_tc = tex_coords;
+                *dst_wrap = wrap;
+                *dst_circ = circular;
+                reuse_opt_string(dst_pu, portrait_unit);
+                *dst_rot = rotation;
+                *dst_desat = desaturated;
+                self.len += 1;
+                return;
+            }
+            slot.content = QuadContent::Texture {
+                path: path.map(str::to_owned),
+                color,
+                gradient,
+                blend,
+                tex_coords,
+                wrap,
+                circular,
+                portrait_unit: portrait_unit.map(str::to_owned),
+                rotation,
+                desaturated,
+            };
+        } else {
+            self.out.push(ExtractedQuad {
+                target,
+                z,
+                rect,
+                alpha,
+                clip,
+                scale,
+                content: QuadContent::Texture {
+                    path: path.map(str::to_owned),
+                    color,
+                    gradient,
+                    blend,
+                    tex_coords,
+                    wrap,
+                    circular,
+                    portrait_unit: portrait_unit.map(str::to_owned),
+                    rotation,
+                    desaturated,
+                },
+            });
+        }
+        self.len += 1;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn push_text(
+        &mut self,
+        target: ZTarget,
+        z: u128,
+        rect: Option<Rect>,
+        alpha: f32,
+        clip: Option<Rect>,
+        scale: f32,
+        text: Option<&str>,
+        color: Option<[f32; 4]>,
+        justify_h: crate::script::JustifyH,
+        justify_v: crate::script::JustifyV,
+        font: Option<&str>,
+        font_height: Option<f32>,
+        text_height: Option<f32>,
+        shadow: Option<crate::script::TextShadow>,
+        outline: crate::script::Outline,
+        monochrome: bool,
+        spacing: f32,
+        alpha_gradient: Option<(f32, f32)>,
+        world_seat: bool,
+        edit_line: bool,
+        non_space_wrap: bool,
+        max_lines: u32,
+        link_owner: Option<FrameHandle>,
+    ) {
+        if self.len < self.out.len() {
+            let slot = &mut self.out[self.len];
+            slot.target = target;
+            slot.z = z;
+            slot.rect = rect;
+            slot.alpha = alpha;
+            slot.clip = clip;
+            slot.scale = scale;
+            if let QuadContent::Text {
+                text: dst_text,
+                color: dst_color,
+                justify_h: dst_jh,
+                justify_v: dst_jv,
+                font: dst_font,
+                font_height: dst_fh,
+                text_height: dst_th,
+                shadow: dst_shadow,
+                outline: dst_outline,
+                monochrome: dst_mono,
+                spacing: dst_spacing,
+                alpha_gradient: dst_ag,
+                world_seat: dst_ws,
+                edit_line: dst_el,
+                non_space_wrap: dst_nsw,
+                max_lines: dst_ml,
+                link_owner: dst_lo,
+            } = &mut slot.content
+            {
+                reuse_opt_string(dst_text, text);
+                *dst_color = color;
+                *dst_jh = justify_h;
+                *dst_jv = justify_v;
+                reuse_opt_string(dst_font, font);
+                *dst_fh = font_height;
+                *dst_th = text_height;
+                *dst_shadow = shadow;
+                *dst_outline = outline;
+                *dst_mono = monochrome;
+                *dst_spacing = spacing;
+                *dst_ag = alpha_gradient;
+                *dst_ws = world_seat;
+                *dst_el = edit_line;
+                *dst_nsw = non_space_wrap;
+                *dst_ml = max_lines;
+                *dst_lo = link_owner;
+                self.len += 1;
+                return;
+            }
+            slot.content = QuadContent::Text {
+                text: text.map(str::to_owned),
+                color,
+                justify_h,
+                justify_v,
+                font: font.map(str::to_owned),
+                font_height,
+                text_height,
+                shadow,
+                outline,
+                monochrome,
+                spacing,
+                alpha_gradient,
+                world_seat,
+                edit_line,
+                non_space_wrap,
+                max_lines,
+                link_owner,
+            };
+        } else {
+            self.out.push(ExtractedQuad {
+                target,
+                z,
+                rect,
+                alpha,
+                clip,
+                scale,
+                content: QuadContent::Text {
+                    text: text.map(str::to_owned),
+                    color,
+                    justify_h,
+                    justify_v,
+                    font: font.map(str::to_owned),
+                    font_height,
+                    text_height,
+                    shadow,
+                    outline,
+                    monochrome,
+                    spacing,
+                    alpha_gradient,
+                    world_seat,
+                    edit_line,
+                    non_space_wrap,
+                    max_lines,
+                    link_owner,
+                },
+            });
+        }
+        self.len += 1;
+    }
+}
+
 /// Reusable scratch buffers for [`UiScript::extract_into`] so steady-state frames allocate none.
 #[derive(Default)]
 struct ExtractScratch {
@@ -93,10 +364,10 @@ impl UiScript {
         self.model_mut().texels.flush();
         let model = self.model_ref();
         let (list, scopes) = order::traversal_with_scopes(&model.arena);
-        out.clear();
         if out.capacity() == 0 {
             out.reserve(list.len() / 2);
         }
+        let mut sink = QuadSink::new(out);
         let default_data = super::RegionData::default();
         let no_simple_html = model.simple_html.is_empty();
         let has_movies = model.has_movies();
@@ -125,13 +396,10 @@ impl UiScript {
                 let Some(clip) = clips.clip(scope) else {
                     continue;
                 };
-                // A region's texture, which ranks it in the batch sort.
-                let mut region_tex = None;
-                let mut has_message_lines = false;
-                let (rect, alpha, content, clip, scale) = match target {
+                match target {
                     ZTarget::Frame(fh) => {
                         let frame = model.arena.frame(fh);
-                        has_message_lines = match frame.map(|f| &f.kind_state) {
+                        let has_message_lines = match frame.map(|f| &f.kind_state) {
                             Some(crate::widget::KindState::ScrollingMessage(smf)) => {
                                 !smf.lines.is_empty()
                             }
@@ -183,7 +451,7 @@ impl UiScript {
                                         zkey.content(order::DrawLayer::Artwork).raw(),
                                         paint,
                                         clip,
-                                        out,
+                                        &mut sink,
                                     );
                                 }
                             }
@@ -191,7 +459,44 @@ impl UiScript {
                         }
                         let alpha = frame.map_or(1.0, |f| crate::color::alpha_f32(f.alpha));
                         let scale = frame.map(|f| f.effective_scale).unwrap_or(1.0);
-                        (model.frame_rect(fh), alpha, content, clip, scale)
+                        let rect = model.frame_rect(fh);
+                        // A `Model` frame's scene draws in its bucket's ARTWORK batch, last:
+                        // `0x76fb00` drains quads, text, then render callbacks, and `0x76d160`
+                        // registers the model's callback for layer 2 only (`0x76d17f cmp ebx,2`).
+                        // A movie's picture likewise: `0x78d650` registers its callback for layer
+                        // 2 alone.
+                        let z = match &content {
+                            QuadContent::ModelPane { .. } | QuadContent::Movie { .. } => {
+                                zkey.callback(order::DrawLayer::Artwork).raw()
+                            }
+                            _ => zkey.raw(),
+                        };
+                        sink.push_other(ExtractedQuad {
+                            target,
+                            z,
+                            rect,
+                            alpha,
+                            content,
+                            clip,
+                            scale,
+                        });
+                        // A ScrollingMessageFrame adds one Text quad per visible ring line,
+                        // stacked bottom-up with each line's fade alpha; the ring lives in its
+                        // kind state, not in FontStrings.
+                        if has_message_lines {
+                            if let Some(fr) = rect {
+                                let paint = super::layout::FramePaint { alpha, scale };
+                                Self::emit_message_lines(
+                                    &model,
+                                    fh,
+                                    fr,
+                                    zkey.content(order::DrawLayer::Artwork).raw(),
+                                    paint,
+                                    clip,
+                                    &mut sink,
+                                );
+                            }
+                        }
                     }
                     ZTarget::Region(rh) => {
                         let region = model.arena.region(rh);
@@ -348,7 +653,7 @@ impl UiScript {
                         {
                             continue;
                         }
-                        region_tex = data.tex.id();
+                        let region_tex = data.tex.id();
                         // A region draws at its resolved rect: drawable regions carry anchors
                         // (authored, or `region::implicit_creation_anchor`), so a region that
                         // never resolved draws nowhere, as in the reference. After a failed
@@ -361,7 +666,7 @@ impl UiScript {
                             });
                         }
                         // Unresolved FontStrings draw nothing and never participate in
-                        // `batch_quads`; skip before cloning `text` / `font_path`.
+                        // `batch_quads`; skip before touching strings.
                         if paint_only && is_text && rect.is_none() {
                             continue;
                         }
@@ -387,45 +692,68 @@ impl UiScript {
                                 )
                             });
                         }
+                        // A region draws at its owner's scale: only frames carry one (`0x76ac90`).
+                        let scale = owner_frame.map(|f| f.effective_scale).unwrap_or(1.0);
+                        let z = zkey.raw();
                         // Generated art fills only an empty slot (`ColorPickerFrame.xml` sets
                         // none).
-                        let content = if let Some(art) = color_art
+                        if let Some(art) = color_art
                             .filter(|_| data.tex.path().is_none() && data.tex.fill().is_none())
                         {
-                            art
+                            if let Some(batch) = order::quad_batch(z) {
+                                sc.batch_quads.push(layer_batch::BatchQuad {
+                                    index: sink.len(),
+                                    batch,
+                                    rank: 0,
+                                });
+                            }
+                            sink.push_other(ExtractedQuad {
+                                target,
+                                z,
+                                rect,
+                                alpha,
+                                content: art,
+                                clip,
+                                scale,
+                            });
                         } else if is_text {
                             let spacing = data.line_gap();
                             let text_height = data.text_height(model.layout_units());
                             let font_height = data.font_height_script(model.layout_units());
                             let text_color = data.vertex_color_or_white();
                             let (edit_line, edit_multi_wrap) = edit_box_flags;
-                            QuadContent::Text {
-                                text: data.text.clone(),
+                            sink.push_text(
+                                target,
+                                z,
+                                rect,
+                                alpha,
+                                clip,
+                                scale,
+                                data.text.as_deref(),
                                 // The slot's colour as `0x77f8c0` answers it: an empty one, or one
                                 // set to white that stored nothing (`0x77f766`), draws white.
-                                color: Some(text_color.to_f32()),
+                                Some(text_color.to_f32()),
                                 // The gx translator's answer, not the getter's: a cleared axis
                                 // draws CENTER/MIDDLE (`0x44d420`), where `GetJustifyH` says
                                 // "UNKNOWN".
-                                justify_h: data.justify.paint_h(),
-                                justify_v: data.justify.paint_v(),
-                                font: data.font_path.clone(),
+                                data.justify.paint_h(),
+                                data.justify.paint_v(),
+                                data.font_path.as_deref(),
                                 font_height,
                                 text_height,
-                                shadow: data.font_shadow.map(|s| s.drawn(model.layout_units())),
-                                outline: data.outline,
-                                monochrome: data.monochrome,
+                                data.font_shadow.map(|s| s.drawn(model.layout_units())),
+                                data.outline,
+                                data.monochrome,
                                 spacing,
-                                alpha_gradient: data.alpha_gradient,
+                                data.alpha_gradient,
                                 // The owner's property: an addon's strings on a plate slide with
                                 // it.
-                                world_seat: owner
-                                    .is_some_and(|o| super::nameplate::is_world_seated(&model, o)),
+                                owner.is_some_and(|o| super::nameplate::is_world_seated(&model, o)),
                                 edit_line,
-                                non_space_wrap: data.non_space_wrap || edit_multi_wrap,
-                                max_lines: data.max_lines,
+                                data.non_space_wrap || edit_multi_wrap,
+                                data.max_lines,
                                 // A block of the SimpleHTML's last `SetText` (`0x78b011`).
-                                link_owner: if no_simple_html {
+                                if no_simple_html {
                                     None
                                 } else {
                                     owner.filter(|o| {
@@ -435,7 +763,7 @@ impl UiScript {
                                             .is_some_and(|st| st.blocks.contains(&rh))
                                     })
                                 },
-                            }
+                            );
                         } else {
                             // The draw gate is the texture slot, never the colour (`0x7706e0`:
                             // empty `+0xcc` emits nothing): a vertex colour or a gradient alone is
@@ -444,9 +772,25 @@ impl UiScript {
                             let has_path = data.tex.path().is_some();
                             let has_texture = has_path || fill.is_some();
                             let wrap = data.tex.wrap();
-                            QuadContent::Texture {
-                                path: data.tex.path().clone(),
-                                color: has_texture
+                            if let (Some(rank), Some(batch)) = (
+                                region_tex.map(|id| model.texels.stamp(id)),
+                                order::quad_batch(z),
+                            ) {
+                                sc.batch_quads.push(layer_batch::BatchQuad {
+                                    index: sink.len(),
+                                    batch,
+                                    rank,
+                                });
+                            }
+                            sink.push_texture(
+                                target,
+                                z,
+                                rect,
+                                alpha,
+                                clip,
+                                scale,
+                                data.tex.path().as_deref(),
+                                has_texture
                                     .then(|| {
                                         let mut tint =
                                             data.vertex_color.map(crate::color::Rgba8::to_f32);
@@ -461,88 +805,31 @@ impl UiScript {
                                     .flatten(),
                                 // The quad record carries the four colours with stride 4
                                 // (`0x77304d`), one per vertex, each times the texel.
-                                gradient: data
-                                    .gradient
+                                data.gradient
                                     .filter(|_| has_texture)
                                     .map(|g| g.vertex_colors()),
-                                blend: drawn_blend(
+                                drawn_blend(
                                     data.blend,
                                     owner_frame.map_or(1.0, |f| crate::color::alpha_f32(f.alpha)),
                                     data.alpha.map_or(1.0, crate::color::alpha_f32),
                                     data.vertex_color.map(crate::color::Rgba8::to_f32),
                                     data.gradient.map(|g| g.vertex_colors()),
                                 ),
-                                tex_coords: data.tex_coords,
+                                data.tex_coords,
                                 wrap,
-                                circular: data.circular,
-                                portrait_unit: data.portrait_unit.clone(),
-                                rotation: data.rotation,
+                                data.circular,
+                                data.portrait_unit.as_deref(),
+                                data.rotation,
                                 // Real art only: a solid here is a tint on a white texel, where
                                 // the reference's is a texel block it would grey. No stock caller
                                 // desaturates a solid.
-                                desaturated: data.desaturated && has_path,
-                            }
-                        };
-                        // A region draws at its owner's scale: only frames carry one (`0x76ac90`).
-                        let scale = owner_frame.map(|f| f.effective_scale).unwrap_or(1.0);
-                        (rect, alpha, content, clip, scale)
-                    }
-                };
-                // A `Model` frame's scene draws in its bucket's ARTWORK batch, last: `0x76fb00`
-                // drains quads, text, then render callbacks, and `0x76d160` registers the model's
-                // callback for layer 2 only (`0x76d17f cmp ebx,2`). So the world map's player
-                // arrow draws over the zone overlays at the same level, below its own OVERLAY and
-                // HIGHLIGHT regions. A movie's picture likewise: `0x78d650` registers its callback
-                // for layer 2 alone.
-                let z = match &content {
-                    QuadContent::ModelPane { .. } | QuadContent::Movie { .. } => {
-                        zkey.callback(order::DrawLayer::Artwork).raw()
-                    }
-                    _ => zkey.raw(),
-                };
-                // A slot's texture by its stamp; the colour picker's two images, built when it
-                // loads (`0x78b580`, `0x78b8a0`), before anything a script sets.
-                let rank = match &content {
-                    QuadContent::Texture { .. } => region_tex.map(|id| model.texels.stamp(id)),
-                    QuadContent::ColorWheel | QuadContent::ColorValue { .. } => Some(0),
-                    _ => None,
-                };
-                if let (Some(rank), Some(batch)) = (rank, order::quad_batch(z)) {
-                    sc.batch_quads.push(layer_batch::BatchQuad {
-                        index: out.len(),
-                        batch,
-                        rank,
-                    });
-                }
-                out.push(ExtractedQuad {
-                    target,
-                    z,
-                    rect,
-                    alpha,
-                    content,
-                    clip,
-                    scale,
-                });
-                // A ScrollingMessageFrame adds one Text quad per visible ring line, stacked
-                // bottom-up with each line's fade alpha; the ring lives in its kind state, not in
-                // FontStrings.
-                if has_message_lines {
-                    if let (ZTarget::Frame(fh), Some(fr)) = (target, rect) {
-                        // The lines take the ARTWORK content key, where the client's message
-                        // strings live, over the BACKGROUND (hover box) art.
-                        let paint = super::layout::FramePaint { alpha, scale };
-                        Self::emit_message_lines(
-                            &model,
-                            fh,
-                            fr,
-                            zkey.content(order::DrawLayer::Artwork).raw(),
-                            paint,
-                            clip,
-                            out,
-                        );
+                                data.desaturated && has_path,
+                            );
+                        }
                     }
                 }
             }
+            let out = sink.finish();
             // Each layer batch's End sorts its quads by texture (`0x7731a0`).
             layer_batch::sort_batches(out, &sc.batch_quads, &mut sc.sort);
         });
