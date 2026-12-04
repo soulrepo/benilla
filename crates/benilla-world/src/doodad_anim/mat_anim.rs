@@ -145,9 +145,9 @@ pub fn sample_mat_anim(time: Res<Time>, hosts: Query<AlphaHost>, mut q: Query<&m
     let now = time.elapsed_secs();
     // The world clock in f64: a long-uptime f32 drifts whole milliseconds.
     let world = time.elapsed_secs_f64();
-    for mut m in &mut q {
+    q.par_iter_mut().for_each(|mut m| {
         if m.frozen {
-            continue;
+            return;
         }
         // A host with no player yet keeps its last slot at t = 0, a bind-posed model's pose.
         let (rig, clock) = m
@@ -157,7 +157,9 @@ pub fn sample_mat_anim(time: Res<Time>, hosts: Query<AlphaHost>, mut q: Query<&m
         let played = rig.and_then(|(p, a)| playing_seq(p, a));
         let (seq, elapsed) = match played {
             Some((seq, t)) => {
-                m.seq = Some(seq);
+                if m.seq != Some(seq) {
+                    m.bypass_change_detection().seq = Some(seq);
+                }
                 (Some(seq), t)
             }
             None if m.host.is_some() => (m.seq, 0.0),
@@ -166,9 +168,20 @@ pub fn sample_mat_anim(time: Res<Time>, hosts: Query<AlphaHost>, mut q: Query<&m
         // The gseq cursor is sceneNow − attach, the anchor stamped on the first pass, on the
         // host's own scene clock when it has one.
         let shared = clock.map_or(world, |c| c.0);
-        let attach = *m.gseq_attach.get_or_insert(shared);
-        m.current = m.anim.sample(seq, elapsed, shared - attach);
-    }
+        let attach = match m.gseq_attach {
+            Some(a) => a,
+            None => {
+                m.bypass_change_detection().gseq_attach = Some(shared);
+                shared
+            }
+        };
+        let next = m.anim.sample(seq, elapsed, shared - attach);
+        // Only mark `Changed<MatAnim>` when `current` actually moves so `apply_model_visibility`
+        // skips unchanged animated submeshes under a still camera.
+        if next.to_bits() != m.current.to_bits() {
+            m.current = next;
+        }
+    });
 }
 
 /// The scan marker: a part whose material can be a [`UvAnimMaterials`] or [`TintAnimMaterials`]
