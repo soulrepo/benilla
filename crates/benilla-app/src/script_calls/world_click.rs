@@ -54,7 +54,7 @@ impl InputHost<'_, '_> {
         script: &mut UiScript,
         f: impl FnOnce(&mut UiScript) -> R,
     ) -> R {
-        if self.set.p1_valid().is_none() {
+        if (script.keeps_calls() || !self.set.p1_was_valid()) && self.set.p1_valid().is_none() {
             return f(script);
         }
         script.hosted(&mut Tracing(self), f)

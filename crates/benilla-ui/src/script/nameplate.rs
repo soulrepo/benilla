@@ -252,6 +252,10 @@ impl NamePlates {
     }
 
     /// Whether the `0x7cba30` veto refuses `frame`: only a plate, only while the veto stands.
+    pub(crate) fn is_vetoed(&self) -> bool {
+        self.hit_test_vetoed
+    }
+
     pub(crate) fn vetoes(&self, frame: FrameHandle) -> bool {
         self.hit_test_vetoed && self.by_frame.contains_key(&frame)
     }

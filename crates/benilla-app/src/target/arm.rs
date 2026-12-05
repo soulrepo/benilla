@@ -342,7 +342,15 @@ fn settle(world: &mut World, at: Option<Vec2>) {
 /// legs for what no call dispatched.
 pub(crate) fn run_world_clicks(world: &mut World) {
     settle(world, None);
-    world.run_schedule(WorldClickLegs);
+    let has_interact = world
+        .get_resource::<Messages<super::Interact>>()
+        .is_some_and(|m| !m.is_empty());
+    let has_casts = world
+        .get_resource::<crate::ui_action::ClickCasts>()
+        .is_some_and(|c| !c.0.is_empty());
+    if has_interact || has_casts {
+        world.run_schedule(WorldClickLegs);
+    }
 }
 
 #[cfg(test)]

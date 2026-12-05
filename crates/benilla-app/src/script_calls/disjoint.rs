@@ -241,6 +241,7 @@ pub(crate) struct PairState<A, B> {
     first: A,
     second: B,
     second_lent: bool,
+    second_was_valid: bool,
 }
 
 // SAFETY: as [`disjoint_set!`]'s: both members' access registered and checked against what the
@@ -254,6 +255,7 @@ unsafe impl<A: SystemParam, B: SystemParam> SystemParam for Pair<'_, '_, A, B> {
             first: A::init_state(world),
             second: B::init_state(world),
             second_lent: false,
+            second_was_valid: false,
         }
     }
 
@@ -346,6 +348,13 @@ impl<A: SystemParam, B: SystemParam> Pair<'_, '_, A, B> {
 }
 
 impl<A: SystemParam, T: SystemParam> Pair<'_, '_, A, Option<T>> {
+    /// Whether `T` validated on the last run that checked it: lets live frames defer validation
+    /// until a `CallHost` method is actually invoked, while minimal test worlds still validate
+    /// eagerly on frame 1 and preserve refusal / `keep_calls` semantics.
+    pub(crate) fn p1_was_valid(&self) -> bool {
+        self.states.second_was_valid
+    }
+
     /// The second member as `p1` lends it, validated once a run: nothing adds or removes a resource
     /// or an entity mid-run.
     pub(crate) fn p1_valid(&mut self) -> Option<SystemParamItem<'_, '_, T>> {
@@ -354,9 +363,106 @@ impl<A: SystemParam, T: SystemParam> Pair<'_, '_, A, Option<T>> {
         let valid = *self
             .valid
             .get_or_insert_with(|| unsafe { T::validate_param(states, meta, world) }.is_ok());
+        self.states.second_was_valid = valid;
         self.states.second_lent |= valid;
         // SAFETY: as above, and `T` validated in this run.
         valid.then(|| unsafe { T::get_param(states, meta, world, self.change_tick) })
+    }
+}
+
+/// An optional `SystemParam` validated lazily on demand instead of before every system run:
+/// systems that take `HostedVm` but make no `CallHost` calls on a frame pay zero `validate_param`
+/// cost and skip `apply`/`queue`.
+pub(crate) struct Lazy<'w, 's, T: SystemParam> {
+    state: &'s mut LazyState<T::State>,
+    meta: SystemMeta,
+    world: UnsafeWorldCell<'w>,
+    change_tick: Tick,
+    valid: Option<bool>,
+}
+
+#[doc(hidden)]
+pub(crate) struct LazyState<S> {
+    inner: S,
+    lent: bool,
+    was_valid: bool,
+}
+
+// SAFETY: registers `T`'s full access at init and validates `T` before lending via `get_param`.
+unsafe impl<T: SystemParam> SystemParam for Lazy<'_, '_, T> {
+    type State = LazyState<T::State>;
+    type Item<'w, 's> = Lazy<'w, 's, T>;
+
+    fn init_state(world: &mut World) -> Self::State {
+        LazyState {
+            inner: T::init_state(world),
+            lent: false,
+            was_valid: false,
+        }
+    }
+
+    fn init_access(
+        state: &Self::State,
+        meta: &mut SystemMeta,
+        access: &mut FilteredAccessSet,
+        world: &mut World,
+    ) {
+        T::init_access(&state.inner, meta, access, world);
+    }
+
+    fn apply(state: &mut Self::State, meta: &SystemMeta, world: &mut World) {
+        if std::mem::take(&mut state.lent) {
+            T::apply(&mut state.inner, meta, world);
+        }
+    }
+
+    fn queue(state: &mut Self::State, meta: &SystemMeta, world: DeferredWorld) {
+        if std::mem::take(&mut state.lent) {
+            T::queue(&mut state.inner, meta, world);
+        }
+    }
+
+    unsafe fn validate_param(
+        _state: &mut Self::State,
+        _meta: &SystemMeta,
+        _world: UnsafeWorldCell,
+    ) -> Result<(), SystemParamValidationError> {
+        Ok(())
+    }
+
+    unsafe fn get_param<'w, 's>(
+        state: &'s mut Self::State,
+        meta: &SystemMeta,
+        world: UnsafeWorldCell<'w>,
+        change_tick: Tick,
+    ) -> Self::Item<'w, 's> {
+        Lazy {
+            state,
+            meta: meta.clone(),
+            world,
+            change_tick,
+            valid: None,
+        }
+    }
+}
+
+impl<T: SystemParam> Lazy<'_, '_, T> {
+    /// Whether `T` validated on the last run that checked it.
+    pub(crate) fn was_valid(&self) -> bool {
+        self.state.was_valid
+    }
+
+    /// Validate `T` once for this run and lend its item if valid.
+    pub(crate) fn valid(&mut self) -> Option<SystemParamItem<'_, '_, T>> {
+        let (state, meta, world) = (&mut self.state.inner, &self.meta, self.world);
+        // SAFETY: `T`'s access was registered in `init_access`.
+        let valid = *self
+            .valid
+            .get_or_insert_with(|| unsafe { T::validate_param(state, meta, world) }.is_ok());
+        self.state.was_valid = valid;
+        self.state.lent |= valid;
+        // SAFETY: as above, and `T` validated in this run.
+        valid.then(|| unsafe { T::get_param(state, meta, world, self.change_tick) })
     }
 }
 

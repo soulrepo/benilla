@@ -1606,34 +1606,134 @@ pub(crate) fn lent<R>(
     }
 }
 
+/// Defers `ScriptCallHost::validate_param` until a `CallHost` method is actually invoked, saving
+/// ~92 disjoint-set validations on every frame whose Lua makes no host calls.
+struct LazyCallHost<'a, H>(&'a mut H);
+
+trait HostSource {
+    fn host(&mut self) -> Option<ScriptCallHost<'_, '_>>;
+}
+
+impl HostSource for disjoint::Lazy<'_, '_, ScriptCallHost<'static, 'static>> {
+    fn host(&mut self) -> Option<ScriptCallHost<'_, '_>> {
+        self.valid()
+    }
+}
+
+impl<'w, 's, P: SystemParam + 'static> HostSource
+    for disjoint::Pair<'w, 's, P, Option<ScriptCallHost<'w, 's>>>
+{
+    fn host(&mut self) -> Option<ScriptCallHost<'_, '_>> {
+        self.p1_valid()
+    }
+}
+
+impl<H: HostSource> CallHost for LazyCallHost<'_, H> {
+    fn apply(
+        &mut self,
+        script: &mut UiScript,
+        call: ScriptCall,
+    ) -> Option<benilla_ui::script::CallTail> {
+        self.0.host()?.apply(script, call)
+    }
+
+    fn read_item(
+        &mut self,
+        key: benilla_ui::script::ItemKey,
+        read: &mut dyn FnMut(&dyn benilla_ui::script::ItemRead),
+    ) -> bool {
+        self.0.host().is_some_and(|mut h| h.read_item(key, read))
+    }
+
+    fn read_unit_object(
+        &mut self,
+        guid: u64,
+        read: &mut dyn FnMut(&dyn benilla_ui::script::UnitObjectRead),
+    ) -> bool {
+        self.0
+            .host()
+            .is_some_and(|mut h| h.read_unit_object(guid, read))
+    }
+
+    fn read_unit_tokens(
+        &mut self,
+        read: &mut dyn FnMut(&dyn benilla_ui::script::UnitTokenObjects),
+    ) -> bool {
+        self.0
+            .host()
+            .is_some_and(|mut h| h.read_unit_tokens(read))
+    }
+
+    fn read_unit_identity(
+        &mut self,
+        guid: u64,
+        read: &mut dyn FnMut(&dyn benilla_ui::script::UnitIdentityRead),
+    ) -> bool {
+        self.0
+            .host()
+            .is_some_and(|mut h| h.read_unit_identity(guid, read))
+    }
+
+    fn read_unit_stats(
+        &mut self,
+        guid: u64,
+        read: &mut dyn FnMut(
+            &dyn benilla_ui::script::UnitObjectRead,
+            &dyn benilla_ui::script::CombatRead,
+        ),
+    ) -> bool {
+        self.0
+            .host()
+            .is_some_and(|mut h| h.read_unit_stats(guid, read))
+    }
+
+    fn read_own_stats(
+        &mut self,
+        read: &mut dyn FnMut(Option<&dyn benilla_ui::script::CombatRead>),
+    ) -> bool {
+        self.0.host().is_some_and(|mut h| h.read_own_stats(read))
+    }
+
+    fn read_self(&mut self, read: &mut dyn FnMut(&dyn benilla_ui::script::SelfRead)) -> bool {
+        self.0.host().is_some_and(|mut h| h.read_self(read))
+    }
+
+    fn read_unit_auras(
+        &mut self,
+        guid: u64,
+        read: &mut dyn FnMut(Option<&dyn benilla_ui::script::AuraListRead>),
+    ) -> bool {
+        self.0
+            .host()
+            .is_some_and(|mut h| h.read_unit_auras(guid, read))
+    }
+
+    fn read_live(&mut self, ask: &mut benilla_ui::script::live::LiveAsk<'_>) -> bool {
+        self.0.host().is_some_and(|mut h| h.read_live(ask))
+    }
+}
+
 /// The VM a system runs Lua on, with the call host to lend it ([`HostedVm::run`]): the param a
 /// system that holds the VM takes, so whatever Lua it runs (an event's handlers, a widget's
 /// script, an `OnUpdate`, a chunk) makes calls that apply inside the verb.
 #[derive(SystemParam)]
 pub(crate) struct HostedVm<'w, 's> {
     script: Option<NonSendMut<'w, UiScript>>,
-    host: Option<ScriptCallHost<'w, 's>>,
+    host: disjoint::Lazy<'w, 's, ScriptCallHost<'static, 'static>>,
 }
 
 impl HostedVm<'_, '_> {
-    /// Run `f` on the VM with the host lent around all of it ([`hosted`]); `f` gets `None` with
-    /// no VM.
+    /// Run `f` on the VM with the host lent around all of it; `f` gets `None` with no VM.
+    /// Once validated in a live world, validation is deferred until a `CallHost` method runs.
     pub(crate) fn run<R>(&mut self, f: impl FnOnce(Option<&mut UiScript>) -> R) -> R {
-        hosted(&mut self.script, &mut self.host, f)
-    }
-}
-
-/// Run a VM system's body with the host lent around all of it, so every Lua call its feeds,
-/// events and scripts make applies inside the verb: the reference has no queue between a verb and
-/// its effect, whatever entry the script came in by. `f` gets the VM, `None` with no VM.
-pub(crate) fn hosted<R>(
-    script: &mut Option<NonSendMut<UiScript>>,
-    host: &mut Option<ScriptCallHost>,
-    f: impl FnOnce(Option<&mut UiScript>) -> R,
-) -> R {
-    match script.as_deref_mut() {
-        Some(script) => lent(script, host.as_mut(), |script| f(Some(script))),
-        None => f(None),
+        let Some(script) = self.script.as_deref_mut() else {
+            return f(None);
+        };
+        if !script.keeps_calls() && self.host.was_valid() {
+            return script.hosted(&mut LazyCallHost(&mut self.host), |s| f(Some(s)));
+        }
+        let mut host = self.host.valid();
+        lent(script, host.as_mut(), |script| f(Some(script)))
     }
 }
 
@@ -1675,11 +1775,14 @@ impl<P: SystemParam + 'static> VmWith<'_, '_, P> {
     /// Run `f` on the VM with the host lent around all of it, as [`HostedVm::run`]; `P` waits
     /// outside, so what a call does to it is there for the next [`Self::own`].
     pub(crate) fn run<R>(&mut self, f: impl FnOnce(Option<&mut UiScript>) -> R) -> R {
-        let mut host = self.set.p1_valid();
-        match self.script.as_deref_mut() {
-            Some(script) => lent(script, host.as_mut(), |script| f(Some(script))),
-            None => f(None),
+        let Some(script) = self.script.as_deref_mut() else {
+            return f(None);
+        };
+        if !script.keeps_calls() && self.set.p1_was_valid() {
+            return script.hosted(&mut LazyCallHost(&mut self.set), |s| f(Some(s)));
         }
+        let mut host = self.set.p1_valid();
+        lent(script, host.as_mut(), |script| f(Some(script)))
     }
 
     /// Run `f` on the VM and `P` together as an engine turn ([`UiScript::host_out`]): a call the

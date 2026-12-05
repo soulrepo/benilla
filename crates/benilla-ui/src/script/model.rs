@@ -201,6 +201,9 @@ pub(crate) struct Model {
     /// Per message frame, `(lines_gen, env hash)` at its last request-free sweep; a match skips it.
     /// A destroyed frame's entry is inert: generational handles never match again.
     pub(crate) msg_swept: std::collections::HashMap<crate::widget::FrameHandle, (u64, u64)>,
+    /// Cache key for the still-cursor fast path in `pointer::mouse_move`:
+    /// `((x.to_bits(), y.to_bits()), layout_epoch, layout_solves, pick_order_mutations, hit_test_vetoed, mouseover)`.
+    pub(crate) hover_cache: Option<((u32, u32), u64, u64, u64, bool, Option<FrameHandle>)>,
     /// Lines the message sweep hashed; a settled second sweep hashes none.
     pub(crate) msg_lines_hashed: u64,
     /// Layout ids whose next resolve stores the rect without the keep test
@@ -1366,6 +1369,7 @@ impl Model {
             layout_touched: None,
             measure_dirty: None,
             msg_swept: std::collections::HashMap::new(),
+            hover_cache: None,
             msg_lines_hashed: 0,
             layout_verify_recheck: false,
             layout_derives: 0,

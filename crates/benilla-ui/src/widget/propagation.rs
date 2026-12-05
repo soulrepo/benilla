@@ -602,7 +602,10 @@ impl WidgetArena {
     /// `SetHitRectInsets`, `[left, right, top, bottom]`.
     pub fn set_hit_rect_insets(&mut self, h: FrameHandle, insets: [crate::layout::Len; 4]) {
         if let Some(f) = self.frame_mut(h) {
-            f.hit_rect_insets = insets;
+            if f.hit_rect_insets != insets {
+                f.hit_rect_insets = insets;
+                self.pick_order_mutations = self.pick_order_mutations.wrapping_add(1);
+            }
         }
     }
 

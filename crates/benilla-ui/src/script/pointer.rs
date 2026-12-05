@@ -200,7 +200,7 @@ impl UiScript {
     /// Button takes the hover but fires neither ([`button::hover_notify_runs`]). A frame move or
     /// size in flight takes the move instead, and nothing else runs. Returns the hovered frame id.
     pub fn mouse_move(&mut self, x: f32, y: f32) -> Option<u32> {
-        {
+        let cache_key = {
             let mut model = self.model_mut();
             // The walk saves the event before its move/size check (`0x76615f`), so the re-pick's
             // position follows the cursor through a drag. A move to the stored point stores
@@ -217,11 +217,39 @@ impl UiScript {
             // EditBox, slider or colour thumb drag (`0x77a860`, `0x789ba0`, `0x78bd80`), no
             // Minimap probe (`0x4eb0c0`), and the hover holds until the drop.
             if super::object::pump_move_or_size(&mut model, (x, y)) {
+                model.hover_cache = None;
                 return model
                     .mouseover
                     .and_then(|h| model.frame_to_id.get(&h).copied());
             }
-        }
+            let key = (
+                (x.to_bits(), y.to_bits()),
+                model.layout_epoch,
+                model.layout_solves,
+                model.arena.pick_order_mutations(),
+                model.nameplates.is_vetoed(),
+                model.mouseover,
+            );
+            // Still-cursor fast path: if the pointer, layout, pick order, nameplate veto, and
+            // current mouseover are all unchanged, and no capture, drag, minimap blip, or focused
+            // editbox can react to the move, the hover walk would produce the identical frame.
+            if model.hover_cache == Some(key)
+                && model.minimap_blip.is_none()
+                && model.mouse_capture.is_none()
+                && model.slider_drag.is_none()
+                && model.color_drag.is_none()
+                && model.drag.is_none()
+                && model.focused_editbox.is_none()
+                && model
+                    .mouseover
+                    .is_none_or(|h| model.arena.frame(h).is_some())
+            {
+                return model
+                    .mouseover
+                    .and_then(|h| model.frame_to_id.get(&h).copied());
+            }
+            key
+        };
         // A drag-active EditBox extends its selection on every move (`0x77a860`).
         editbox::drag_update(&self.lua, x, y);
         let (new_handle, minimap_missed) = self.hover_walk(x, y);
@@ -247,8 +275,21 @@ impl UiScript {
             let drag_start = cursor::maybe_start_drag(&mut model, (x, y));
             let new_handle = new_id.and(new_handle);
             if new_handle == model.mouseover {
+                model.hover_cache = if !minimap_missed
+                    && model.minimap_blip.is_none()
+                    && model.mouse_capture.is_none()
+                    && model.slider_drag.is_none()
+                    && model.color_drag.is_none()
+                    && model.drag.is_none()
+                    && model.focused_editbox.is_none()
+                {
+                    Some(cache_key)
+                } else {
+                    None
+                };
                 (None, drag_start, None, slider_change, color_change)
             } else {
+                model.hover_cache = None;
                 // A frame destroyed since it took the hover gets no leave.
                 let old_handle = model.mouseover.filter(|&h| model.arena.frame(h).is_some());
                 let old_id = old_handle.and_then(|h| model.frame_to_id.get(&h).copied());
