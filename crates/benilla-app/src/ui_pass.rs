@@ -683,7 +683,7 @@ struct BatchPools {
     /// Each slot's last-written `Transform.translation.z` bits, decoupled from mesh identity so a
     /// depth shift moves `Transform` without rewriting vertex buffers.
     z_bits: Vec<u32>,
-    materials: std::collections::HashMap<MatKey, Handle<UiQuadMaterial>>,
+    materials: bevy::platform::collections::HashMap<MatKey, Handle<UiQuadMaterial>>,
     /// Per slot: the material the batch entity carries.
     bound: Vec<Option<AssetId<UiQuadMaterial>>>,
     /// Per slot: the batch entity's [`MeshTag`], the run's one colour ([`tint_tag`]).
@@ -701,33 +701,35 @@ struct StoredRun {
     positions: Vec<[f32; 3]>,
     uvs: Vec<[f32; 2]>,
     colors: Vec<[f32; 4]>,
-    indices: Vec<u32>,
+    /// True when the stored mesh holds uniform `[1.0; 4]` vertex colours (the tint lives on
+    /// `MeshTag`), letting steady one-colour runs skip colour-buffer fill and slice comparison.
+    one_colour: bool,
 }
 
 impl StoredRun {
     /// Why [`Self::translation_from`] missed, for `WOW_UI_DIFF=1`. That gate is `Some(d)` when
     /// every vertex moved by one XY delta and all else is bit-equal (`Some(ZERO)`: unchanged); its
     /// exact float compare can only cost a rewrite, never correctness.
-    fn translation_miss_reason(&self, run: &Run) -> &'static str {
+    fn translation_miss_reason(&self, run: &Run, run_one_colour: bool) -> &'static str {
         if self.positions.len() != run.positions.len() {
             "len"
-        } else if self.indices != run.indices {
-            "indices"
         } else if self.uvs != run.uvs {
             "uvs"
-        } else if self.colors != run.colors {
+        } else if self.one_colour != run_one_colour
+            || (!run_one_colour && self.colors != run.colors)
+        {
             "colors"
         } else {
             "delta-nonuniform"
         }
     }
 
-    fn translation_from(&self, run: &Run) -> Option<Vec2> {
+    fn translation_from(&self, run: &Run, run_one_colour: bool) -> Option<Vec2> {
         if self.positions.len() != run.positions.len()
             || self.positions.is_empty()
-            || self.indices != run.indices
+            || self.one_colour != run_one_colour
             || self.uvs != run.uvs
-            || self.colors != run.colors
+            || (!run_one_colour && self.colors != run.colors)
         {
             return None;
         }
@@ -735,6 +737,9 @@ impl StoredRun {
             run.positions[0][0] - self.positions[0][0],
             run.positions[0][1] - self.positions[0][1],
         );
+        if d == Vec2::ZERO {
+            return (self.positions == run.positions).then_some(Vec2::ZERO);
+        }
         self.positions
             .iter()
             .zip(&run.positions)
@@ -742,11 +747,15 @@ impl StoredRun {
             .then_some(d)
     }
 
-    fn copy_from_run(&mut self, run: &Run) {
+    fn copy_from_run(&mut self, run: &Run, one_colour: bool) {
         self.positions.clone_from(&run.positions);
         self.uvs.clone_from(&run.uvs);
-        self.colors.clone_from(&run.colors);
-        self.indices.clone_from(&run.indices);
+        self.one_colour = one_colour;
+        if one_colour {
+            self.colors.clear();
+        } else {
+            self.colors.clone_from(&run.colors);
+        }
     }
 }
 
@@ -936,10 +945,24 @@ fn rebuild_ui_mesh(
     let (half_w, half_h) = (window.width() * 0.5, window.height() * 0.5);
     let to_world = move |p: Vec2| Vec2::new(p.x * stretch - half_w, half_h - p.y);
 
-    // Stable, so equal keys keep producer order, the base lane before the append lane.
-    let mut sorted: Vec<&UiQuad> = q.quads.iter().chain(q.overlays.iter()).collect();
-    sorted.sort_by_key(|q| q.z_key);
-    let n_sorted = sorted.len();
+    // Fast path: when overlays are empty and the base lane is already ascending by `z_key` (the
+    // steady-state case), avoid allocating a pointer vec and running an O(n log n) merge sort.
+    let base_sorted = q.overlays.is_empty()
+        && q.quads.windows(2).all(|w| w[0].z_key <= w[1].z_key);
+    let sorted: Vec<&UiQuad> = if base_sorted {
+        Vec::new()
+    } else {
+        let mut s: Vec<&UiQuad> = q.quads.iter().chain(q.overlays.iter()).collect();
+        if !s.windows(2).all(|w| w[0].z_key <= w[1].z_key) {
+            s.sort_by_key(|q| q.z_key);
+        }
+        s
+    };
+    let n_sorted = if base_sorted {
+        q.quads.len()
+    } else {
+        sorted.len()
+    };
     let us_sort = lap();
 
     // `WOW_UI_PROBE=1`: every quad's screen rect on each rebuild; the last block is current.
@@ -950,7 +973,7 @@ fn rebuild_ui_mesh(
                 window.width(),
                 window.height()
             );
-            for q in &sorted {
+            let probe_quad = |q: &UiQuad| {
                 info!(
                     "ui probe: [{:.0},{:.0} {:.0}x{:.0}] tex={} z={:x}",
                     q.rect.min.x,
@@ -966,6 +989,15 @@ fn rebuild_ui_mesh(
                     ),
                     q.z_key
                 );
+            };
+            if base_sorted {
+                for q in &q.quads {
+                    probe_quad(q);
+                }
+            } else {
+                for &q in &sorted {
+                    probe_quad(q);
+                }
             }
         }
     }
@@ -974,13 +1006,14 @@ fn rebuild_ui_mesh(
     // never pushed and does not break a run. Reuses `pools.run_scratch` allocations across frames.
     let mut run_len = 0usize;
     let white_id = white.0.id();
-    for q in sorted {
+    let one_tex = one_texture_probe();
+    let mut push_quad = |q: &UiQuad| {
         // Explicit corners (the cooldown pie's wedge) are exact: no clip, rotation or reprojection.
         let plain = if q.corners.is_none() {
             match q.clip {
                 Some(clip) => match clip_quad(q.rect, q.uv, q.vertex_colors(), clip) {
                     Some(clipped) => Some(clipped),
-                    None => continue,
+                    None => return,
                 },
                 None => Some((q.rect, q.uv, q.vertex_colors())),
             }
@@ -990,7 +1023,7 @@ fn rebuild_ui_mesh(
         let tex_id = q.texture.as_ref().map_or(white_id, Handle::id);
         let same_run = run_len > 0 && {
             let r = &pools.run_scratch[run_len - 1];
-            (r.texture.id() == tex_id || one_texture_probe())
+            (r.texture.id() == tex_id || one_tex)
                 && r.blend == q.blend
                 && r.circular == q.circular
                 && r.desaturated == q.desaturated
@@ -1028,6 +1061,15 @@ fn rebuild_ui_mesh(
                 run.push_quad(rect, uv, colors, q.rotation, to_world);
             }
             (None, None) => unreachable!("plain is Some when corners is None"),
+        }
+    };
+    if base_sorted {
+        for q in &q.quads {
+            push_quad(q);
+        }
+    } else {
+        for &q in &sorted {
+            push_quad(q);
         }
     }
 
@@ -1110,10 +1152,8 @@ fn rebuild_ui_mesh(
             .first()
             .filter(|&&c| run.colors.iter().all(|&o| o == c))
             .copied();
+        let is_one_colour = one_colour.is_some();
         let tag = tint_tag(one_colour.unwrap_or([1.0; 4]));
-        if one_colour.is_some() {
-            run.colors.fill([1.0; 4]);
-        }
         while bound.len() <= used {
             bound.push(None);
             tags.push(None);
@@ -1142,7 +1182,7 @@ fn rebuild_ui_mesh(
         // write.
         let pan = pool_stored
             .get(used)
-            .and_then(|prev| prev.translation_from(run));
+            .and_then(|prev| prev.translation_from(run, is_one_colour));
         if let Some(d) = pan {
             if let Some(&entity) = entities.get(used) {
                 if bound[used] != Some(material_handle.id()) {
@@ -1166,6 +1206,9 @@ fn rebuild_ui_mesh(
             used += 1;
             continue;
         }
+        if is_one_colour {
+            run.colors.fill([1.0; 4]);
+        }
         n_rewrites += 1;
         // `WOW_UI_DIFF=1`, at most 3 lines a second: the check that sent this slot to a rewrite.
         if *UI_DIFF {
@@ -1183,7 +1226,7 @@ fn rebuild_ui_mesh(
             if SHOWN.fetch_add(1, Ordering::Relaxed) < 3 {
                 let why = pool_stored
                     .get(used)
-                    .map_or("no-prev", |p| p.translation_miss_reason(run));
+                    .map_or("no-prev", |p| p.translation_miss_reason(run, is_one_colour));
                 eprintln!(
                     "[ui-pan] slot {used} rewrite: {why} (quads={}, key.tex={:?})",
                     run.positions.len() / 4,
@@ -1201,13 +1244,17 @@ fn rebuild_ui_mesh(
         mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, run.colors.clone());
         mesh.insert_indices(Indices::U32(run.indices.clone()));
         if pool_stored.len() > used {
-            pool_stored[used].copy_from_run(run);
+            pool_stored[used].copy_from_run(run, is_one_colour);
         } else {
             pool_stored.push(StoredRun {
                 positions: run.positions.clone(),
                 uvs: run.uvs.clone(),
-                colors: run.colors.clone(),
-                indices: run.indices.clone(),
+                colors: if is_one_colour {
+                    Vec::new()
+                } else {
+                    run.colors.clone()
+                },
+                one_colour: is_one_colour,
             });
         }
         // A rebaked mesh holds absolute positions, so its pan resets (the entity gets `(0, 0, z)`).
