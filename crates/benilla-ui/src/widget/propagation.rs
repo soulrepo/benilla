@@ -41,6 +41,7 @@ impl WidgetArena {
         }
         f.effective_visible = true;
         self.bump_draw_order();
+        self.bump_pick_order();
         self.resequence_to_tail(h);
         // The show registers each region in list order (`0x76ae8a`-`0x76aeac` → `0x77fcb0`), which
         // takes only the shown ones. Every attached region is re-stamped here, hidden ones too: a
@@ -65,6 +66,7 @@ impl WidgetArena {
                     m.release_on_hide();
                 }
                 self.bump_draw_order();
+                self.bump_pick_order();
                 true
             }
             _ => false,
@@ -136,6 +138,7 @@ impl WidgetArena {
             None => return,
         };
         self.bump_draw_order();
+        self.bump_pick_order();
         if visible {
             self.resequence_to_tail(h);
         }
@@ -161,6 +164,7 @@ impl WidgetArena {
             None => return,
         };
         self.bump_draw_order();
+        self.bump_pick_order();
         // Only a visible frame relinks (`0x76a541`); a hidden one is in no bucket.
         if self.frame(h).is_some_and(|f| f.effective_visible) {
             self.resequence_to_tail(h);
@@ -501,8 +505,10 @@ impl WidgetArena {
     /// the mouse list now (`0x764aa0`), behind the equal levels there (`0x764b2d`).
     pub fn set_mouse_enabled(&mut self, h: FrameHandle, enabled: bool) {
         let stamp = self.next_kb_stamp;
+        let mut changed = false;
         let mut joined = false;
         if let Some(f) = self.frame_mut(h) {
+            changed = f.mouse_enabled != enabled;
             joined = enabled && !f.mouse_enabled && f.effective_visible;
             f.mouse_enabled = enabled;
             if joined {
@@ -510,6 +516,9 @@ impl WidgetArena {
             }
         }
         self.next_kb_stamp += u64::from(joined);
+        if changed {
+            self.bump_pick_order();
+        }
     }
 
     /// `EnableKeyboard` (`0x776ec0`): the char and key bits the key walks filter on, both.

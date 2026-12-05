@@ -153,7 +153,7 @@ impl UiScript {
     /// window over the Minimap keeps it from the sweep's probe; a held capture is probed anyway.
     fn hover_walk(&self, x: f32, y: f32) -> (Option<FrameHandle>, bool) {
         let model = self.model_ref();
-        let sorted = order::pick_order(&model.arena);
+        let sorted = order::mouse_pick_order(&model.arena);
         let blip_held = model.minimap_blip.is_some();
         let minimap_missed = std::cell::Cell::new(
             blip_held
@@ -162,15 +162,12 @@ impl UiScript {
                 }),
         );
         let hit = order::hit_test(&sorted, |fh| {
-            // In the mouse index. The chat frame takes no mouse (`[+0xcc] = 0`): its links are
-            // Button children of their own ([`super::hyperlink`]), so a chat window hits only over
-            // a link and drags by its tab, not its body.
-            let indexed = model.arena.is_mouse_enabled(fh);
+            // `mouse_pick_order` contains only visible mouse-enabled frames.
             // The nameplate's `+0x3c` veto (`0x7cba30`), not its mouse-enabled bit: while a
             // ground-targeted spell is armed a plate refuses the hit before its rect is tested,
             // so the reticle is placed through it.
-            let hit = indexed && !model.nameplates.vetoes(fh) && frame_contains(&model, fh, x, y);
-            if blip_held && indexed && !hit && is_minimap_handle(&model, fh) {
+            let hit = !model.nameplates.vetoes(fh) && frame_contains(&model, fh, x, y);
+            if blip_held && !hit && is_minimap_handle(&model, fh) {
                 minimap_missed.set(true);
             }
             hit
@@ -962,13 +959,16 @@ impl UiScript {
 /// child's subtree, its [`hit_clip`], whatever its mouse bit. The Button click legs test it
 /// against the capture (`0x77925c`, `0x779335`).
 pub(super) fn frame_contains(model: &Model, fh: FrameHandle, x: f32, y: f32) -> bool {
+    if !model
+        .frame_rect(fh)
+        .is_some_and(|r| point_in_rect(hit_rect(model, fh, r), x, y))
+    {
+        return false;
+    }
     let Some(clip) = hit_clip(model, fh) else {
         return false;
     };
-    model
-        .frame_rect(fh)
-        .is_some_and(|r| point_in_rect(hit_rect(model, fh, r), x, y))
-        && clip.is_none_or(|c| point_in_rect(c, x, y))
+    clip.is_none_or(|c| point_in_rect(c, x, y))
 }
 
 /// Point-in-rect in UI space (y-up), inclusive on all four edges, as the reference's probe

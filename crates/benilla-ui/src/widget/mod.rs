@@ -358,6 +358,9 @@ pub struct WidgetArena {
     /// create or destroy, visibility, strata, level, link sequence, scroll membership, parent/child
     /// link, draw layer, decl seq, or detach.
     draw_order_mutations: u64,
+    /// Bumped only when a property that affects [`crate::order::mouse_pick_order`] changes: frame
+    /// create or destroy, visibility, strata, level, `mouse_stamp`, or `mouse_enabled`.
+    pick_order_mutations: u64,
     /// The live model panes, so the host's passes over them (the paint list, the implicit rects)
     /// skip the rest of the arena. Added at creation, as kinds never change; `destroy` removes its
     /// own.
@@ -417,6 +420,7 @@ impl WidgetArena {
             link_log: None,
             order_cache: Default::default(),
             draw_order_mutations: 0,
+            pick_order_mutations: 0,
             model_kinds: Vec::new(),
             walked_kinds: Vec::new(),
             tooltip_kinds: Vec::new(),
@@ -481,6 +485,16 @@ impl WidgetArena {
 
     pub(crate) fn bump_draw_order(&mut self) {
         self.draw_order_mutations = self.draw_order_mutations.wrapping_add(1);
+    }
+
+    /// How many times a mouse pick-order property changed; equal counts mean
+    /// [`crate::order::mouse_pick_order`] is unchanged even if unrelated frame fields were mutated.
+    pub(crate) fn pick_order_mutations(&self) -> u64 {
+        self.pick_order_mutations
+    }
+
+    pub(crate) fn bump_pick_order(&mut self) {
+        self.pick_order_mutations = self.pick_order_mutations.wrapping_add(1);
     }
 
     /// Update a region's draw layer; returns whether it changed and invalidates the draw-order
@@ -560,6 +574,7 @@ impl WidgetArena {
         if let Some((strata, level)) = linked {
             self.link_bound(strata, level);
             self.bump_draw_order();
+            self.bump_pick_order();
         }
     }
 
@@ -765,6 +780,7 @@ impl WidgetArena {
             self.minimap_kinds.push(handle);
         }
         self.bump_draw_order();
+        self.bump_pick_order();
         handle
     }
 
@@ -823,6 +839,7 @@ impl WidgetArena {
         }
         self.frames.remove(h.index, h.generation);
         self.bump_draw_order();
+        self.bump_pick_order();
     }
 
     pub fn create_region(

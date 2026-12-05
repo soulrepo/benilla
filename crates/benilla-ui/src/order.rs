@@ -459,6 +459,10 @@ pub struct OrderCache {
     /// The arena's [`WidgetArena::frame_mutations`] when `pick` was last walked: with no frame
     /// changed since, its list stands without a walk.
     pick_at: std::cell::Cell<Option<u64>>,
+    /// Visible mouse-enabled frames sorted in pick order for [`mouse_pick_order`].
+    mouse_pick: Memo<(FrameHandle, PickKey)>,
+    /// The arena's [`WidgetArena::pick_order_mutations`] when `mouse_pick` was last walked.
+    mouse_pick_at: std::cell::Cell<Option<u64>>,
 }
 
 /// One memo: the last walk in arena order, the sorted list built from it, and a reusable scratch
@@ -720,6 +724,34 @@ pub fn pick_order(arena: &WidgetArena) -> PickList {
         |v| {
             for (fh, frame) in arena.iter_frames() {
                 if frame.effective_visible {
+                    v.push((
+                        fh,
+                        PickKey::new(frame.strata, frame.level, frame.mouse_stamp),
+                    ));
+                }
+            }
+        },
+        |&(_, k)| k,
+    )
+}
+
+/// Every shown, mouse-enabled frame in [`pick_order`], cached against
+/// [`WidgetArena::pick_order_mutations`] so hover walks skip non-mouse frames and unrelated frame
+/// mutations (alpha, text, status bar value, etc.) without walking the arena.
+pub fn mouse_pick_order(arena: &WidgetArena) -> PickList {
+    let cache = &arena.order_cache;
+    let at = arena.pick_order_mutations();
+    if cache.mouse_pick_at.get() == Some(at) {
+        if let Some((_, list)) = cache.mouse_pick.borrow().last.as_ref() {
+            return list.clone();
+        }
+    }
+    cache.mouse_pick_at.set(Some(at));
+    memo(
+        &cache.mouse_pick,
+        |v| {
+            for (fh, frame) in arena.iter_frames() {
+                if frame.effective_visible && frame.mouse_enabled {
                     v.push((
                         fh,
                         PickKey::new(frame.strata, frame.level, frame.mouse_stamp),
@@ -1339,6 +1371,34 @@ mod tests {
         a.detach_region(tex);
         let detached = traversal(&a);
         assert!(!detached.iter().any(|e| e.target == ZTarget::Region(tex)));
+    }
+
+    #[test]
+    fn mouse_pick_order_filters_mouse_enabled_and_ignores_unrelated_mutations() {
+        let mut a = WidgetArena::new();
+        let inert = a.create(FrameKind::Frame, None, None);
+        let btn = a.create(FrameKind::Button, None, None);
+        let first = mouse_pick_order(&a);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].0, btn);
+        // Unrelated frame mutation (alpha) does not invalidate the cached mouse pick list.
+        a.frame_mut(btn).unwrap().alpha = 128;
+        assert!(std::sync::Arc::ptr_eq(&first, &mouse_pick_order(&a)));
+        // Enabling mouse on `inert` invalidates and includes it.
+        a.set_mouse_enabled(inert, true);
+        let after_enable = mouse_pick_order(&a);
+        assert!(!std::sync::Arc::ptr_eq(&first, &after_enable));
+        assert_eq!(after_enable.len(), 2);
+        // Hiding `btn` invalidates and removes it.
+        a.set_shown(btn, false);
+        let after_hide = mouse_pick_order(&a);
+        assert_eq!(after_hide.len(), 1);
+        assert_eq!(after_hide[0].0, inert);
+        // Changing strata/level invalidates.
+        a.set_shown(btn, true);
+        a.set_frame_level(btn, 5, false);
+        let raised = mouse_pick_order(&a);
+        assert_eq!(hit_test(&raised, |_| true), Some(btn));
     }
 
     // ── Hit-testing (pure core) ─────────────────────────────────────────────────────────────────
