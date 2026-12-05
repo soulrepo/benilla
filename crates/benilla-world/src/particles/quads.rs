@@ -195,30 +195,50 @@ pub(super) fn expand_quads(
 ) {
     let anchored = frame.anchored;
     let (cam_right, cam_up) = (cam.right, cam.up);
+    // Pre-reserve vertices for this cloud to avoid growth reallocations inside the inner loop.
+    let quads_per_particle = if def.head_tail == 2 { 2 } else { 1 };
+    out.reserve(particles.len() * quads_per_particle * 4);
     // Size takes the instance scale only when flagged (`0x7b2a50`), else the lane's size unit.
     let scale = if def.scale_size_by_instance() {
         placement.scale.x.max(1e-4)
     } else {
         frame.size_scale
     };
+    // Model-mode transform with `wow_to_bevy([x, y, z]) = (-y, z, -x)` folded into the basis
+    // columns once per emitter, avoiding per-particle quaternion multiplies.
+    let model_to_world = (!anchored).then(|| {
+        let a = placement.compute_affine();
+        bevy::math::Affine3A::from_mat3_translation(
+            Mat3::from_cols(
+                (-a.matrix3.z_axis).into(),
+                (-a.matrix3.x_axis).into(),
+                a.matrix3.y_axis.into(),
+            ),
+            a.translation.into(),
+        )
+    });
     // XY quads (file flag 0x1000, `0x7b41a3`) lie flat in the emitter's XY plane under the live
     // model matrix, its scale included, in both modes. The basis carries the emitter frame's
     // R(+Z, 90°) (`0x719114`) itself, since births take it at emission: X̂ to Ŷ, Ŷ to −X̂.
-    let plane_basis = def.xy_quad().then(|| {
+    let (head_base_r, head_base_u) = if def.xy_quad() {
         let s = placement.scale.x.max(1e-4);
         (
             placement.rotation * (wow_to_bevy([0.0, 1.0, 0.0]) * s),
             placement.rotation * (wow_to_bevy([-1.0, 0.0, 0.0]) * s),
         )
-    });
+    } else {
+        (cam_right, cam_up)
+    };
     // Atlas cell (`0x7b2bd5` head, `0x7b304e` tail): `col = idx & (cols − 1)`, `row = idx >>
     // log2(cols)`, cols a power of two. The row is never clamped: past the last cell V ≥ 1 and
     // the repeat sampler wraps to row 0, which 553 emitters reach at a flipbook's tail.
     let (cols, rows) = (def.tile_cols, def.tile_rows);
     let (inv_cols, inv_rows) = (1.0 / cols as f32, 1.0 / rows as f32);
+    let col_mask = cols - 1;
+    let col_shift = cols.trailing_zeros();
     let cell_uv = |idx: u16| {
-        let cx = f32::from(idx & (cols - 1));
-        let cy = f32::from(idx >> cols.trailing_zeros());
+        let cx = f32::from(idx & col_mask);
+        let cy = f32::from(idx >> col_shift);
         (
             (cx * inv_cols, (cx + 1.0) * inv_cols),
             (cy * inv_rows, (cy + 1.0) * inv_rows),
@@ -239,33 +259,50 @@ pub(super) fn expand_quads(
         rgba[3] *= frame.alpha;
         // Raw authored gamma RGB: additive stacks sum in gamma like the reference's bytes, and
         // the FFX chain's scene reads apply their 255 saturation (`ffx_glow.wgsl`), not this.
-        let center = particle_center(frame, placement, p);
+        let center = match model_to_world {
+            Some(m) => m.transform_point3(p.pos),
+            None => frame.ride.to_world(p.pos),
+        };
         // `size` is the half-extent (corners ±1.0, `0x7b2d0c`), times the gated twinkle and the
         // flagged instance scale; a twinkle range with min == max burns steady.
         let half = size * def.twinkle(noise) * scale;
         let mut push_quad = |corners: [Vec3; 4], quv: [[f32; 2]; 4]| {
-            for (c, t) in corners.iter().zip(quv) {
-                out.push(EffectVertex {
-                    pos: c.to_array(),
-                    uv: t,
+            out.extend_from_slice(&[
+                EffectVertex {
+                    pos: corners[0].to_array(),
+                    uv: quv[0],
                     color: rgba,
-                });
-            }
+                },
+                EffectVertex {
+                    pos: corners[1].to_array(),
+                    uv: quv[1],
+                    color: rgba,
+                },
+                EffectVertex {
+                    pos: corners[2].to_array(),
+                    uv: quv[2],
+                    color: rgba,
+                },
+                EffectVertex {
+                    pos: corners[3].to_array(),
+                    uv: quv[3],
+                    color: rgba,
+                },
+            ]);
         };
         // Head quad (particleType 0 or 2), drawn first (`0x7b2bc9`): a billboard, or the XY plane.
         if def.head_tail != 1 {
             let ((u0, u1), (v0, v1)) = cell_uv(ol.head_cell);
-            let (base_r, base_u) = plane_basis.unwrap_or((cam_right, cam_up));
             // Spin (file +0x198): in-plane by [`spin_angle`] (`0x7b2ddc`); on an XY quad this
             // is the reference's Rodrigues about the plane normal, as `normal × base_r = base_u`.
             let (r, u) = if def.spin != 0.0 {
                 let (sa, ca) = spin_angle(def.spin, p.age, p.phase).sin_cos();
                 (
-                    (base_r * ca + base_u * sa) * half,
-                    (base_u * ca - base_r * sa) * half,
+                    (head_base_r * ca + head_base_u * sa) * half,
+                    (head_base_u * ca - head_base_r * sa) * half,
                 )
             } else {
-                (base_r * half, base_u * half)
+                (head_base_r * half, head_base_u * half)
             };
             push_quad(
                 [
@@ -282,10 +319,9 @@ pub(super) fn expand_quads(
         // the velocity is view-parallel; its own flipbook cell (file +0x174..+0x17b, `0x7b3054`).
         if def.head_tail >= 1 {
             let ((u0, u1), (v0, v1)) = cell_uv(ol.tail_cell);
-            let vel_world = if anchored {
-                frame.ride.dir_to_world(p.vel)
-            } else {
-                placement.rotation * (placement.scale * wow_to_bevy(p.vel.to_array()))
+            let vel_world = match model_to_world {
+                Some(m) => m.transform_vector3(p.vel),
+                None => frame.ride.dir_to_world(p.vel),
             };
             let t_eff = if def.tail_clamps_to_age() {
                 def.tail_time.min(p.age)

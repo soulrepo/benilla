@@ -21,11 +21,14 @@ pub(super) fn drive(
     // Scale is left alone: the renderer bakes the display scale in.
     let mut cam_pivot_target = None;
     if let Ok((entity, mut t, motion, pivot, .., twist, _, net_entity)) = body.single_mut() {
-        t.translation = player.pos;
         // The swim pitch law every observed mover shares. `swim_pitch` is the aim, leveled along
         // the surface when the rest-line cap bites, and the wire tail streams the same value.
-        t.rotation =
+        let next_rot =
             crate::creature_anim::swim_body_rotation(player.model_yaw, move_flags_now, swim_pitch);
+        if t.as_ref().translation != player.pos || t.as_ref().rotation != next_rot {
+            t.translation = player.pos;
+            t.rotation = next_rot;
+        }
         // The landing predictor (`0x602d00`) plays a hard landing's grunt and dust this frame;
         // the server's `SMSG_ENVIRONMENTALDAMAGELOG` dust follows a round trip later, as in the
         // reference. `fall_start_y` still holds this arc's launch height.

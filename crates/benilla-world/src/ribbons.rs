@@ -426,9 +426,14 @@ pub(crate) fn simulate_ribbons(
             let e = edges.back().expect("n >= 2 ⇒ edges exist while draining");
             out((e.top + e.bottom) * 0.5)
         });
-        entity_tf.translation = anchor;
+        if entity_tf.as_ref().translation != anchor {
+            entity_tf.translation = anchor;
+        }
         // After propagation, so publish directly; trail entities sit at the world root.
-        *entity_global = GlobalTransform::from(*entity_tf);
+        let next_global = GlobalTransform::from(*entity_tf.as_ref());
+        if *entity_global.as_ref() != next_global {
+            *entity_global = next_global;
+        }
         // Each consecutive pair is one quad `[b₀, b₁, t₁, t₀]`, which the lane's `[0,1,2, 0,2,3]`
         // splits into the strip's triangles `(t₀, b₀, t₁)` and `(b₀, b₁, t₁)`.
         let mut pairs: Vec<(Vec3, Vec3, f32)> = Vec::with_capacity(n);

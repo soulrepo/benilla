@@ -46,9 +46,12 @@ fn integrate_particle(p: &mut Particle, env: &StepEnv) -> bool {
         p.pos += env.follow;
     }
     // Model-particle tumble (`0x7b28e0`): a body-frame Rodrigues step, skipped under 1e-4.
-    let theta = p.angvel.length();
-    if theta > 1e-4 {
-        p.quat = (p.quat * Quat::from_axis_angle(p.angvel / theta, theta * dt)).normalize();
+    // Quad particles always have `angvel == Vec3::ZERO`; skip the `sqrt` for them.
+    if p.angvel != Vec3::ZERO {
+        let theta = p.angvel.length();
+        if theta > 1e-4 {
+            p.quat = (p.quat * Quat::from_axis_angle(p.angvel / theta, theta * dt)).normalize();
+        }
     }
     let step_vel = p.vel;
     p.pos += p.vel * dt;
@@ -177,6 +180,8 @@ pub(crate) struct Owners<'w, 's> {
     visibility: Query<'w, 's, &'static InheritedVisibility>,
     /// The transport the owner's model rides, if any: world-mode particles' stored frame.
     rides: crate::ride_frame::RideFrames<'w, 's>,
+    /// Quick emptiness check: skips the `ParentModel` chain walk when nobody rides a transport.
+    ride_holders: Query<'w, 's, (), With<crate::ride_frame::RideFrame>>,
 }
 
 impl Owners<'_, '_> {
@@ -392,6 +397,7 @@ struct SimCtx<'a, 'w, 's> {
     gates: &'a SceneGates<'w, 's>,
     interleave: &'a WaterInterleave<'w, 's>,
     owners: &'a Owners<'w, 's>,
+    has_ride_frames: bool,
     images: &'a Assets<Image>,
     spatial: &'a SpatialQuery<'w, 's>,
     owner_mul: &'a OwnerMultipliers<'w, 's>,
@@ -544,6 +550,7 @@ pub(super) fn simulate_particles(
         gates: &gates,
         interleave: &interleave,
         owners: &owners,
+        has_ride_frames: !owners.ride_holders.is_empty(),
         images: &images,
         spatial: &spatial,
         owner_mul: &owner_mul,
@@ -647,22 +654,24 @@ fn step_emitter(
         if emitter.gated && ctx.gate_inputs_still && !f.is_changed() {
             return;
         }
-        let in_set = f.in_draw_set(
+        let in_set = f.in_draw_set_lazy(
             ctx.cam_pos,
             ctx.cam_fwd,
             ctx.farclip,
             // Lateral planes only: the depth bound is the farclip term.
-            ctx.frustum.intersects_sphere(
-                &CullSphere {
-                    center: f.center.into(),
-                    radius: f.radius,
-                },
-                false,
-            ),
+            || {
+                ctx.frustum.intersects_sphere(
+                    &CullSphere {
+                        center: f.center.into(),
+                        radius: f.radius,
+                    },
+                    false,
+                )
+            },
             // From inside a WMO, a doodad outside is not in the worklist.
-            f.exterior_admitted(&ctx.exterior_gate, ctx.camera_instance),
+            || f.exterior_admitted(&ctx.exterior_gate, ctx.camera_instance),
             // The window admits a whole building, not the sealed room the prop stands in.
-            ctx.gates.room_admits(f),
+            || ctx.gates.room_admits(f),
         );
         if !in_set {
             // Frozen: nothing pushed is nothing drawn; model instances hide once.
@@ -721,6 +730,7 @@ fn step_emitter(
         def,
         ride,
         placement,
+        last_owner_gt,
         owner,
         on_owner_loss,
         draining,
@@ -837,7 +847,10 @@ fn step_emitter(
         return;
     }
     if let Some(gt) = owner_gt {
-        *placement = gt.compute_transform();
+        if *last_owner_gt != Some(gt) {
+            *placement = gt.compute_transform();
+            *last_owner_gt = Some(gt);
+        }
     }
     // The model's render alpha (`emitter+0x1a8 = Model+0x19c`, `0x718960` at `0x719073`): an
     // entity cloud's composed model alpha, or a placed doodad's distance fade.
@@ -860,18 +873,20 @@ fn step_emitter(
 
     // 0a. The ride frame (`[CM2Model+0x17c]`): the transport the model stands on, inherited
     //     down the `ParentModel` chain; one that streamed out reads as none.
-    let deck = anchor
-        .or(*owner)
-        .and_then(|model| ctx.owners.rides.source(model))
-        .and_then(|t| {
-            ctx.owners
-                .transforms
-                .get(t)
-                .ok()
-                .map(|gt| (t, crate::ride_frame::ride_matrix(gt)))
-        })
-        // Model mode ignores the ride frame (`0x7b518e`, `0x7b3ef9`): it rides its host.
-        .filter(|_| anchored);
+    let deck = if anchored && ctx.has_ride_frames {
+        anchor
+            .or(*owner)
+            .and_then(|model| ctx.owners.rides.source(model))
+            .and_then(|t| {
+                ctx.owners
+                    .transforms
+                    .get(t)
+                    .ok()
+                    .map(|gt| (t, crate::ride_frame::ride_matrix(gt)))
+            })
+    } else {
+        None
+    };
     // Boarding and leaving re-express every live particle (`0x7187f0` → `0x7b5e60`); a
     // moving deck folds nothing, the draw's live `A` carries it.
     if let Some(fold) = ride.retarget(deck) {
@@ -940,14 +955,10 @@ fn step_emitter(
         );
     }
 
-    // Every track samples per frame on the current sequence's clock (`0x714260`): a hosted
-    // emitter's host's playing sequence and clip time, else its slot on the spawn-age clock.
-    // Births read the frame's values (Frost Nova's radius grows with its ring).
-    let now = def.params.sample(clock_seq, elapsed_s, gseq_now);
-
     // 1. Integrate the live pool ([`integrate_particle`]): up is WoW +Z in model mode and Bevy
-    //    +Y in world mode; gravity is read live each frame, as the reference does.
-    let g = now.gravity;
+    //    +Y in world mode; gravity is read live each frame, as the reference does. Sample only
+    //    gravity here and defer the other eight birth-only channels until a birth (or emit dump).
+    let g = def.params.sample_gravity(clock_seq, elapsed_s, gseq_now);
     let drag = def.drag;
     // Kill-outbound: the emitter's live origin in the stored frame, composed like a birth.
     let kill_origin = def.kill_outbound().then(|| {
@@ -988,82 +999,88 @@ fn step_emitter(
     if burst > 0.0 && benilla_assets::trace::enabled() {
         benilla_assets::trace::line("fx", &format!("burst n={burst} t={elapsed_s:.2}s"));
     }
-    while *accumulator >= 1.0 && particles.len() < MAX_PARTICLES {
-        *accumulator -= 1.0;
-        let (base, dir) = emit_local(def, &now, rng);
-        let speed = now.emission_speed * (1.0 + now.speed_variation * (rand01(rng) * 2.0 - 1.0));
-        // World mode (`0x10` clear) bakes a birth into world through the live emitter matrix
-        // (`0x7b8b0f` → `0x7bca80`, `0x7b8acf` → `0x7bcb40`); model mode stores it local and
-        // the draw re-applies the matrix (`0x7b8aa5`, `0x7b3efb`).
-        let (mut pos, vel) = if anchored {
-            (
-                emit_place.transform_point(wow_to_bevy(base.to_array())),
-                emit_place.rotation * (emit_place.scale * wow_to_bevy((dir * speed).to_array())),
-            )
-        } else {
-            (base, dir * speed)
-        };
-        // Ground snap (file 0x2000): at birth, in world mode, a 20 yd probe down against the
-        // walking collision (the reference's flags `0x100111`) sets a hit particle on the
-        // surface, lifted by its birth size.
-        if anchored && def.ground_snap() {
-            // Probed at the world point and stored back; a yaw-only `A` keeps world down.
-            let world = ride.to_world(pos);
-            if let Some(hit) = ctx
-                .spatial
-                .cast_ray(world, Dir3::NEG_Y, 20.0, true, &ctx.snap_filter)
-            {
-                pos = ride.to_stored(
-                    world.with_y(world.y - hit.distance + def.over_life.sample(0.0).size),
-                );
-            }
-        }
-        // Inherit (the kernels' closing block): `vel += (1 + S11·speedVariation) · inherit`.
-        let vel = if def.inherits_emitter_motion() && *inherit_vel != Vec3::ZERO {
-            vel + (1.0 + now.speed_variation * rand_s11(rng)) * to_stored(*inherit_vel, &emit_place)
-        } else {
-            vel
-        };
-        // Model particles (`0x7b2420`): orientation from the birth basis; the tumble's X is
-        // `min + u·range`, but Y and Z are a [1, 2) mantissa times the range, their min
-        // unused, as the reference rolls them.
-        let (quat, angvel) = if def.geometry_model.is_some() {
-            let amin = def.angular_velocity_min;
-            let amax = def.angular_velocity_max;
-            let mut w = [
-                amin[0] + rand01(rng) * (amax[0] - amin[0]),
-                (1.0 + rand01(rng)) * (amax[1] - amin[1]),
-                (1.0 + rand01(rng)) * (amax[2] - amin[2]),
-            ];
-            if def.tumble_random_sign() {
-                for a in &mut w {
-                    if next_u32(rng) & 1 == 0 {
-                        *a = -*a;
-                    }
+    let mut now_sampled: Option<benilla_formats::ParamsNow> = None;
+    if *accumulator >= 1.0 && particles.len() < MAX_PARTICLES {
+        let now = now_sampled.get_or_insert_with(|| def.params.sample(clock_seq, elapsed_s, gseq_now));
+        while *accumulator >= 1.0 && particles.len() < MAX_PARTICLES {
+            *accumulator -= 1.0;
+            let (base, dir) = emit_local(def, now, rng);
+            let speed =
+                now.emission_speed * (1.0 + now.speed_variation * (rand01(rng) * 2.0 - 1.0));
+            // World mode (`0x10` clear) bakes a birth into world through the live emitter matrix
+            // (`0x7b8b0f` → `0x7bca80`, `0x7b8acf` → `0x7bcb40`); model mode stores it local and
+            // the draw re-applies the matrix (`0x7b8aa5`, `0x7b3efb`).
+            let (mut pos, vel) = if anchored {
+                (
+                    emit_place.transform_point(wow_to_bevy(base.to_array())),
+                    emit_place.rotation * (emit_place.scale * wow_to_bevy((dir * speed).to_array())),
+                )
+            } else {
+                (base, dir * speed)
+            };
+            // Ground snap (file 0x2000): at birth, in world mode, a 20 yd probe down against the
+            // walking collision (the reference's flags `0x100111`) sets a hit particle on the
+            // surface, lifted by its birth size.
+            if anchored && def.ground_snap() {
+                // Probed at the world point and stored back; a yaw-only `A` keeps world down.
+                let world = ride.to_world(pos);
+                if let Some(hit) = ctx
+                    .spatial
+                    .cast_ray(world, Dir3::NEG_Y, 20.0, true, &ctx.snap_filter)
+                {
+                    pos = ride.to_stored(
+                        world.with_y(world.y - hit.distance + def.over_life.sample(0.0).size),
+                    );
                 }
             }
-            // R(+Z, 90°) is a +90° turn about Bevy +Y, appended to the frame rotation.
-            let r90 = Quat::from_rotation_y(std::f32::consts::FRAC_PI_2);
-            let quat = if anchored {
-                emit_place.rotation * r90
+            // Inherit (the kernels' closing block): `vel += (1 + S11·speedVariation) · inherit`.
+            let vel = if def.inherits_emitter_motion() && *inherit_vel != Vec3::ZERO {
+                vel + (1.0 + now.speed_variation * rand_s11(rng))
+                    * to_stored(*inherit_vel, &emit_place)
             } else {
-                r90
+                vel
             };
-            (quat, wow_to_bevy(w))
-        } else {
-            (Quat::IDENTITY, Vec3::ZERO)
-        };
-        let phase = next_u32(rng);
-        particles.push(Particle {
-            pos,
-            vel,
-            age: birth_age(def.burst(), dt, rng),
-            life: now.lifespan,
-            phase,
-            fresh: true,
-            quat,
-            angvel,
-        });
+            // Model particles (`0x7b2420`): orientation from the birth basis; the tumble's X is
+            // `min + u·range`, but Y and Z are a [1, 2) mantissa times the range, their min
+            // unused, as the reference rolls them.
+            let (quat, angvel) = if def.geometry_model.is_some() {
+                let amin = def.angular_velocity_min;
+                let amax = def.angular_velocity_max;
+                let mut w = [
+                    amin[0] + rand01(rng) * (amax[0] - amin[0]),
+                    (1.0 + rand01(rng)) * (amax[1] - amin[1]),
+                    (1.0 + rand01(rng)) * (amax[2] - amin[2]),
+                ];
+                if def.tumble_random_sign() {
+                    for a in &mut w {
+                        if next_u32(rng) & 1 == 0 {
+                            *a = -*a;
+                        }
+                    }
+                }
+                // R(+Z, 90°) is a +90° turn about Bevy +Y, appended to the frame rotation.
+                let r90 = Quat::from_rotation_y(std::f32::consts::FRAC_PI_2);
+                let quat = if anchored {
+                    emit_place.rotation * r90
+                } else {
+                    r90
+                };
+                (quat, wow_to_bevy(w))
+            } else {
+                (Quat::IDENTITY, Vec3::ZERO)
+            };
+            let phase = next_u32(rng);
+            particles.push(Particle {
+                pos,
+                vel,
+                age: birth_age(def.burst(), dt, rng),
+                life: now.lifespan,
+                phase,
+                fresh: true,
+                quat,
+                angvel,
+            });
+        }
     }
 
     // 2b. Children (`0x7b5550`) drive off the post-birth pool on their own tracks, slot 0 on
@@ -1104,9 +1121,14 @@ fn step_emitter(
     } else {
         placement.translation
     };
-    entity_tf.translation = anchor;
+    if entity_tf.as_ref().translation != anchor {
+        entity_tf.translation = anchor;
+    }
     // Written directly for same-frame readers: we run after propagation, at the world root.
-    *entity_global = GlobalTransform::from(*entity_tf);
+    let next_global = GlobalTransform::from(*entity_tf.as_ref());
+    if *entity_global.as_ref() != next_global {
+        *entity_global = next_global;
+    }
     let frame = DrawFrame {
         anchored,
         alpha: *alpha,
@@ -1202,6 +1224,8 @@ fn step_emitter(
         }
         // `$WOW_EMIT_DUMP`, here so `live` counts this frame's births.
         if emit_dump {
+            let now = now_sampled
+                .get_or_insert_with(|| def.params.sample(clock_seq, elapsed_s, gseq_now));
             dumps.emit.dump(
                 dump_owner,
                 &super::emitdump::Decision {
@@ -1211,7 +1235,7 @@ fn step_emitter(
                     rate,
                     emitting,
                     live: particles.len(),
-                    now: &now,
+                    now,
                     at: emitter_world,
                 },
             );

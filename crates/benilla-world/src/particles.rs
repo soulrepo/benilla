@@ -162,6 +162,9 @@ pub struct ParticleEmitter {
     model_instances: Vec<model::ModelInstance>,
     /// The half-extent unit ([`quads::DrawFrame::size_scale`]): a yard, or a UI tile's pixels.
     size_scale: f32,
+    /// The owner's last `GlobalTransform` decomposed into `placement`; avoids running
+    /// `GlobalTransform::compute_transform()` every frame on static owners.
+    last_owner_gt: Option<GlobalTransform>,
     /// The render-target rectangle, in pixels, this cloud is confined to ([`Self::set_clip`]).
     pub(crate) clip: Option<Vec4>,
 }
@@ -417,7 +420,7 @@ impl EmitterFade {
     /// (`0x683f80` → `+0x180` → `+0x19c` → `emitter+0x1a8`); the draw set ends at its zero.
     pub fn distance_alpha(&self, cam_pos: Vec3) -> f32 {
         let (dx, dz) = (self.center.x - cam_pos.x, self.center.z - cam_pos.z);
-        crate::model_fade::doodad_fade_alpha(self.radius, (dx * dx + dz * dz).sqrt())
+        crate::model_fade::doodad_fade_alpha_sq(self.radius, dx * dx + dz * dz)
     }
 
     /// Whether the owner is in the frame's scene worklist, so its emitters tick and draw. The
@@ -438,13 +441,34 @@ impl EmitterFade {
         exterior_admitted: bool,
         room_admitted: bool,
     ) -> bool {
+        self.in_draw_set_lazy(
+            cam_pos,
+            cam_fwd,
+            farclip,
+            || lateral_in_frustum,
+            || exterior_admitted,
+            || room_admitted,
+        )
+    }
+
+    /// Short-circuiting [`Self::in_draw_set`]: evaluates cheap distance fade and far-clip tests
+    /// before invoking frustum, exterior-gate, or portal-room ECS lookups.
+    #[inline]
+    pub fn in_draw_set_lazy(
+        &self,
+        cam_pos: Vec3,
+        cam_fwd: Vec3,
+        farclip: f32,
+        lateral_in_frustum: impl FnOnce() -> bool,
+        exterior_admitted: impl FnOnce() -> bool,
+        room_admitted: impl FnOnce() -> bool,
+    ) -> bool {
         let (dx, dz) = (self.center.x - cam_pos.x, self.center.z - cam_pos.z);
-        let horiz = (dx * dx + dz * dz).sqrt();
-        crate::model_fade::doodad_fade_alpha(self.radius, horiz) > 0.0
+        crate::model_fade::doodad_fade_alpha_sq(self.radius, dx * dx + dz * dz) > 0.0
             && crate::view::within_farclip(farclip, cam_pos, cam_fwd, self.center, self.radius)
-            && lateral_in_frustum
-            && exterior_admitted
-            && room_admitted
+            && lateral_in_frustum()
+            && exterior_admitted()
+            && room_admitted()
     }
 
     /// Term 5 ([`crate::wmo_portal::room_admits`], failing closed when the placement is gone).
@@ -550,6 +574,7 @@ pub fn spawn_emitter(
             geometry: emitter.geometry.clone(),
             model_instances: Vec::new(),
             size_scale: 1.0,
+            last_owner_gt: None,
             clip: None,
         },
     ));

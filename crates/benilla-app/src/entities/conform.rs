@@ -127,7 +127,10 @@ pub(super) fn conform_units(
             continue;
         };
         let n_local = unit_tf.rotation.inverse() * s;
-        node_tf.rotation = conform_rotation(node.mode, n_local);
+        let next_rot = conform_rotation(node.mode, n_local);
+        if node_tf.as_ref().rotation != next_rot {
+            node_tf.rotation = next_rot;
+        }
         count += 1;
         let pitch = n_local.z.atan2(n_local.y);
         if max_pitch.is_none_or(|(_, p)| pitch.abs() > p.abs()) {

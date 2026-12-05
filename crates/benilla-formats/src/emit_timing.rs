@@ -235,6 +235,21 @@ impl EmitParams {
         }
     }
 
+    /// Sample only channel 4 (`gravity`), used by per-frame integration when no particles birth
+    /// this frame so the other eight birth-only channels are skipped.
+    #[inline]
+    pub fn sample_gravity(&self, seq: Option<usize>, elapsed: f32, shared_now: f64) -> f32 {
+        let default = ParamsNow::default().gravity;
+        let ch = &self.channels[4];
+        let slot = match seq {
+            Some(s) if s < ch.len() => s,
+            _ => 0,
+        };
+        ch.get(slot).and_then(|o| o.as_ref()).map_or(default, |a| {
+            a.sample_or(a.clock(elapsed, shared_now), default)
+        })
+    }
+
     /// The lifespan's peak over every slot, for the spawn cull. A keyless channel is the loader
     /// default; a keyed one folds only its keys, so an authored peak under 1.0 is not masked.
     pub fn peak_lifespan(&self) -> f32 {

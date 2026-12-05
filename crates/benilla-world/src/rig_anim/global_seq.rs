@@ -134,13 +134,22 @@ fn apply_global_sequences(
             };
             let at = |period: f32| (t % f64::from(period.max(1e-3))) as f32;
             if let Some(c) = &bone.translation {
-                tf.translation = c.sample(at(c.period));
+                let v = c.sample(at(c.period));
+                if tf.as_ref().translation != v {
+                    tf.translation = v;
+                }
             }
             if let Some(c) = &bone.rotation {
-                tf.rotation = c.sample(at(c.period));
+                let v = c.sample(at(c.period));
+                if tf.as_ref().rotation != v {
+                    tf.rotation = v;
+                }
             }
             if let Some(c) = &bone.scale {
-                tf.scale = c.sample(at(c.period));
+                let v = c.sample(at(c.period));
+                if tf.as_ref().scale != v {
+                    tf.scale = v;
+                }
             }
         }
     }

@@ -673,11 +673,17 @@ fn compose_riders(
             continue;
         };
         let (world, yaw) = on_deck(boat, rider.local_pos, rider.local_orientation);
-        transform.translation = world;
-        transform.rotation = Quat::from_rotation_y(yaw);
+        let next_rot = Quat::from_rotation_y(yaw);
+        if transform.as_ref().translation != world || transform.as_ref().rotation != next_rot {
+            transform.translation = world;
+            transform.rotation = next_rot;
+        }
         if let Some(mut rm) = motion {
-            rm.wow_pos = benilla_assets::coords::bevy_to_wow(world);
-            rm.orientation = yaw;
+            let wow_pos = benilla_assets::coords::bevy_to_wow(world);
+            if rm.as_ref().wow_pos != wow_pos || rm.as_ref().orientation != yaw {
+                rm.wow_pos = wow_pos;
+                rm.orientation = yaw;
+            }
         }
     }
 }

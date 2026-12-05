@@ -1185,8 +1185,8 @@ fn sync_tiles(
                 });
             let mut leg_trace = String::from("ortho");
             if let Some((slot, (leg, record))) = perspective {
-                *tf = leg.root;
-                *vis = Visibility::Visible;
+                tf.set_if_neq(leg.root);
+                vis.set_if_neq(Visibility::Visible);
                 for (mut c, mut target_ref, mut proj, mut ctf, marker) in &mut pane_cams {
                     if marker.slot != slot {
                         continue;
@@ -1205,7 +1205,7 @@ fn sync_tiles(
                         depth: 0.0..1.0,
                     });
                     *proj = Projection::custom(leg.projection.clone());
-                    *ctf = leg.camera;
+                    ctf.set_if_neq(leg.camera);
                 }
                 if trace_on() {
                     use bevy::camera::CameraProjection;
@@ -1237,14 +1237,15 @@ fn sync_tiles(
                     cell.origin.x as f32,
                     atlas_h - (cell.origin.y + cell.size.y) as f32,
                 );
-                *tf = ortho_root(
+                let next_tf = ortho_root(
                     cell_bl,
                     req.position,
                     req.pos_px_per_unit,
                     req.facing,
                     req.px_per_unit,
                 );
-                *vis = Visibility::Visible;
+                tf.set_if_neq(next_tf);
+                vis.set_if_neq(Visibility::Visible);
             }
             if let Some(mut player) = player {
                 if tile.armed != armed {
