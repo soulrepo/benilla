@@ -320,7 +320,7 @@ pub(crate) struct Model {
     /// dispatches in that order across frames. Re-registering keeps a frame's position, and
     /// `RegisterAllEvents` (`0x7023e0`) appends a frame to every event's list like a named one.
     pub(crate) event_to_frames: HashMap<String, Vec<FrameHandle>>,
-    pub(crate) frame_events: HashMap<FrameHandle, HashSet<String>>,
+    pub(crate) frame_events: FastHashMap<FrameHandle, HashSet<String>>,
 
     /// The focused edit box (`0xcf4dc8`), taking all keys while visible; `None` admits `autoFocus`.
     pub(crate) focused_editbox: Option<FrameHandle>,
@@ -358,7 +358,7 @@ pub(crate) struct Model {
     /// Per frame, when its last single `OnClick` fired: the client's `[CButton+0x334]`, the whole
     /// double-click state. It has no button identity (left then right makes a double), is zeroed
     /// when a double fires, and nothing else clears it, not hide, disable or the cursor leaving.
-    pub(crate) last_click: HashMap<FrameHandle, f64>,
+    pub(crate) last_click: FastHashMap<FrameHandle, f64>,
 
     /// Frames the last resolve resized, `(id, width, height)` in layout units, owed `OnSizeChanged`
     /// outside it.
@@ -391,16 +391,16 @@ pub(crate) struct Model {
     /// The snapshot of a unit by guid, a no-host fallback a harness seats
     /// ([`super::UiScript::set_unit_by_guid`]): a token with a hop that no push names reads its
     /// resolved guid's entry here.
-    pub(crate) units_by_guid: HashMap<u64, UnitState>,
+    pub(crate) units_by_guid: FastHashMap<u64, UnitState>,
     /// Every unit `TargetByName` can pick, by guid, as the app's by-name scan sees it this frame:
     /// the binding resolves against it so the rest of its chunk reads the new selection.
-    pub(crate) name_candidates: HashMap<u64, super::NameCandidate>,
+    pub(crate) name_candidates: FastHashMap<u64, super::NameCandidate>,
     /// The player's auras in the reference cache's insertion order (`0xbc6040`), durations joined:
     /// the `GetPlayerBuff` family's list.
     pub(crate) player_auras: Vec<AuraState>,
     /// Every unit's auras by guid, the player's too, ascending aura slot: one list per unit,
     /// whatever token names it.
-    pub(crate) unit_auras: HashMap<u64, super::UnitAuraList>,
+    pub(crate) unit_auras: FastHashMap<u64, super::UnitAuraList>,
     /// The unit-token resolver's no-host stand-in and its mouseover global (`0x515970`).
     pub(crate) unit_guids: super::UnitGuids,
     /// The player's active tracking aura, behind `GetTrackingTexture`.
@@ -581,9 +581,9 @@ pub(crate) struct Model {
     pub(crate) keybinds: super::keybind::KeybindState,
 
     /// Action slots by Lua action id, 1..120.
-    pub(crate) actions: HashMap<u32, ActionSlot>,
+    pub(crate) actions: FastHashMap<u32, ActionSlot>,
     /// Per action, its usable, range, current and cooldown state; an absent one reads cold.
-    pub(crate) action_states: HashMap<u32, super::action::StoredActionState>,
+    pub(crate) action_states: FastHashMap<u32, super::action::StoredActionState>,
     pub(crate) bonus_bar_offset: u8,
     /// GlobalStrings keys of refusals this crate raises, fired by the app as `UI_ERROR_MESSAGE`
     /// (the reference's `DisplayError` `0x496720`), each a literal from `0xb4b498` (stride `0x14`).
@@ -706,7 +706,7 @@ pub(crate) struct Model {
 
     /// `RegisterForDrag` buttons per frame, compared case-insensitively. Nothing destroys a frame,
     /// so this, `scripts` and `frame_events` are never pruned; a destroy path must prune all three.
-    pub(crate) drag_registered: HashMap<FrameHandle, HashSet<String>>,
+    pub(crate) drag_registered: FastHashMap<FrameHandle, HashSet<String>>,
     /// The drag gesture, armed by a press on a drag-registered frame, started past the threshold.
     pub(crate) drag: Option<cursor::DragGesture>,
     /// The one move or size in flight, the client's `root+0xcfc` slot with its grip (`+0xd04`),
@@ -917,7 +917,7 @@ pub(crate) struct Model {
     /// The selected quest's minimap blip (static slot 0).
     pub(crate) quest_blip: Option<quest_log::QuestBlip>,
     /// Item id to its tooltip view.
-    pub(crate) item_templates: HashMap<u32, ItemTemplateView>,
+    pub(crate) item_templates: FastHashMap<u32, ItemTemplateView>,
     /// Item ids `GetItemInfo` read and missing: its lookup passes no callback (`0x48e185`), so
     /// the app answers from its cache only.
     pub(crate) item_stat_reads: HashSet<u32>,
@@ -941,11 +941,11 @@ pub(crate) struct Model {
     pub(crate) lock_openers: Option<super::LockOpeners>,
     pub(crate) lock_type_names: HashMap<u32, String>,
     /// Spell id to its tooltip view, and the misses asked for.
-    pub(crate) spell_tooltips: HashMap<u32, super::SpellTooltipView>,
+    pub(crate) spell_tooltips: FastHashMap<u32, super::SpellTooltipView>,
     pub(crate) spell_tooltip_asks: HashSet<u32>,
     /// The same for the views built against the player's pet, which the spell builder's unit
     /// selector asks for (`0x52e610`'s fourth argument).
-    pub(crate) pet_spell_tooltips: HashMap<u32, super::SpellTooltipView>,
+    pub(crate) pet_spell_tooltips: FastHashMap<u32, super::SpellTooltipView>,
     pub(crate) pet_spell_tooltip_asks: HashSet<u32>,
     /// Each aura's view by the aura builder's arguments, and the misses asked for.
     pub(crate) aura_tooltips: HashMap<super::AuraKey, super::AuraTooltipView>,
@@ -1051,7 +1051,7 @@ pub(crate) struct Model {
     /// Another player's visible items by guid, from its public `PLAYER_VISIBLE_ITEM_*` fields,
     /// slots 1..=19 as the doll numbers them: the slot getters' other-unit leg (`0x4c8420` →
     /// `0x5f0d60`).
-    pub(crate) visible_equipment: HashMap<u64, char_stats::InventorySlots>,
+    pub(crate) visible_equipment: FastHashMap<u64, char_stats::InventorySlots>,
     /// Tabard designs per `TabardModel`, the app's preview five, the host facts and queued calls.
     pub(crate) tabard_designs: HashMap<crate::widget::FrameHandle, [i32; 5]>,
     pub(crate) tabard_preview: Option<[i32; 5]>,
@@ -1400,7 +1400,7 @@ impl Model {
             model_facts_wanted: Vec::new(),
             model_instances: 0,
             event_to_frames: HashMap::new(),
-            frame_events: HashMap::new(),
+            frame_events: FastHashMap::default(),
             focused_editbox: None,
             alt_down: false,
             key_consumers: HashMap::new(),
@@ -1411,7 +1411,7 @@ impl Model {
             mouse_down_on: HashMap::new(),
             mouse_capture: None,
             press_hooked: false,
-            last_click: HashMap::new(),
+            last_click: FastHashMap::default(),
             pending_size_changed: Vec::new(),
             content_writes: Vec::new(),
             layout_force: Vec::new(),
@@ -1435,10 +1435,10 @@ impl Model {
             ),
             ui_scale_request: None,
             units_by_lower: HashMap::new(),
-            units_by_guid: HashMap::new(),
-            name_candidates: HashMap::new(),
+            units_by_guid: FastHashMap::default(),
+            name_candidates: FastHashMap::default(),
             player_auras: Vec::new(),
-            unit_auras: HashMap::new(),
+            unit_auras: FastHashMap::default(),
             unit_guids: Default::default(),
             tracking: None,
             script_calls: Vec::new(),
@@ -1513,8 +1513,8 @@ impl Model {
             held_saved_files: Vec::new(),
             loaded_saved_files: Vec::new(),
             keybinds: super::keybind::KeybindState::default(),
-            actions: HashMap::new(),
-            action_states: HashMap::new(),
+            actions: FastHashMap::default(),
+            action_states: FastHashMap::default(),
             bonus_bar_offset: 0,
             ui_errors: Vec::new(),
             spellbook: spellbook::SpellBookState::default(),
@@ -1563,7 +1563,7 @@ impl Model {
             ui_cursor: None,
             ui_cursor_dirty: false,
             custom_cursor_name: String::new(),
-            drag_registered: HashMap::new(),
+            drag_registered: FastHashMap::default(),
             drag: None,
             moving: None,
             rects_moved: 0,
@@ -1645,7 +1645,7 @@ impl Model {
             quest_log_selection: 0,
             quest_log_abandon_mark: 0,
             quest_blip: None,
-            item_templates: HashMap::new(),
+            item_templates: FastHashMap::default(),
             item_sets: HashMap::new(),
             random_properties: HashMap::new(),
             enchant_names: HashMap::new(),
@@ -1655,9 +1655,9 @@ impl Model {
             lock_rows: HashMap::new(),
             lock_openers: None,
             lock_type_names: HashMap::new(),
-            spell_tooltips: HashMap::new(),
+            spell_tooltips: FastHashMap::default(),
             spell_tooltip_asks: HashSet::new(),
-            pet_spell_tooltips: HashMap::new(),
+            pet_spell_tooltips: FastHashMap::default(),
             pet_spell_tooltip_asks: HashSet::new(),
             aura_tooltips: HashMap::new(),
             aura_tooltip_asks: HashSet::new(),
@@ -1727,7 +1727,7 @@ impl Model {
             bank_bag_slots: Default::default(),
             inventory_alerts: [0; 12],
             weapon_enchants: [None; 2],
-            visible_equipment: HashMap::new(),
+            visible_equipment: FastHashMap::default(),
             tabard_designs: HashMap::new(),
             tabard_preview: None,
             tabard_host: Default::default(),
