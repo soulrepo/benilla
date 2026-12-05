@@ -363,7 +363,11 @@ impl UiScript {
         // The files set since the last draw take their stamps: this draw forces them.
         self.model_mut().texels.flush();
         let model = self.model_ref();
-        let (list, scopes) = order::traversal_with_scopes(&model.arena);
+        let (list, scopes) = if paint_only {
+            order::paint_traversal_with_scopes(&model.arena)
+        } else {
+            order::traversal_with_scopes(&model.arena)
+        };
         if out.capacity() == 0 {
             out.reserve(list.len() / 2);
         }
@@ -499,10 +503,33 @@ impl UiScript {
                         }
                     }
                     ZTarget::Region(rh) => {
+                        // Hidden (the VisibleRegion bit): no quad; tested before frame/kind/rect
+                        // lookups so invisible regions skip arena frame reads.
+                        let data_ref = model.region_data.get(&rh);
+                        if data_ref.is_some_and(|d| d.hidden) {
+                            continue;
+                        }
                         let region = model.arena.region(rh);
                         // A title region never draws: `CreateTitleRegion 0x773910` builds a plain
                         // Region with no textures, a hit rectangle only.
                         if region.map(|r| r.kind) == Some(crate::widget::RegionKind::Title) {
+                            continue;
+                        }
+                        let is_text = matches!(
+                            region.map(|r| r.kind),
+                            Some(crate::widget::RegionKind::FontString)
+                        );
+                        // In paint-only mode, an unset FontString draws nothing and never
+                        // participates in `batch_quads`; skip before frame/layer/font lookups.
+                        if is_text && paint_only && data_ref.is_none_or(|d| d.text.is_none()) {
+                            continue;
+                        }
+                        // Deviation: the nameplate glow is shown but never drawn, because its
+                        // additive rim reads as hard edge lines in our linear-blending pipeline;
+                        // the lit plate brightens its bar instead. It stays a real shown ADD
+                        // region, as `glow:IsShown()` is the mouseover signal 1.12 nameplate
+                        // addons read.
+                        if !is_text && data_ref.is_some_and(super::nameplate::is_unpainted_glow) {
                             continue;
                         }
                         let owner = region.map(|r| r.owner);
@@ -515,36 +542,14 @@ impl UiScript {
                                 continue;
                             }
                         }
-                        // Hidden (the VisibleRegion bit): no quad; tested before any kind or rect
-                        // lookups.
-                        let data_ref = model.region_data.get(&rh);
-                        if data_ref.is_some_and(|d| d.hidden) {
-                            continue;
-                        }
-                        let is_text = matches!(
-                            region.map(|r| r.kind),
-                            Some(crate::widget::RegionKind::FontString)
-                        );
-                        // Deviation: the nameplate glow is shown but never drawn, because its
-                        // additive rim reads as hard edge lines in our linear-blending pipeline;
-                        // the lit plate brightens its bar instead. It stays a real shown ADD
-                        // region, as `glow:IsShown()` is the mouseover signal 1.12 nameplate
-                        // addons read.
-                        if !is_text && data_ref.is_some_and(super::nameplate::is_unpainted_glow) {
-                            continue;
-                        }
                         let data = data_ref.unwrap_or(&default_data);
                         // A FontString with no font builds no string (`0x7724f8`) and emits nothing
-                        // (`0x772e5b`), whatever its text. In paint-only mode, an unset text
-                        // (`None`) also draws nothing and never participates in `batch_quads`.
-                        if is_text {
-                            if paint_only && data.text.is_none() {
-                                continue;
-                            }
-                            if data.font_path.is_none() && !super::font_block::has_font(&model, rh)
-                            {
-                                continue;
-                            }
+                        // (`0x772e5b`), whatever its text.
+                        if is_text
+                            && data.font_path.is_none()
+                            && !super::font_block::has_font(&model, rh)
+                        {
+                            continue;
                         }
                         let mut rect: Option<Rect> = None;
                         let mut custom_rect = false;

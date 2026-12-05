@@ -450,6 +450,9 @@ pub type PickList = std::sync::Arc<[(FrameHandle, PickKey)]>;
 #[derive(Clone, Default, Debug)]
 pub struct OrderCache {
     draw: Memo<DrawEntry>,
+    /// Filtered `draw` for `extract_paint_into`, omitting non-drawable frame shells and `Title`
+    /// regions; rebuilt only when `draw`'s sorted list changes.
+    paint_draw: std::cell::RefCell<Option<DrawList>>,
     /// Each frame's ScrollFrame scope in `draw`, rebuilt only when `draw`'s sorted list changes.
     scopes: std::cell::RefCell<ScopeMap>,
     /// The arena's [`WidgetArena::draw_order_mutations`] when `draw` was last walked: with no
@@ -677,6 +680,18 @@ pub fn traversal(arena: &WidgetArena) -> DrawList {
     traversal_with_scopes(arena).0
 }
 
+/// Whether a frame of `kind` can emit anything directly in paint-only mode (outside its regions).
+#[inline]
+fn frame_can_paint(kind: crate::widget::FrameKind) -> bool {
+    matches!(
+        kind,
+        crate::widget::FrameKind::Minimap
+            | crate::widget::FrameKind::ScrollingMessageFrame
+            | crate::widget::FrameKind::MessageFrame
+            | crate::widget::FrameKind::MovieFrame
+    ) || kind.is_model()
+}
+
 /// [`traversal`] paired with the cached per-frame ScrollFrame scope map (`DrawClips`'s input),
 /// rebuilt only when the draw list actually changes.
 pub(crate) fn traversal_with_scopes(arena: &WidgetArena) -> (DrawList, ScopeMap) {
@@ -699,11 +714,41 @@ pub(crate) fn traversal_with_scopes(arena: &WidgetArena) -> (DrawList, ScopeMap)
                 .collect(),
         );
         *cache.scopes.borrow_mut() = map.clone();
+        *cache.paint_draw.borrow_mut() = None;
         map
     } else {
         cache.scopes.borrow().clone()
     };
     (list, scopes)
+}
+
+/// Cached filtered [`traversal_with_scopes`] for paint-only extraction: omits plain `Frame` shells
+/// that never emit quads and `RegionKind::Title` hit-only regions.
+pub(crate) fn paint_traversal_with_scopes(arena: &WidgetArena) -> (DrawList, ScopeMap) {
+    let cache = &arena.order_cache;
+    let at = arena.draw_order_mutations();
+    if cache.draw_at.get() == Some(at) {
+        if let Some(paint) = cache.paint_draw.borrow().as_ref() {
+            return (paint.clone(), cache.scopes.borrow().clone());
+        }
+    }
+    let (list, scopes) = traversal_with_scopes(arena);
+    if let Some(paint) = cache.paint_draw.borrow().as_ref() {
+        return (paint.clone(), scopes);
+    }
+    let paint: DrawList = list
+        .iter()
+        .copied()
+        .filter(|e| match e.target {
+            ZTarget::Frame(fh) => arena.frame(fh).is_some_and(|f| frame_can_paint(f.kind)),
+            ZTarget::Region(rh) => arena
+                .region(rh)
+                .is_some_and(|r| r.kind != RegionKind::Title),
+        })
+        .collect::<Vec<_>>()
+        .into();
+    *cache.paint_draw.borrow_mut() = Some(paint.clone());
+    (paint, scopes)
 }
 
 /// Every shown frame in the mouse list's order (`0x764aa0`), scroll children included: by strata
@@ -1399,6 +1444,33 @@ mod tests {
         a.set_frame_level(btn, 5, false);
         let raised = mouse_pick_order(&a);
         assert_eq!(hit_test(&raised, |_| true), Some(btn));
+    }
+
+    #[test]
+    fn paint_traversal_omits_plain_frame_shells_and_title_regions() {
+        let mut a = WidgetArena::new();
+        let plain = a.create(FrameKind::Frame, None, None);
+        let btn = a.create(FrameKind::Button, None, None);
+        let map = a.create(FrameKind::Minimap, None, None);
+        let title = a
+            .create_region(plain, RegionKind::Title, DrawLayer::Artwork, 0)
+            .unwrap();
+        let tex = a
+            .create_region(btn, RegionKind::Texture, DrawLayer::Artwork, 0)
+            .unwrap();
+        let (paint, _) = paint_traversal_with_scopes(&a);
+        assert!(!paint.iter().any(|e| e.target == ZTarget::Frame(plain)));
+        assert!(!paint.iter().any(|e| e.target == ZTarget::Frame(btn)));
+        assert!(!paint.iter().any(|e| e.target == ZTarget::Region(title)));
+        assert!(paint.iter().any(|e| e.target == ZTarget::Frame(map)));
+        assert!(paint.iter().any(|e| e.target == ZTarget::Region(tex)));
+        // Cached on unchanged draw_order_mutations.
+        let (paint2, _) = paint_traversal_with_scopes(&a);
+        assert!(std::sync::Arc::ptr_eq(&paint, &paint2));
+        // Invalidated when draw order changes.
+        a.set_shown(map, false);
+        let (paint3, _) = paint_traversal_with_scopes(&a);
+        assert!(!paint3.iter().any(|e| e.target == ZTarget::Frame(map)));
     }
 
     // ── Hit-testing (pure core) ─────────────────────────────────────────────────────────────────
