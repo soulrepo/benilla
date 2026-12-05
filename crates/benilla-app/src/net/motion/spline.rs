@@ -1231,9 +1231,9 @@ pub(in crate::net) fn ground_clamp_creatures(
         });
     }
 
-    // Evaluate all pending spline sweeps/rays; parallelize across worker threads when several
-    // creatures are moving simultaneously.
-    if jobs.len() >= 4 {
+    // Evaluate all pending spline sweeps/rays; parallelize across worker threads when two or more
+    // creatures are moving simultaneously (each Avian3D capsule sweep is ~80–100 µs).
+    if jobs.len() >= 2 {
         let pool = bevy::tasks::ComputeTaskPool::get();
         let threads = pool.thread_num().max(1);
         let chunk_size = jobs.len().div_ceil(threads).max(1);

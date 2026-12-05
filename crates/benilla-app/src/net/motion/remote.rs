@@ -597,7 +597,7 @@ pub(in crate::net) fn extrapolate_remote_units(
             Option<&crate::net::UnitMoveModes>,
             // Whose standing facing the display smoother turns ([`super::facing::smoothed`]).
             Option<&crate::net::NetEntity>,
-            Option<&crate::net::ObjectStore>,
+            Option<Ref<crate::net::ObjectStore>>,
         ),
         (Without<Spline>, Without<ActiveMover>),
     >,
@@ -607,6 +607,7 @@ pub(in crate::net) fn extrapolate_remote_units(
     let now_ms = time.elapsed_secs_f64() * 1000.0;
     let flat = flat_extrapolation();
     let idle_off = idle_gate_disabled();
+    let trace_enabled = benilla_assets::trace::enabled();
 
     // Pass 1: collect integrating remote movers that require a world collision sweep.
     jobs.clear();
@@ -641,8 +642,8 @@ pub(in crate::net) fn extrapolate_remote_units(
                 step,
             });
         }
-        // Pass 2: resolve world sweeps in parallel when several movers are active.
-        if jobs.len() >= 4 {
+        // Pass 2: resolve world sweeps in parallel when two or more movers are active.
+        if jobs.len() >= 2 {
             let pool = bevy::tasks::ComputeTaskPool::get();
             let threads = pool.thread_num().max(1);
             let chunk_size = jobs.len().div_ceil(threads).max(1);
@@ -682,6 +683,25 @@ pub(in crate::net) fn extrapolate_remote_units(
     // Pass 3: apply reckoned poses, pre-fire reconcile, and transform/twist updates.
     let mut job_idx = 0usize;
     for (e, mut t, mut rm, speeds, twist, latched, riding, guid, granted, net, store) in &mut q {
+        let has_job = job_idx < jobs.len() && jobs[job_idx].entity == e;
+        // Fast path for settled stationary remote units: skip `reckon`, trig, and `DerefMut`
+        // change-detection churn when nothing can change this frame.
+        if !has_job
+            && !idle_off
+            && !trace_enabled
+            && !latched
+            && rm.flags & (move_flags::INTEGRATED | move_flags::SWIMMING) == 0
+            && rm.fired_at_ms.is_none()
+            && rm.pending.is_empty()
+            && rm.vertical_velocity == 0.0
+            && rm.speed == 0.0
+            && !rm.is_changed()
+            && !t.is_changed()
+            && store.as_ref().is_none_or(|s| !s.is_changed())
+            && twist.as_deref().is_none_or(|tw| tw.yaw_gap == 0.0)
+        {
+            continue;
+        }
         // The window this mover steps: the frame's, or its rest past a move the tick fired in it.
         let step = match rm.fired_at_ms.take() {
             Some(fired) => {
@@ -691,7 +711,7 @@ pub(in crate::net) fn extrapolate_remote_units(
             None => time.delta(),
         };
         let dt = step.as_secs_f32();
-        if benilla_assets::trace::enabled() {
+        if trace_enabled {
             let silent = now_ms - rm.last_apply_ms;
             let moving = rm.flags & move_flags::ANY_MOVE != 0;
             if moving && rm.pending.is_empty() && silent > RUNAWAY_SILENCE_MS {
@@ -714,7 +734,7 @@ pub(in crate::net) fn extrapolate_remote_units(
             vertical_velocity,
             speed,
             held,
-        } = if job_idx < jobs.len() && jobs[job_idx].entity == e {
+        } = if has_job {
             let job = &jobs[job_idx];
             job_idx += 1;
             Reckoned {
@@ -770,7 +790,7 @@ pub(in crate::net) fn extrapolate_remote_units(
         rm.orientation = orientation;
         rm.vertical_velocity = vertical_velocity;
         rm.speed = speed;
-        if benilla_assets::trace::enabled()
+        if trace_enabled
             && sampled
                 .get(&e)
                 .is_none_or(|t| now_ms - t >= REMOTE_TRACE_MS)
