@@ -247,6 +247,21 @@ fn transplant_up(
     true
 }
 
+/// Reusable per-frame scratch buffers for [`drive_animations`], avoiding fresh hash-map and vec
+/// allocations every frame when processing unit animation events.
+#[derive(Default)]
+pub(super) struct DriveScratch {
+    anim_trace_last: std::collections::HashMap<Entity, String>,
+    pending: bevy::ecs::entity::EntityHashMap<Vec<(OneShotReq, u64)>>,
+    pending_wound: bevy::ecs::entity::EntityHashMap<WoundEdge>,
+    pending_defense: bevy::ecs::entity::EntityHashMap<u32>,
+    pending_slow: bevy::ecs::entity::EntityHashSet,
+    to_mount: Vec<(Entity, (OneShotReq, u64))>,
+    pending_recompute: bevy::ecs::entity::EntityHashMap<u16>,
+    pending_sheath: bevy::ecs::entity::EntityHashMap<SheathRequest>,
+    requests: Vec<(u16, Option<u16>)>,
+}
+
 /// The per-unit animation state machine: death overrides; otherwise Specials as bracketed loops,
 /// one-shots over or instead of the base, and cross-faded gaits.
 #[allow(clippy::type_complexity)]
@@ -339,9 +354,27 @@ pub(super) fn drive_animations(
     ),
     // The variation roll's LCG, the reference's single CRT `_rand` stream shared by every play.
     mut rng: ResMut<benilla_assets::AnimRng>,
-    // The last anim trace line per traced unit; the trace writes only on change.
-    mut anim_trace_last: Local<std::collections::HashMap<Entity, String>>,
+    // Per-frame scratch maps and the last anim trace line per traced unit.
+    mut scratch: Local<DriveScratch>,
 ) {
+    let DriveScratch {
+        anim_trace_last,
+        pending,
+        pending_wound,
+        pending_defense,
+        pending_slow,
+        to_mount,
+        pending_recompute,
+        pending_sheath,
+        requests,
+    } = &mut *scratch;
+    pending.clear();
+    pending_wound.clear();
+    pending_defense.clear();
+    pending_slow.clear();
+    to_mount.clear();
+    pending_recompute.clear();
+    pending_sheath.clear();
     let (
         emote_sounds,
         loot_kneel,
@@ -358,10 +391,6 @@ pub(super) fn drive_animations(
     // This frame's one-shot plays per unit, replayed in the reference's call order (`PlaySeq`
     // stamps): a later call overwrites an earlier, and the combat fast path keys on what is playing
     // when each call runs.
-    let mut pending: bevy::ecs::entity::EntityHashMap<Vec<(OneShotReq, u64)>> = default();
-    // Wound flinches by victim, melee (`HitInfo & 0x2`) or spell (severity 0); the last wins, as a
-    // re-trigger re-seeds the same secondary slot.
-    let mut pending_wound: bevy::ecs::entity::EntityHashMap<WoundEdge> = default();
     for s in swings.read() {
         // HitInfo 0x10000 suppresses the swing animation only.
         if s.hit_info & 0x10000 == 0 {
@@ -389,12 +418,10 @@ pub(super) fn drive_animations(
     }
     // Defense reactions (`$CPP`) by victim, last wins; resolved per unit, as the parry keys the
     // victim's own mainhand.
-    let mut pending_defense: bevy::ecs::entity::EntityHashMap<u32> = default();
     for d in defenses.read() {
         pending_defense.insert(d.victim, d.victim_state);
     }
     // Whiff slow-downs (`0x712910`): the attacker's in-flight swing drops to half speed.
-    let mut pending_slow: bevy::ecs::entity::EntityHashSet = default();
     for s in slows.read() {
         pending_slow.insert(s.0);
     }
@@ -407,7 +434,6 @@ pub(super) fn drive_animations(
     // A mounted rider's mount-set emotes go to the mount model (`0x5fe7c1`); the rider keeps the
     // request for its own CLASS_A and nowhere routes. The emote player's armed test (`0x5fcd56`)
     // runs once, on the rider, ahead of that routing, so the forwarded copy carries none.
-    let mut to_mount: Vec<(Entity, (OneShotReq, u64))> = Vec::new();
     for (rider, reqs) in pending.iter() {
         let Ok((store, child)) = riders.get(*rider) else {
             continue;
@@ -431,18 +457,16 @@ pub(super) fn drive_animations(
             }
         }
     }
-    for (child, req) in to_mount {
+    for (child, req) in to_mount.drain(..) {
         pending.entry(child).or_default().push(req);
     }
     // Stage-2 base recomputes by unit, last wins: of two in a frame the second's verdict stands.
-    let mut pending_recompute: bevy::ecs::entity::EntityHashMap<u16> = default();
     for r in recomputes.read() {
         pending_recompute.insert(r.entity, r.anim_id);
     }
     // Sheath requests by unit; the last SetSheatheState call wins. The manual toggle's request
     // meets the toggle's model tests first, on the animation armed now (`0x5fdb50`): one they
     // refuse is no call, and an earlier request this frame stands.
-    let mut pending_sheath: bevy::ecs::entity::EntityHashMap<SheathRequest> = default();
     for r in sheath_requests.read() {
         let refused = r.ceremony
             && units
@@ -894,37 +918,33 @@ pub(super) fn drive_animations(
         });
         // In `PlaySeq` order, defense last: the reference plays it from the deferred impact scan,
         // after every message handler.
-        let mut requests: Vec<(u16, Option<u16>)> = pending
-            .remove(&entity)
-            .map(|mut v| {
-                v.sort_by_key(|&(_, seq)| seq);
-                v.into_iter()
-                    .map(|(req, _)| match req {
-                        OneShotReq::Swing(hit_info) => {
-                            let w = wielded.copied().unwrap_or_default();
-                            // `0x6246a0` calls `GetWeapon(slot, 0)`: a disarmed attacker swings
-                            // AttackUnarmed(16) / AttackUnarmedOff(117), weapon still in hand.
-                            let id = if hit_info & 0x4 != 0 {
-                                swing_anim_off(w.armed_off())
-                            } else {
-                                swing_anim_main(w.armed_main())
-                            };
-                            debug!("swing: unit {entity} anim {id} (hitInfo {hit_info:#x})");
-                            (id, None)
-                        }
-                        // The armed-id test compares the record's own AnimID, before the play
-                        // seam's unarmed remap.
-                        OneShotReq::Emote(id, via_player) => (id, via_player.then_some(id)),
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+        requests.clear();
+        if let Some(mut v) = pending.remove(&entity) {
+            v.sort_by_key(|&(_, seq)| seq);
+            requests.extend(v.into_iter().map(|(req, _)| match req {
+                OneShotReq::Swing(hit_info) => {
+                    let w = wielded.copied().unwrap_or_default();
+                    // `0x6246a0` calls `GetWeapon(slot, 0)`: a disarmed attacker swings
+                    // AttackUnarmed(16) / AttackUnarmedOff(117), weapon still in hand.
+                    let id = if hit_info & 0x4 != 0 {
+                        swing_anim_off(w.armed_off())
+                    } else {
+                        swing_anim_main(w.armed_main())
+                    };
+                    debug!("swing: unit {entity} anim {id} (hitInfo {hit_info:#x})");
+                    (id, None)
+                }
+                // The armed-id test compares the record's own AnimID, before the play
+                // seam's unarmed remap.
+                OneShotReq::Emote(id, via_player) => (id, via_player.then_some(id)),
+            }));
+        }
         requests.extend(defense.map(|id| (id, None)));
         // At the play seam (`0x5fe2f0`), Special1H/2H with both hands empty becomes
         // SpecialUnarmed(118), for every request.
         {
             let w = wielded.copied().unwrap_or_default();
-            for (id, _) in &mut requests {
+            for (id, _) in requests.iter_mut() {
                 *id = select::unarmed_special(*id, w.armed_main(), w.armed_off());
             }
         }
@@ -938,7 +958,7 @@ pub(super) fn drive_animations(
         {
             requests.extend(drv.deferred.take().map(|id| (id, None)));
         }
-        for (id, armed_test) in requests {
+        for (id, armed_test) in requests.drain(..) {
             // The emote player's own test first (`0x5fcd56`): an id already armed on the key bone
             // or bone 0 plays nothing, ahead of the lock and the fast path in `0x5fe2f0`.
             if let Some(raw) = armed_test {

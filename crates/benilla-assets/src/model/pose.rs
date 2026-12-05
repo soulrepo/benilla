@@ -52,21 +52,30 @@ impl<T: Animatable + Clone> PoseTrack<T> {
     #[inline]
     pub fn sample(&self, t: f32) -> Option<T> {
         let times = &self.times;
-        match times.len() {
-            0 => None,
-            1 => Some(self.values[0].clone()),
-            _ => Some(
-                match times.binary_search_by(|pt| pt.partial_cmp(&t).unwrap()) {
-                    Ok(i) => self.values[i].clone(),
-                    Err(0) => self.values[0].clone(),
-                    Err(i) if i >= times.len() => self.values[times.len() - 1].clone(),
-                    Err(i) => {
-                        let s = (t - times[i - 1]) / (times[i] - times[i - 1]);
-                        T::interpolate(&self.values[i - 1], &self.values[i], s)
-                    }
-                },
-            ),
+        let len = times.len();
+        if len == 0 {
+            return None;
         }
+        if len == 1 || t <= times[0] {
+            return Some(self.values[0].clone());
+        }
+        let last = len - 1;
+        if t >= times[last] {
+            return Some(self.values[last].clone());
+        }
+        if len == 2 {
+            let s = (t - times[0]) / (times[1] - times[0]);
+            return Some(T::interpolate(&self.values[0], &self.values[1], s));
+        }
+        let i = times.partition_point(|&pt| pt < t);
+        if i == 0 {
+            return Some(self.values[0].clone());
+        }
+        if times[i] == t {
+            return Some(self.values[i].clone());
+        }
+        let s = (t - times[i - 1]) / (times[i] - times[i - 1]);
+        Some(T::interpolate(&self.values[i - 1], &self.values[i], s))
     }
 
     pub fn is_empty(&self) -> bool {
