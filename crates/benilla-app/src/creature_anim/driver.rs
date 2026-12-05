@@ -480,6 +480,13 @@ pub(super) fn drive_animations(
     }
     // `None` until `AnimationData.dbc` loads; every lookup then resolves to itself.
     let catalog = anim_data.as_deref().map(|d| &d.0);
+    // Hoist emptiness flags outside the unit loop so quiet frames skip 6 hash probes per unit.
+    let has_pending = !pending.is_empty();
+    let has_pending_wound = !pending_wound.is_empty();
+    let has_pending_defense = !pending_defense.is_empty();
+    let has_pending_slow = !pending_slow.is_empty();
+    let has_pending_recompute = !pending_recompute.is_empty();
+    let has_pending_sheath = !pending_sheath.is_empty();
     // `WOW_ANIM_COST=1` counts the frame's resting rows, the ones an input memo could skip; no skip
     // is taken, as a parked rig's wake pose still needs the right clip armed.
     let anim_cost = anim_cost_enabled();
@@ -827,36 +834,38 @@ pub(super) fn drive_animations(
                 catalog,
             );
         }
-        if let Some(req) = pending_sheath.get(&entity) {
-            let cur = committed.cur.unwrap_or(0);
-            // Deviation: a mounted draw is refused at the setter, because our rider track never
-            // replays the reference's per-play force-stow (`0x5fdf80`); the result is the same.
-            if req.state != cur
-                && !(mounted && req.state != 0)
-                && !setter_refuses(req.state, fields, classes)
-            {
-                debug!(
-                    "sheath: unit {entity} {cur} -> {} (request, ceremony {})",
-                    req.state, req.ceremony
-                );
-                committed.cur = Some(req.state);
-                if is_self {
-                    let _ = net.0.send(ClientCommand::SetSheathed {
-                        state: u32::from(req.state),
-                    });
-                }
-                if req.ceremony {
-                    start_sheath_ceremony(
-                        &mut commands,
-                        entity,
-                        &mut drv,
-                        &mut player,
-                        anims,
-                        wielded,
-                        cur,
-                        req.state,
-                        catalog,
+        if has_pending_sheath {
+            if let Some(req) = pending_sheath.get(&entity) {
+                let cur = committed.cur.unwrap_or(0);
+                // Deviation: a mounted draw is refused at the setter, because our rider track never
+                // replays the reference's per-play force-stow (`0x5fdf80`); the result is the same.
+                if req.state != cur
+                    && !(mounted && req.state != 0)
+                    && !setter_refuses(req.state, fields, classes)
+                {
+                    debug!(
+                        "sheath: unit {entity} {cur} -> {} (request, ceremony {})",
+                        req.state, req.ceremony
                     );
+                    committed.cur = Some(req.state);
+                    if is_self {
+                        let _ = net.0.send(ClientCommand::SetSheathed {
+                            state: u32::from(req.state),
+                        });
+                    }
+                    if req.ceremony {
+                        start_sheath_ceremony(
+                            &mut commands,
+                            entity,
+                            &mut drv,
+                            &mut player,
+                            anims,
+                            wielded,
+                            cur,
+                            req.state,
+                            catalog,
+                        );
+                    }
                 }
             }
         }
@@ -890,54 +899,64 @@ pub(super) fn drive_animations(
         let mut masked_played = false;
         let mut played_oneshot: Option<u16> = None;
         // `DO_NOT_PLAY_WOUND_ANIM` (`type_flags` 0x8, `0x6125f0`) on the template keyed by
-        // `OBJECT_FIELD_ENTRY` (`0x60b160`); false when not received. Read by the parry
-        // (`0x60ec1f`) and the flinch (`0x60ea9f`).
-        let no_wound_anim = store
-            .and_then(|s| s.0.object_entry())
-            .zip(names.as_deref())
-            .and_then(|(entry, n)| n.creature_record(entry))
-            .is_some_and(|r| r.type_flags & DO_NOT_PLAY_WOUND_ANIM != 0);
+        // `OBJECT_FIELD_ENTRY` (`0x60b160`); computed lazily only when a parry or wound fires.
+        let mut no_wound_anim_cached: Option<bool> = None;
+        let mut no_wound_anim = || {
+            *no_wound_anim_cached.get_or_insert_with(|| {
+                store
+                    .and_then(|s| s.0.object_entry())
+                    .zip(names.as_deref())
+                    .and_then(|(entry, n)| n.creature_record(entry))
+                    .is_some_and(|r| r.type_flags & DO_NOT_PLAY_WOUND_ANIM != 0)
+            })
+        };
         // Defense plays after a same-frame own swing or emote: the `$CPP` arm is the later call.
         // Gated alive (`0x60ec00` checks IsDead and stand-state 7).
-        let defense = pending_defense.get(&entity).and_then(|&vs| {
-            if dead {
-                return None;
-            }
-            // The flag refuses only the parry (victimState 3, `0x60ec1f`); dodge (30) and block
-            // (24) play straight from `0x624a90`/`0x624a74`, ungated.
-            if vs == 3 && no_wound_anim {
-                return None;
-            }
-            // The parry reads the mainhand through `GetWeapon(0, 0)`: a disarmed victim gets no
-            // clip.
-            let id = defense_anim(vs, wielded.and_then(|w| w.armed_main()));
-            if let Some(id) = id {
-                debug!("defense: unit {entity} anim {id} (victimState {vs})");
-            }
-            id
-        });
+        let defense = if has_pending_defense {
+            pending_defense.get(&entity).and_then(|&vs| {
+                if dead {
+                    return None;
+                }
+                // The flag refuses only the parry (victimState 3, `0x60ec1f`); dodge (30) and
+                // block (24) play straight from `0x624a90`/`0x624a74`, ungated.
+                if vs == 3 && no_wound_anim() {
+                    return None;
+                }
+                // The parry reads the mainhand through `GetWeapon(0, 0)`: a disarmed victim gets
+                // no clip.
+                let id = defense_anim(vs, wielded.and_then(|w| w.armed_main()));
+                if let Some(id) = id {
+                    debug!("defense: unit {entity} anim {id} (victimState {vs})");
+                }
+                id
+            })
+        } else {
+            None
+        };
         // In `PlaySeq` order, defense last: the reference plays it from the deferred impact scan,
         // after every message handler.
         requests.clear();
-        if let Some(mut v) = pending.remove(&entity) {
-            v.sort_by_key(|&(_, seq)| seq);
-            requests.extend(v.into_iter().map(|(req, _)| match req {
-                OneShotReq::Swing(hit_info) => {
-                    let w = wielded.copied().unwrap_or_default();
-                    // `0x6246a0` calls `GetWeapon(slot, 0)`: a disarmed attacker swings
-                    // AttackUnarmed(16) / AttackUnarmedOff(117), weapon still in hand.
-                    let id = if hit_info & 0x4 != 0 {
-                        swing_anim_off(w.armed_off())
-                    } else {
-                        swing_anim_main(w.armed_main())
-                    };
-                    debug!("swing: unit {entity} anim {id} (hitInfo {hit_info:#x})");
-                    (id, None)
-                }
-                // The armed-id test compares the record's own AnimID, before the play
-                // seam's unarmed remap.
-                OneShotReq::Emote(id, via_player) => (id, via_player.then_some(id)),
-            }));
+        if has_pending {
+            if let Some(mut v) = pending.remove(&entity) {
+                v.sort_by_key(|&(_, seq)| seq);
+                requests.extend(v.into_iter().map(|(req, _)| match req {
+                    OneShotReq::Swing(hit_info) => {
+                        let w = wielded.copied().unwrap_or_default();
+                        // `0x6246a0` calls `GetWeapon(slot, 0)`: a disarmed attacker swings
+                        // AttackUnarmed(16) / AttackUnarmedOff(117), weapon still in hand.
+                        let id = if hit_info & 0x4 != 0 {
+                            swing_anim_off(w.armed_off())
+                        } else {
+                            swing_anim_main(w.armed_main())
+                        };
+                        debug!("swing: unit {entity} anim {id} (hitInfo {hit_info:#x})");
+                        (id, None)
+                    }
+                    // The armed-id test compares the record's own AnimID, before the play
+                    // seam's unarmed remap.
+                    OneShotReq::Emote(id, via_player) => (id, via_player.then_some(id)),
+                }));
+            }
         }
         requests.extend(defense.map(|id| (id, None)));
         // At the play seam (`0x5fe2f0`), Special1H/2H with both hands empty becomes
@@ -1147,7 +1166,7 @@ pub(super) fn drive_animations(
         // 0.5. Deviation: the reference writes bone 0's rate blindly; we scope it to the swing's
         // own node, because a moving attacker's gait would otherwise slow too. The id is
         // re-checked, as `Mode::Swing` also holds non-swing one-shots.
-        if pending_slow.contains(&entity) {
+        if has_pending_slow && pending_slow.contains(&entity) {
             let node = match drv.overlay {
                 Some(ov) if is_swing_id(ov.id) => Some(ov.node),
                 _ if matches!(drv.mode, Mode::Swing { id: m, .. } if is_swing_id(m)) => {
@@ -1211,30 +1230,33 @@ pub(super) fn drive_animations(
         // a Special is left alone: the recompute would land in the same state, and forcing Gait
         // replays its entry. The armed id is the one requested (`+0xf8`, `0x712090`), not the
         // model's stand-in, so a pinned EmoteSleep (71) playing Sleep (100) is no mismatch.
-        if let Some(&want) = pending_recompute.get(&entity) {
-            let armed = drv
-                .overlay
-                .map(|ov| ov.id)
-                .or_else(|| drv.active_anim())
-                .or_else(|| {
-                    tr.get_main_animation()
-                        .and_then(|n| anims.clips.iter().find(|c| c.node == n))
-                        .map(|c| c.anim_id)
-                });
-            if armed != Some(want) && matches!(drv.mode, Mode::Swing { .. } | Mode::Gait) {
-                // A Gait base already follows the per-frame pick, and `PlayTrack` drops a re-pick
-                // that asks for the id the track already asks for (`0x5fdcab cmp; je 0x5fdd71`),
-                // so only a clip the pick holds past its own target is re-picked: a turn shuffle
-                // and a pin outliving its aura. A Swing base was armed by a one-shot, and its
-                // stale gait id must not dedup the re-pick.
-                drv.deferred = None; // a normal arm clears the cache (`0x5fe48e`)
-                let held = drv.gait.is_some_and(|g| {
-                    matches!(g, select::SHUFFLE_LEFT | select::SHUFFLE_RIGHT)
-                        || (drv.gait_pinned && kit_pin.is_none())
-                });
-                if drv.mode != Mode::Gait || held {
-                    drv.mode = Mode::Gait;
-                    drv.gait = None; // recompute a fresh gait next frame
+        if has_pending_recompute {
+            if let Some(&want) = pending_recompute.get(&entity) {
+                let armed = drv
+                    .overlay
+                    .map(|ov| ov.id)
+                    .or_else(|| drv.active_anim())
+                    .or_else(|| {
+                        tr.get_main_animation()
+                            .and_then(|n| anims.clips.iter().find(|c| c.node == n))
+                            .map(|c| c.anim_id)
+                    });
+                if armed != Some(want) && matches!(drv.mode, Mode::Swing { .. } | Mode::Gait) {
+                    // A Gait base already follows the per-frame pick, and `PlayTrack` drops a
+                    // re-pick that asks for the id the track already asks for
+                    // (`0x5fdcab cmp; je 0x5fdd71`), so only a clip the pick holds past its own
+                    // target is re-picked: a turn shuffle and a pin outliving its aura. A Swing
+                    // base was armed by a one-shot, and its stale gait id must not dedup the
+                    // re-pick.
+                    drv.deferred = None; // a normal arm clears the cache (`0x5fe48e`)
+                    let held = drv.gait.is_some_and(|g| {
+                        matches!(g, select::SHUFFLE_LEFT | select::SHUFFLE_RIGHT)
+                            || (drv.gait_pinned && kit_pin.is_none())
+                    });
+                    if drv.mode != Mode::Gait || held {
+                        drv.mode = Mode::Gait;
+                        drv.gait = None; // recompute a fresh gait next frame
+                    }
                 }
             }
         }
@@ -1410,41 +1432,44 @@ pub(super) fn drive_animations(
         drv.started_anim = masked_played || base_played;
         wound_evict(entity, &mut drv, &mut player, masked_played, base_played);
 
-        if let Some(&edge) = pending_wound.get(&entity) {
-            // The id by severity and engagement (`0x60ea70`); a spell edge is severity 0.
-            let id = match edge {
-                WoundEdge::Melee(hit_info) => select::wound_anim(hit_info, engaged),
-                WoundEdge::Spell => select::wound_anim(0, engaged),
-            };
-            // The entry gates in `0x60ea70`'s order: `DO_NOT_PLAY_WOUND_ANIM` (`0x60ea9f`), which
-            // gates the animation only (the blood spurt, `0x624530` → `0x625010`, still plays);
-            // then any CharProc-11 rate node (`0x60eaac`–`0x60eac8`), by presence, not rate.
-            let refusal = if no_wound_anim {
-                Some("the template carries DO_NOT_PLAY_WOUND_ANIM")
-            } else if aura_nodes.is_some_and(|n| n.head_anim_rate().is_some()) {
-                Some("a proc-11 rate node is attached")
-            } else {
-                None
-            };
-            if let Some(why) = refusal {
-                if benilla_assets::trace::enabled() {
-                    benilla_assets::trace::line(
-                        "fct",
-                        &format!("wound trigger unit={entity} id={id} REFUSED ({why})"),
+        if has_pending_wound {
+            if let Some(&edge) = pending_wound.get(&entity) {
+                // The id by severity and engagement (`0x60ea70`); a spell edge is severity 0.
+                let id = match edge {
+                    WoundEdge::Melee(hit_info) => select::wound_anim(hit_info, engaged),
+                    WoundEdge::Spell => select::wound_anim(0, engaged),
+                };
+                // The entry gates in `0x60ea70`'s order: `DO_NOT_PLAY_WOUND_ANIM` (`0x60ea9f`),
+                // which gates the animation only (the blood spurt, `0x624530` → `0x625010`, still
+                // plays); then any CharProc-11 rate node (`0x60eaac`–`0x60eac8`), by presence, not
+                // rate.
+                let refusal = if no_wound_anim() {
+                    Some("the template carries DO_NOT_PLAY_WOUND_ANIM")
+                } else if aura_nodes.is_some_and(|n| n.head_anim_rate().is_some()) {
+                    Some("a proc-11 rate node is attached")
+                } else {
+                    None
+                };
+                if let Some(why) = refusal {
+                    if benilla_assets::trace::enabled() {
+                        benilla_assets::trace::line(
+                            "fct",
+                            &format!("wound trigger unit={entity} id={id} REFUSED ({why})"),
+                        );
+                    }
+                } else {
+                    wound_trigger(
+                        entity,
+                        &mut drv,
+                        &mut player,
+                        anims,
+                        catalog,
+                        &mut rng,
+                        id,
+                        &mv,
+                        mounted,
                     );
                 }
-            } else {
-                wound_trigger(
-                    entity,
-                    &mut drv,
-                    &mut player,
-                    anims,
-                    catalog,
-                    &mut rng,
-                    id,
-                    &mv,
-                    mounted,
-                );
             }
         }
 

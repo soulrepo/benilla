@@ -1054,6 +1054,13 @@ pub(crate) struct AnimDriver {
     frozen: Option<bevy::animation::graph::AnimationNodeIndex>,
     /// When the armed Death clip's pass ends, at which the death settles ([`DeathStamps`]).
     death_end: Option<f32>,
+    /// Cached `(graph_id, main_node, Option<move_speed>)` for `sync_base_rate`: skips the linear
+    /// `anims.clips` scan on every steady frame (`None` = clip is not rate-scaled).
+    rate_cache: Option<(
+        bevy::asset::AssetId<bevy::animation::graph::AnimationGraph>,
+        bevy::animation::graph::AnimationNodeIndex,
+        Option<f32>,
+    )>,
 }
 
 impl AnimDriver {
@@ -1132,6 +1139,7 @@ impl Default for AnimDriver {
             last_special: None,
             frozen: None,
             death_end: None,
+            rate_cache: None,
         }
     }
 }

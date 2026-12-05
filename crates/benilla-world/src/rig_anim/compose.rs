@@ -182,13 +182,26 @@ pub(crate) fn seed_rig_rows(
 #[derive(Default)]
 pub struct FinalizeScratch {
     refresh: Vec<Entity>,
-    refresh_set: bevy::ecs::entity::EntityHashSet,
     special_anchors: Vec<Entity>,
     worlds: Vec<GlobalTransform>,
     touched: Vec<bool>,
     stack: Vec<(Entity, GlobalTransform)>,
     cascade: Vec<Entity>,
     fx_roots: bevy::platform::collections::HashSet<Entity>,
+}
+
+/// Multiply an `Affine3A` on the right by an inverse bind pose `Mat4`. Real M2 inverse bind poses
+/// are pure translations (`Mat4::from_translation(-pivot)`), which keep `matrix3` untouched and
+/// only add `matrix3 * t` to `translation` (9 FMAs instead of 36 FMAs + `Affine3A::from_mat4`).
+#[inline]
+fn mul_ibp(m: bevy::math::Affine3A, ibp: &Mat4) -> bevy::math::Affine3A {
+    if ibp.x_axis == Vec4::X && ibp.y_axis == Vec4::Y && ibp.z_axis == Vec4::Z {
+        let mut out = m;
+        out.translation += m.matrix3 * bevy::math::Vec3A::from(ibp.w_axis.truncate());
+        out
+    } else {
+        m * bevy::math::Affine3A::from_mat4(*ibp)
+    }
 }
 
 /// The world pass: palette rows, anchor re-seats and the seat-frame cascade.
@@ -222,7 +235,6 @@ pub fn finalize_rig_worlds(
         .map(|t| (*t.forward(), *t.right(), *t.up()));
     let FinalizeScratch {
         refresh,
-        refresh_set,
         special_anchors,
         worlds,
         touched,
@@ -231,24 +243,28 @@ pub fn finalize_rig_worlds(
         fx_roots,
     } = &mut *scratch;
     refresh.clear();
-    refresh_set.clear();
     special_anchors.clear();
-    // Refresh a rig that is pose-dirty, whose model frame moved or that billboards, never a parked
-    // one: its rows go stale on purpose, and the wake re-raises `pose_dirty` before this runs.
+    // Refresh a rig that is pose-dirty, whose model frame moved, or that billboards under a newly
+    // rotated camera; never a parked rig (its wake re-raises `pose_dirty` before this runs).
     {
         let roots_changed = worlds_params.p0();
-        for (holder, rig, _, parked, _) in rigs.iter() {
+        for (holder, mut rig, _, parked, _) in rigs.iter_mut() {
             if parked {
+                if rig.needs_finalize {
+                    rig.needs_finalize = false;
+                }
                 continue;
             }
-            let need = rig.pose_dirty
-                || roots_changed.contains(rig.joints_root)
-                || (rig.has_billboard && !rig.lod_skip);
+            let billboard_dirty =
+                rig.has_billboard && !rig.lod_skip && rig.last_cam_basis != cam_basis;
+            let need = rig.pose_dirty || roots_changed.contains(rig.joints_root) || billboard_dirty;
+            if rig.needs_finalize != need {
+                rig.needs_finalize = need;
+            }
             if !need {
                 continue;
             }
             refresh.push(holder);
-            refresh_set.insert(holder);
             if rig.has_special && !rig.anchors.is_empty() {
                 special_anchors.push(holder);
             }
@@ -264,16 +280,19 @@ pub fn finalize_rig_worlds(
     // worlds and palette rows into each rig's own scratch buffers.
     {
         let globals_ro = globals.as_readonly();
-        let refresh_set_ref: &bevy::ecs::entity::EntityHashSet = refresh_set;
         let ibps_ref = &*ibps;
         rigs.par_iter_mut()
-            .for_each(|(holder, rig, skin, parked, rider)| {
-                if parked || !refresh_set_ref.contains(&holder) {
+            .for_each(|(_, rig, skin, parked, rider)| {
+                if parked || !rig.needs_finalize {
                     return;
                 }
                 let rig = rig.into_inner();
+                rig.needs_finalize = false;
                 rig.palette_n = 0;
                 rig.pose_dirty = false;
+                if rig.has_billboard {
+                    rig.last_cam_basis = cam_basis;
+                }
                 let skin = skin.filter(|_| !rider);
                 if skin.is_none() && !rig.has_special {
                     return;
@@ -297,7 +316,7 @@ pub fn finalize_rig_worlds(
                     let row_count = 3 * n;
                     rig.palette_scratch.resize(row_count, [0.0; 4]);
                     for b in 0..n {
-                        let m = root_aff * rig.model[b] * bevy::math::Affine3A::from_mat4(ibp[b]);
+                        let m = mul_ibp(root_aff * rig.model[b], &ibp[b]);
                         let (m3, t) = (m.matrix3, m.translation);
                         let r = 3 * b;
                         rig.palette_scratch[r] = [m3.x_axis.x, m3.y_axis.x, m3.z_axis.x, t.x];
@@ -324,8 +343,7 @@ pub fn finalize_rig_worlds(
                             let row_count = 3 * n;
                             rig.palette_scratch.resize(row_count, [0.0; 4]);
                             for b in 0..n {
-                                let m = rig.worlds_scratch[b].affine()
-                                    * bevy::math::Affine3A::from_mat4(ibp[b]);
+                                let m = mul_ibp(rig.worlds_scratch[b].affine(), &ibp[b]);
                                 let (m3, t) = (m.matrix3, m.translation);
                                 let r = 3 * b;
                                 rig.palette_scratch[r] =
