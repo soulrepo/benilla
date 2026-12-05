@@ -22,7 +22,7 @@ use crate::model_fade::{PendingAppearFade, RenderFade};
 use crate::terrain_stream::{
     fold_interior_probe, interior_light_up, PropLobeLight, TerrainStreamer,
 };
-use crate::wmo_portal::{indoor_verdict_at_slice, IndoorVerdict, WmoPortalInstance};
+use crate::wmo_portal::WmoPortalInstance;
 use benilla_assets::materials::WowModelMaterial;
 
 /// Squared distance (yd²) before a re-test: an epsilon, since the reference re-runs a unit's
@@ -303,21 +303,53 @@ pub struct BakeState {
     lobes: Vec<PropLobeLight>,
     /// The fold's MOLR reference point (world space) at the last ray.
     ref_point: Vec3,
+    /// Placement and footprint group that produced `lobes`, plus the residency generation; reused
+    /// without reallocating while a moving indoor anchor stays inside the same group.
+    lobe_group: (Entity, usize),
+    lobe_generation: u32,
+}
+
+struct PendingAnchor {
+    anchor: Entity,
+    pos: Vec3,
+    anchor_t: GlobalTransform,
+    attach: crate::wmo_portal::LightAttach,
+    attach_at: Vec3,
+    bake: Option<Vec3>,
+    seated: Option<u16>,
+    had_state: bool,
+    cached_lobe_group: Option<(Entity, usize)>,
+}
+
+#[derive(Default)]
+pub struct InteriorScratch {
+    pending: Vec<PendingAnchor>,
+    verdicts: Vec<(
+        crate::wmo_portal::PreparedVerdict<Entity>,
+        Option<(Entity, usize)>,
+    )>,
+}
+
+#[derive(bevy::ecs::system::SystemParam)]
+pub struct InteriorWorld<'w, 's> {
+    residency: Res<'w, WmoResidency>,
+    wmos: Res<'w, Assets<WmoModel>>,
+    instances: Query<'w, 's, (Entity, &'static WmoPortalInstance)>,
+    portal_changed: Query<'w, 's, (), Changed<WmoPortalInstance>>,
+    portal_removed: RemovedComponents<'w, 's, WmoPortalInstance>,
+    streamer: Res<'w, TerrainStreamer>,
+    adt_tiles: Res<'w, Assets<AdtTile>>,
 }
 
 /// Lights each entity part by where its anchor stands: outside, the global SH × the ramped
 /// intensity byte; in a room, the footprint bake folded into the anchor's own SH probe, or the
 /// day/night matte. An anchor rays again only when it moves or a building streams; its parts are
 /// written only when its law changes, or through [`InteriorReauthor`].
-#[allow(clippy::type_complexity)]
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
 pub fn classify_entity_interior(
     mut commands: Commands,
     time: Res<Time>,
-    residency: Res<WmoResidency>,
-    wmos: Res<Assets<WmoModel>>,
-    instances: Query<(Entity, &WmoPortalInstance)>,
-    streamer: Res<TerrainStreamer>,
-    adt_tiles: Res<Assets<AdtTile>>,
+    world: InteriorWorld,
     lighting: Res<crate::lighting::WowLighting>,
     mut probes: ResMut<PropProbes>,
     // Light nodes with a consumer, a lit mesh part or a lit emitter ([`EmitterLitBy`]): any other
@@ -337,7 +369,7 @@ pub fn classify_entity_interior(
         Or<(With<LitParts>, With<LitEmitters>)>,
     >,
     mut nodes: Query<&mut crate::entity_shade::GroundShade>,
-    bake_states: Query<&BakeState>,
+    mut bake_states: Query<&mut BakeState>,
     seats: Query<&PropProbeSlot>,
     mut queue: ResMut<InteriorReauthor>,
     part_anchors: Query<&ClassifiedBy>,
@@ -345,7 +377,17 @@ pub fn classify_entity_interior(
     // writes keep the tag's alpha, and take the law's blend twin by the ramp's own rule
     // (`FadeMaterials::material_for`), so the two writers never fight.
     mut parts: PartWrite,
+    mut scratch: Local<InteriorScratch>,
 ) {
+    let InteriorWorld {
+        residency,
+        wmos,
+        instances,
+        portal_changed,
+        mut portal_removed,
+        streamer,
+        adt_tiles,
+    } = world;
     // `WOW_INTERIOR_COST=1`: anchors visited and resolved, parts written, and the cost per frame.
     static COST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let cost_on = *COST.get_or_init(|| std::env::var_os("WOW_INTERIOR_COST").is_some());
@@ -354,17 +396,9 @@ pub fn classify_entity_interior(
     // Anchors with no part to ask, the tripwire for a fade lockout creeping back.
     let mut n_fade_blocked = 0usize;
     let mut resolve_us = 0.0f32;
-    struct PendingAnchor {
-        anchor: Entity,
-        pos: Vec3,
-        anchor_t: GlobalTransform,
-        attach: crate::wmo_portal::LightAttach,
-        attach_at: Vec3,
-        bake: Option<Vec3>,
-        seated: Option<u16>,
-        had_state: bool,
-    }
-    let mut pending: Vec<PendingAnchor> = Vec::new();
+    let portals_dirty = !portal_changed.is_empty() || portal_removed.read().last().is_some();
+    let InteriorScratch { pending, verdicts } = &mut *scratch;
+    pending.clear();
     for (
         anchor,
         anchor_t,
@@ -380,13 +414,15 @@ pub fn classify_entity_interior(
         n_anchors += 1;
         let pos = anchor_t.translation();
         let had_state = state.is_some();
-        // A settled anchor skips the ray. On the Bake law it refolds from the cached products while
-        // its ramps chase, so a unit that stops in a warm room does not freeze mid-ramp.
-        if let Some(state) = state.as_deref_mut() {
-            let settled = state.generation == residency.generation
-                && pos.distance_squared(state.last_pos) < RESAMPLE_DIST_SQ;
+        // A settled anchor skips the ray. Use `as_deref()` first so settled anchors do not trip
+        // `Changed<InteriorAnchor>` every frame. On the Bake law it refolds from the cached
+        // products while its ramps chase, so a unit that stops in a warm room does not freeze
+        // mid-ramp.
+        if let Some(state_ref) = state.as_deref() {
+            let settled = state_ref.generation == residency.generation
+                && pos.distance_squared(state_ref.last_pos) < RESAMPLE_DIST_SQ;
             if settled {
-                if let AppliedLaw::Bake(slot) = state.law {
+                if let AppliedLaw::Bake(slot) = state_ref.law {
                     if let (Ok(node), Ok(bake)) = (nodes.get(anchor), bake_states.get(anchor)) {
                         if !node.ramps_settled() {
                             let words = (
@@ -414,11 +450,17 @@ pub fn classify_entity_interior(
                     }
                 }
                 // The fog is not settled: its gate is the camera's chain, so a still unit leaves
-                // and rejoins its building's MFOG as the camera walks between rooms.
-                let fog = anchor_room_fogged(state.room, &instances);
-                if state.fog != fog {
-                    state.fog = fog;
-                    n_written += write_anchor_parts(state.law, fog, lit_parts, &mut parts);
+                // and rejoins its building's MFOG as the camera walks between rooms. Skip the
+                // lookup when no `WmoPortalInstance` changed or despawned this frame.
+                if portals_dirty && state_ref.room.is_some() {
+                    let fog = anchor_room_fogged(state_ref.room, &instances);
+                    if state_ref.fog != fog {
+                        let law = state_ref.law;
+                        if let Some(state_mut) = state.as_deref_mut() {
+                            state_mut.fog = fog;
+                        }
+                        n_written += write_anchor_parts(law, fog, lit_parts, &mut parts);
+                    }
                 }
                 continue;
             }
@@ -443,6 +485,11 @@ pub fn classify_entity_interior(
             }
         };
         let seated = seats.get(anchor).ok().map(|s| s.0);
+        let cached_lobe_group = bake_states
+            .get(anchor)
+            .ok()
+            .filter(|b| b.lobe_generation == residency.generation)
+            .map(|b| b.lobe_group);
         let (attach, attach_at) = attach_anchor(containment, bake_center, anchor_t);
         pending.push(PendingAnchor {
             anchor,
@@ -453,34 +500,34 @@ pub fn classify_entity_interior(
             bake,
             seated,
             had_state,
+            cached_lobe_group,
         });
     }
     if !pending.is_empty() {
         n_resolved = pending.len();
         let t_resolve = cost_on.then(std::time::Instant::now);
-        // Collect WMO placements once for the entire batch instead of once per anchor.
-        let inst_slice: Vec<(Entity, &WmoPortalInstance)> = instances.iter().collect();
-        let verdicts: Vec<(IndoorVerdict, Option<(Entity, usize)>)> = if pending.len() >= 4 {
+        // Precompute WMO asset lookups, inverses, and world AABBs once for the entire batch.
+        let placements = crate::wmo_portal::prepare_wmo_placements(&wmos, instances.iter());
+        verdicts.clear();
+        if pending.len() >= 4 {
             let pool = bevy::tasks::ComputeTaskPool::get();
             let chunks = pool.thread_num().max(1).min(pending.len());
             let chunk_size = pending.len().div_ceil(chunks);
-            let wmos_ref = &*wmos;
-            let inst_ref = &inst_slice[..];
+            let placements_ref = &placements[..];
             let streamer_ref = &*streamer;
             let adt_ref = &*adt_tiles;
-            let mut out = Vec::with_capacity(pending.len());
             let results = pool.scope(|s| {
                 for chunk in pending.chunks(chunk_size) {
                     s.spawn(async move {
                         let mut local = Vec::with_capacity(chunk.len());
                         for p in chunk {
-                            local.push(indoor_verdict_at_slice(
-                                wmos_ref,
-                                inst_ref,
+                            local.push(crate::wmo_portal::indoor_verdict_at_prepared(
+                                placements_ref,
                                 streamer_ref,
                                 adt_ref,
                                 p.attach_at,
                                 p.attach,
+                                p.cached_lobe_group,
                             ));
                         }
                         local
@@ -488,49 +535,58 @@ pub fn classify_entity_interior(
                 }
             });
             for local in results {
-                out.extend(local);
+                verdicts.extend(local);
             }
-            out
         } else {
-            pending
-                .iter()
-                .map(|p| {
-                    indoor_verdict_at_slice(
-                        &wmos,
-                        &inst_slice,
-                        &streamer,
-                        &adt_tiles,
-                        p.attach_at,
-                        p.attach,
-                    )
-                })
-                .collect()
-        };
+            for p in pending.iter() {
+                verdicts.push(crate::wmo_portal::indoor_verdict_at_prepared(
+                    &placements,
+                    &streamer,
+                    &adt_tiles,
+                    p.attach_at,
+                    p.attach,
+                    p.cached_lobe_group,
+                ));
+            }
+        }
         if let Some(t) = t_resolve {
             resolve_us = t.elapsed().as_secs_f32() * 1e6;
         }
         static LOG: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
         let log = LOG.get_or_init(|| std::env::var("WOW_INTERIOR_LOG").ok());
-        for (p, (verdict, claimed)) in pending.into_iter().zip(verdicts) {
+        for (p, (verdict, claimed)) in pending.drain(..).zip(verdicts.drain(..)) {
+            let Ok((
+                _,
+                _,
+                lit_parts,
+                mut state,
+                _,
+                _,
+                lit_emitters,
+                particle_light,
+                node_ambient,
+            )) = anchors.get_mut(p.anchor)
+            else {
+                continue;
+            };
             let (law, room) = apply_anchor_verdict(
                 &mut commands,
                 &mut probes,
                 &lighting,
                 &mut nodes,
+                &mut bake_states,
+                particle_light,
+                node_ambient,
                 p.anchor,
                 &p.anchor_t,
                 p.bake,
                 p.seated,
+                residency.generation,
                 verdict,
                 claimed,
             );
             let fog = anchor_room_fogged(room, &instances);
             let kind_bake = p.bake.is_some();
-            let Ok((_, _, lit_parts, mut state, _, _, lit_emitters, ..)) =
-                anchors.get_mut(p.anchor)
-            else {
-                continue;
-            };
             let changed = match state.as_deref_mut() {
                 Some(state) => {
                     let changed = state.law != law || state.fog != fog;
@@ -779,16 +835,21 @@ fn apply_anchor_verdict(
     probes: &mut PropProbes,
     lighting: &crate::lighting::WowLighting,
     nodes: &mut Query<&mut crate::entity_shade::GroundShade>,
+    bake_states: &mut Query<&mut BakeState>,
+    particle_light: Option<Mut<'_, ParticleLight>>,
+    node_ambient: Option<Mut<'_, NodeAmbient>>,
     anchor: Entity,
     anchor_t: &GlobalTransform,
     bake_center: Option<Vec3>,
     seated: Option<u16>,
-    verdict: IndoorVerdict,
+    generation: u32,
+    verdict: crate::wmo_portal::PreparedVerdict<Entity>,
     claimed: Option<(Entity, usize)>,
 ) -> (AppliedLaw, Option<crate::wmo_portal::WmoRoom>) {
+    use crate::wmo_portal::PreparedVerdict;
     // An outdoor-class WMO surface (street, deck, porch) sets the node's skip-shadow bit: the lit
     // 2.5 target with no MCSH beneath, which `entity_shade` reads.
-    let on_wmo = matches!(verdict, IndoorVerdict::OutdoorsOnWmo);
+    let on_wmo = matches!(verdict, PreparedVerdict::OutdoorsOnWmo);
     if let Ok(mut node) = nodes.get_mut(anchor) {
         if node.on_wmo != on_wmo {
             node.on_wmo = on_wmo;
@@ -796,14 +857,18 @@ fn apply_anchor_verdict(
     }
     let law = match bake_center {
         None => match verdict {
-            IndoorVerdict::DayNight | IndoorVerdict::Baked { .. } => AppliedLaw::Matte,
-            IndoorVerdict::Outdoors | IndoorVerdict::OutdoorsOnWmo => AppliedLaw::Exterior,
+            PreparedVerdict::DayNight | PreparedVerdict::Baked { .. } => AppliedLaw::Matte,
+            PreparedVerdict::Outdoors | PreparedVerdict::OutdoorsOnWmo => AppliedLaw::Exterior,
         },
         Some(center) => {
             match verdict {
-                IndoorVerdict::Outdoors | IndoorVerdict::OutdoorsOnWmo => AppliedLaw::Exterior,
-                IndoorVerdict::DayNight => AppliedLaw::Matte,
-                IndoorVerdict::Baked { mocv, lobes } => {
+                PreparedVerdict::Outdoors | PreparedVerdict::OutdoorsOnWmo => AppliedLaw::Exterior,
+                PreparedVerdict::DayNight => AppliedLaw::Matte,
+                PreparedVerdict::Baked {
+                    mocv,
+                    footprint_group,
+                    lobes,
+                } => {
                     // The ambient chases cap96(MOCV) at the node's 2.0/s ramp, seeded from the
                     // scene ambient on entry (the reference's `[+0x9c]` carries across the leg
                     // flip); the diffuse is floor-168(MOCV) × the ramped intensity, plus MOLR.
@@ -825,8 +890,58 @@ fn apply_anchor_verdict(
                         Err(_) => (Vec3::from_array(cap96(mocv)), 1.0),
                     };
                     let words = (ambient.to_array(), (word * intensity).to_array());
-                    let coeffs = fold_interior_probe(words.0, words.1, ref_point, &lobes);
-                    let emitter_light = interior_light_up(words.0, words.1, ref_point, &lobes);
+                    // Update `BakeState`, `ParticleLight`, and `NodeAmbient` in place when already
+                    // present, reusing `lobes` with zero allocation if the anchor stayed in the
+                    // same footprint group; fall back to `try_insert` on first entry into Bake.
+                    let existing_bake = bake_states.get_mut(anchor).ok();
+                    let (coeffs, emitter_light, updated_in_place, new_lobes) =
+                        match (existing_bake, lobes) {
+                            (Some(mut bake), None) => {
+                                bake.word = word;
+                                bake.ref_point = ref_point;
+                                let coeffs = fold_interior_probe(
+                                    words.0,
+                                    words.1,
+                                    ref_point,
+                                    &bake.lobes,
+                                );
+                                let emitter_light =
+                                    interior_light_up(words.0, words.1, ref_point, &bake.lobes);
+                                (coeffs, emitter_light, true, None)
+                            }
+                            (Some(mut bake), Some(lobes)) => {
+                                bake.word = word;
+                                bake.ref_point = ref_point;
+                                bake.lobe_group = footprint_group;
+                                bake.lobe_generation = generation;
+                                bake.lobes = lobes;
+                                let coeffs = fold_interior_probe(
+                                    words.0,
+                                    words.1,
+                                    ref_point,
+                                    &bake.lobes,
+                                );
+                                let emitter_light =
+                                    interior_light_up(words.0, words.1, ref_point, &bake.lobes);
+                                (coeffs, emitter_light, true, None)
+                            }
+                            (None, Some(lobes)) => {
+                                let coeffs =
+                                    fold_interior_probe(words.0, words.1, ref_point, &lobes);
+                                let emitter_light =
+                                    interior_light_up(words.0, words.1, ref_point, &lobes);
+                                (coeffs, emitter_light, false, Some(lobes))
+                            }
+                            (None, None) => {
+                                // Unreachable: `cached_lobe_group` is only `Some` when `BakeState`
+                                // existed in the same system run.
+                                let coeffs =
+                                    fold_interior_probe(words.0, words.1, ref_point, &[]);
+                                let emitter_light =
+                                    interior_light_up(words.0, words.1, ref_point, &[]);
+                                (coeffs, emitter_light, false, Some(Vec::new()))
+                            }
+                        };
                     let slot = match seated {
                         // Staying in Bake: the owned slot is rewritten in place.
                         Some(slot) => {
@@ -837,17 +952,34 @@ fn apply_anchor_verdict(
                     };
                     match slot {
                         Some(slot) => {
-                            // `try_insert`: a same-frame despawn may already be queued.
-                            commands.entity(anchor).try_insert((
-                                BakeState {
-                                    word,
-                                    lobes,
-                                    ref_point,
-                                },
-                                // A particle draw takes the fixed-function curve, not the SH one.
-                                ParticleLight(emitter_light),
-                                NodeAmbient(words.0),
-                            ));
+                            if updated_in_place {
+                                if let Some(mut light) = particle_light {
+                                    light.set_if_neq(ParticleLight(emitter_light));
+                                } else {
+                                    commands
+                                        .entity(anchor)
+                                        .try_insert(ParticleLight(emitter_light));
+                                }
+                                if let Some(mut amb) = node_ambient {
+                                    amb.set_if_neq(NodeAmbient(words.0));
+                                } else {
+                                    commands.entity(anchor).try_insert(NodeAmbient(words.0));
+                                }
+                            } else {
+                                // `try_insert`: a same-frame despawn may already be queued.
+                                commands.entity(anchor).try_insert((
+                                    BakeState {
+                                        word,
+                                        lobes: new_lobes.unwrap_or_default(),
+                                        ref_point,
+                                        lobe_group: footprint_group,
+                                        lobe_generation: generation,
+                                    },
+                                    // A particle draw takes the fixed-function curve, not the SH one.
+                                    ParticleLight(emitter_light),
+                                    NodeAmbient(words.0),
+                                ));
+                            }
                             AppliedLaw::Bake(slot)
                         }
                         None => {

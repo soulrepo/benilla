@@ -32,7 +32,10 @@ pub use interior::{
     IndoorVerdict, LightAttach,
     INTERIOR_PROBE_HEIGHT,
 };
-pub(crate) use interior::{surface_terrain_sample, WmoAreas, POSITION_PROBE_LIFT};
+pub(crate) use interior::{
+    indoor_verdict_at_prepared, prepare_wmo_placements, surface_terrain_sample, PreparedVerdict,
+    WmoAreas, POSITION_PROBE_LIFT,
+};
 use interior::{track_area_interior, track_current_interior, track_unit_interiors};
 pub use interior::{
     CurrentAreaInterior, CurrentWmoInterior, EntityOutdoors, PlayerWmoRoom, UnitWmoRoom,
