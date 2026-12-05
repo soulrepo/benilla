@@ -367,6 +367,11 @@ impl WorldCollision<'_, '_> {
         )
     }
 
+    /// The skin width used by [`slide_mover`](Self::slide_mover) under `MoveAndSlideConfig::default()`.
+    pub fn default_slide_skin_width(&self) -> f32 {
+        self.ms.length_unit.0 * MoveAndSlideConfig::default().skin_width
+    }
+
     /// [`body_filter`](Self::body_filter) minus this frame's exclusions; no allocation when empty.
     fn mover_filter(&self) -> SpatialQueryFilter {
         Self::body_filter().with_excluded_entities(self.exclusions.0.iter().copied())

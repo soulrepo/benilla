@@ -1007,8 +1007,23 @@ pub(in crate::net) fn ground_clamp_creatures(
                 swam: false,
                 flew: true,
             };
-            match clamped.as_deref_mut() {
-                Some(c) => *c = state,
+            match clamped {
+                Some(mut c) => {
+                    let cur = c.as_ref();
+                    if cur.xz != state.xz
+                        || cur.seat_y != state.seat_y
+                        || cur.y_written != state.y_written
+                        || cur.hit != state.hit
+                        || cur.epoch != state.epoch
+                        || cur.modes != state.modes
+                        || cur.path != state.path
+                        || cur.fall.is_some()
+                        || cur.swam != state.swam
+                        || cur.flew != state.flew
+                    {
+                        *c = state;
+                    }
+                }
                 None => {
                     commands.entity(entity).insert(state);
                 }
@@ -1173,8 +1188,23 @@ pub(in crate::net) fn ground_clamp_creatures(
                 swam: false,
                 flew: false,
             };
-            match clamped.as_deref_mut() {
-                Some(c) => *c = state,
+            match clamped {
+                Some(mut c) => {
+                    let cur = c.as_ref();
+                    if cur.xz != state.xz
+                        || cur.seat_y != state.seat_y
+                        || cur.y_written != state.y_written
+                        || cur.hit != state.hit
+                        || cur.epoch != state.epoch
+                        || cur.modes != state.modes
+                        || cur.path != state.path
+                        || cur.fall.is_some()
+                        || cur.swam != state.swam
+                        || cur.flew != state.flew
+                    {
+                        *c = state;
+                    }
+                }
                 None => {
                     commands.entity(entity).insert(state);
                 }

@@ -93,123 +93,148 @@ pub(crate) fn cast_move(
     };
 
     let band = Band::new(shape, from, dir, len);
+    let center_w = (a0.min + a0.max) * 0.5;
+    let half_w = (a0.max - a0.min) * 0.5;
+    // Conservative half-extent of the starting shape along `dir` (+1e-3 pad for float rounding).
+    let proj_half = half_w.x * dir.x.abs() + half_w.y * dir.y.abs() + half_w.z * dir.z.abs() + 1e-3;
     let mut best: Option<BodyHit> = None;
     let mut best_toi = max_toi;
-    for entity in ms.spatial_query.aabb_intersections_with_aabb(swept) {
-        let Ok((collider, pos, rot, layers)) = ms.colliders.get(entity) else {
-            continue;
-        };
-        if !filter.test(entity, layers.copied().unwrap_or_default()) {
-            continue;
-        }
+    ms.spatial_query
+        .aabb_intersections_with_aabb_callback(swept, |entity| {
+            let Ok((collider, pos, rot, layers)) = ms.colliders.get(entity) else {
+                return true;
+            };
+            if !filter.test(entity, layers.copied().unwrap_or_default()) {
+                return true;
+            }
 
-        if let Some(trimesh) = collider.shape_scaled().as_trimesh() {
-            // In the trimesh's local frame; a rotation keeps the sign of every `n·dir`.
-            let inv_rot = rot.0.inverse();
-            let local_from = inv_rot * (from - pos.0);
-            let local_dir = inv_rot * *dir;
-            let local_pose = Pose3::from_parts(local_from, inv_rot);
-            for tri_id in trimesh
-                .bvh()
-                .intersect_aabb(&aabb_to_local(swept, pos.0, inv_rot))
-            {
-                let tri = trimesh.triangle(tri_id);
-                let Some(n) = tri.normal() else {
-                    continue; // a degenerate face has no winding
-                };
-                if n.dot(local_dir) > FACING_EPS {
-                    continue; // approached from its back
+            if let Some(trimesh) = collider.shape_scaled().as_trimesh() {
+                // In the trimesh's local frame; a rotation keeps the sign of every `n·dir`.
+                let inv_rot = rot.0.inverse();
+                let local_from = inv_rot * (from - pos.0);
+                let local_dir = inv_rot * *dir;
+                let local_pose = Pose3::from_parts(local_from, inv_rot);
+                let shape_origin_proj = (center_w - pos.0).dot(*dir);
+                let shape_min_proj = shape_origin_proj - proj_half;
+                let shape_max_proj = shape_origin_proj + proj_half;
+                for tri_id in trimesh
+                    .bvh()
+                    .intersect_aabb(&aabb_to_local(swept, pos.0, inv_rot))
+                {
+                    let tri = trimesh.triangle(tri_id);
+                    // Reject degenerate and back-facing faces before `tri.normal()` (`sqrt`) and
+                    // Parry GJK/EPA: `FACING_EPS < 0`, so `raw_n·d >= 0` is always rejected.
+                    if (tri.b - tri.a).cross(tri.c - tri.a).dot(local_dir) >= 0.0 {
+                        continue;
+                    }
+                    // Prune faces already strictly past `best_toi + EDGE_TIE` or strictly behind
+                    // the starting shape along the sweep direction.
+                    let pa = tri.a.dot(local_dir);
+                    let pb = tri.b.dot(local_dir);
+                    let pc = tri.c.dot(local_dir);
+                    let tri_min = pa.min(pb).min(pc);
+                    let tri_max = pa.max(pb).max(pc);
+                    if tri_min > shape_max_proj + best_toi + EDGE_TIE || tri_max < shape_min_proj {
+                        continue;
+                    }
+                    let Some(n) = tri.normal() else {
+                        continue; // a degenerate face has no winding
+                    };
+                    if n.dot(local_dir) > FACING_EPS {
+                        continue; // approached from its back
+                    }
+                    let Ok(Some(hit)) = cast_shapes(
+                        &Pose3::IDENTITY,
+                        Vec3::ZERO,
+                        &tri,
+                        &local_pose,
+                        local_dir,
+                        shape.shape_scaled().as_ref(),
+                        ShapeCastOptions {
+                            max_time_of_impact: best_toi + EDGE_TIE,
+                            target_distance: 0.0,
+                            stop_at_penetration: false,
+                            compute_impact_geometry_on_penetration: true,
+                        },
+                    ) else {
+                        continue;
+                    };
+                    // An overlap at `t = 0` is a hit only inside the band.
+                    if hit.status == ShapeCastStatus::PenetratingOrWithinTargetDist
+                        && !band.keeps_local(&tri, pos.0, rot.0)
+                    {
+                        continue;
+                    }
+                    let face_normal = rot.0 * n;
+                    let tie = best.as_ref().is_some_and(|b| {
+                        (hit.time_of_impact - best_toi).abs() <= EDGE_TIE
+                            && !face_normal.abs_diff_eq(b.face_normal, 1.0e-4)
+                    });
+                    if hit.time_of_impact < best_toi || tie {
+                        let earlier = hit.time_of_impact < best_toi;
+                        let found = BodyHit {
+                            hit: MoveHitData {
+                                entity,
+                                distance: 0.0, // pulled back below, once, for the winner
+                                point1: pos.0 + rot.0 * hit.witness1,
+                                point2: pos.0
+                                    + rot.0 * (hit.witness2 + local_dir * hit.time_of_impact),
+                                normal1: rot.0 * hit.normal1,
+                                normal2: rot.0 * hit.normal2,
+                                collision_distance: hit.time_of_impact,
+                            },
+                            face_normal,
+                        };
+                        let mut won = match (earlier, best.take()) {
+                            (true, _) | (_, None) => found,
+                            (false, Some(b)) => b,
+                        };
+                        // An edge two different front faces share names neither: the contact's own
+                        // normal stands for it.
+                        if tie {
+                            won.face_normal = won.hit.normal1;
+                        }
+                        best_toi = best_toi.min(hit.time_of_impact);
+                        best = Some(won);
+                    }
                 }
+            } else {
+                // A convex collider has no reachable backface: avian's whole-shape sweep.
                 let Ok(Some(hit)) = cast_shapes(
-                    &Pose3::IDENTITY,
+                    &Pose3::from_parts(pos.0, rot.0),
                     Vec3::ZERO,
-                    &tri,
-                    &local_pose,
-                    local_dir,
+                    collider.shape_scaled().as_ref(),
+                    &Pose3::from_parts(from, Quat::IDENTITY),
+                    *dir,
                     shape.shape_scaled().as_ref(),
                     ShapeCastOptions {
-                        max_time_of_impact: best_toi + EDGE_TIE,
+                        max_time_of_impact: best_toi,
                         target_distance: 0.0,
                         stop_at_penetration: false,
                         compute_impact_geometry_on_penetration: true,
                     },
                 ) else {
-                    continue;
+                    return true;
                 };
-                // An overlap at `t = 0` is a hit only inside the band.
-                if hit.status == ShapeCastStatus::PenetratingOrWithinTargetDist
-                    && !band.keeps_local(&tri, pos.0, rot.0)
-                {
-                    continue;
-                }
-                let face_normal = rot.0 * n;
-                let tie = best.as_ref().is_some_and(|b| {
-                    (hit.time_of_impact - best_toi).abs() <= EDGE_TIE
-                        && !face_normal.abs_diff_eq(b.face_normal, 1.0e-4)
-                });
-                if hit.time_of_impact < best_toi || tie {
-                    let earlier = hit.time_of_impact < best_toi;
-                    let found = BodyHit {
+                if hit.time_of_impact < best_toi {
+                    best_toi = hit.time_of_impact;
+                    let normal1 = rot.0 * hit.normal1;
+                    best = Some(BodyHit {
                         hit: MoveHitData {
                             entity,
-                            distance: 0.0, // pulled back below, once, for the winner
+                            distance: 0.0,
                             point1: pos.0 + rot.0 * hit.witness1,
-                            point2: pos.0 + rot.0 * (hit.witness2 + local_dir * hit.time_of_impact),
-                            normal1: rot.0 * hit.normal1,
-                            normal2: rot.0 * hit.normal2,
+                            point2: from + hit.witness2 + *dir * hit.time_of_impact,
+                            normal1,
+                            normal2: hit.normal2,
                             collision_distance: hit.time_of_impact,
                         },
-                        face_normal,
-                    };
-                    let mut won = match (earlier, best) {
-                        (true, _) | (_, None) => found,
-                        (false, Some(b)) => b,
-                    };
-                    // An edge two different front faces share names neither: the contact's own
-                    // normal stands for it.
-                    if tie {
-                        won.face_normal = won.hit.normal1;
-                    }
-                    best_toi = best_toi.min(hit.time_of_impact);
-                    best = Some(won);
+                        face_normal: normal1,
+                    });
                 }
             }
-        } else {
-            // A convex collider has no reachable backface: avian's whole-shape sweep.
-            let Ok(Some(hit)) = cast_shapes(
-                &Pose3::from_parts(pos.0, rot.0),
-                Vec3::ZERO,
-                collider.shape_scaled().as_ref(),
-                &Pose3::from_parts(from, Quat::IDENTITY),
-                *dir,
-                shape.shape_scaled().as_ref(),
-                ShapeCastOptions {
-                    max_time_of_impact: best_toi,
-                    target_distance: 0.0,
-                    stop_at_penetration: false,
-                    compute_impact_geometry_on_penetration: true,
-                },
-            ) else {
-                continue;
-            };
-            if hit.time_of_impact < best_toi {
-                best_toi = hit.time_of_impact;
-                let normal1 = rot.0 * hit.normal1;
-                best = Some(BodyHit {
-                    hit: MoveHitData {
-                        entity,
-                        distance: 0.0,
-                        point1: pos.0 + rot.0 * hit.witness1,
-                        point2: from + hit.witness2 + *dir * hit.time_of_impact,
-                        normal1,
-                        normal2: hit.normal2,
-                        collision_distance: hit.time_of_impact,
-                    },
-                    face_normal: normal1,
-                });
-            }
-        }
-    }
+            true
+        });
 
     best.map(
         |BodyHit {
@@ -244,30 +269,50 @@ pub(crate) fn cast_ray(
     };
     let mut best: Option<RayHitData> = None;
     let mut best_toi = max_distance;
-    for entity in ms.spatial_query.aabb_intersections_with_aabb(swept) {
-        let Ok((collider, pos, rot, layers)) = ms.colliders.get(entity) else {
-            continue;
-        };
-        if !filter.test(entity, layers.copied().unwrap_or_default()) {
-            continue;
-        }
-        let inv_rot = rot.0.inverse();
-        let local_ray = Ray::new(inv_rot * (origin - pos.0), inv_rot * *dir);
-        if let Some(trimesh) = collider.shape_scaled().as_trimesh() {
-            for tri_id in trimesh
-                .bvh()
-                .intersect_aabb(&aabb_to_local(swept, pos.0, inv_rot))
-            {
-                let tri = trimesh.triangle(tri_id);
-                let Some(n) = tri.normal() else {
-                    continue;
-                };
-                if n.dot(local_ray.dir) > FACING_EPS {
-                    continue;
+    ms.spatial_query
+        .aabb_intersections_with_aabb_callback(swept, |entity| {
+            let Ok((collider, pos, rot, layers)) = ms.colliders.get(entity) else {
+                return true;
+            };
+            if !filter.test(entity, layers.copied().unwrap_or_default()) {
+                return true;
+            }
+            let inv_rot = rot.0.inverse();
+            let local_ray = Ray::new(inv_rot * (origin - pos.0), inv_rot * *dir);
+            if let Some(trimesh) = collider.shape_scaled().as_trimesh() {
+                for tri_id in trimesh
+                    .bvh()
+                    .intersect_aabb(&aabb_to_local(swept, pos.0, inv_rot))
+                {
+                    let tri = trimesh.triangle(tri_id);
+                    if (tri.b - tri.a).cross(tri.c - tri.a).dot(local_ray.dir) >= 0.0 {
+                        continue;
+                    }
+                    let Some(n) = tri.normal() else {
+                        continue;
+                    };
+                    if n.dot(local_ray.dir) > FACING_EPS {
+                        continue;
+                    }
+                    let Some(hit) = tri.cast_local_ray_and_get_normal(&local_ray, best_toi, true)
+                    else {
+                        continue;
+                    };
+                    if hit.time_of_impact < best_toi {
+                        best_toi = hit.time_of_impact;
+                        best = Some(RayHitData {
+                            entity,
+                            distance: hit.time_of_impact,
+                            normal: rot.0 * hit.normal,
+                        });
+                    }
                 }
-                let Some(hit) = tri.cast_local_ray_and_get_normal(&local_ray, best_toi, true)
+            } else {
+                let Some(hit) = collider
+                    .shape_scaled()
+                    .cast_local_ray_and_get_normal(&local_ray, best_toi, true)
                 else {
-                    continue;
+                    return true;
                 };
                 if hit.time_of_impact < best_toi {
                     best_toi = hit.time_of_impact;
@@ -278,23 +323,8 @@ pub(crate) fn cast_ray(
                     });
                 }
             }
-        } else {
-            let Some(hit) = collider
-                .shape_scaled()
-                .cast_local_ray_and_get_normal(&local_ray, best_toi, true)
-            else {
-                continue;
-            };
-            if hit.time_of_impact < best_toi {
-                best_toi = hit.time_of_impact;
-                best = Some(RayHitData {
-                    entity,
-                    distance: hit.time_of_impact,
-                    normal: rot.0 * hit.normal,
-                });
-            }
-        }
-    }
+            true
+        });
     best
 }
 
@@ -342,47 +372,55 @@ pub(crate) fn cast_ray_blocked(
         min: origin.min(end),
         max: origin.max(end),
     };
-    for entity in ms.spatial_query.aabb_intersections_with_aabb(swept) {
-        let Ok((collider, pos, rot, layers)) = ms.colliders.get(entity) else {
-            continue;
-        };
-        if !filter.test(entity, layers.copied().unwrap_or_default()) {
-            continue;
-        }
-        let inv_rot = rot.0.inverse();
-        let local_ray = Ray::new(inv_rot * (origin - pos.0), inv_rot * *dir);
-        if let Some(trimesh) = collider.shape_scaled().as_trimesh() {
-            // The swept-box test of `cast_ray` stays, so the candidates are a subset of its own;
-            // the slab prune only drops nodes no ray point reaches.
-            let local_swept = aabb_to_local(swept, pos.0, inv_rot);
-            let (o, d) = (local_ray.origin, local_ray.dir);
-            for tri_id in trimesh.bvh().leaves(|node| {
-                node.aabb().intersects(&local_swept)
-                    && ray_may_meet(o, d, max_distance, node.mins(), node.maxs())
-            }) {
-                let tri = trimesh.triangle(tri_id);
-                let Some(n) = tri.normal() else {
-                    continue;
-                };
-                if n.dot(local_ray.dir) > FACING_EPS {
-                    continue;
-                }
-                if tri
-                    .cast_local_ray_and_get_normal(&local_ray, max_distance, true)
-                    .is_some_and(|hit| hit.time_of_impact < max_distance)
-                {
-                    return true;
-                }
+    let mut blocked = false;
+    ms.spatial_query
+        .aabb_intersections_with_aabb_callback(swept, |entity| {
+            let Ok((collider, pos, rot, layers)) = ms.colliders.get(entity) else {
+                return true;
+            };
+            if !filter.test(entity, layers.copied().unwrap_or_default()) {
+                return true;
             }
-        } else if collider
-            .shape_scaled()
-            .cast_local_ray_and_get_normal(&local_ray, max_distance, true)
-            .is_some_and(|hit| hit.time_of_impact < max_distance)
-        {
-            return true;
-        }
-    }
-    false
+            let inv_rot = rot.0.inverse();
+            let local_ray = Ray::new(inv_rot * (origin - pos.0), inv_rot * *dir);
+            if let Some(trimesh) = collider.shape_scaled().as_trimesh() {
+                // The swept-box test of `cast_ray` stays, so the candidates are a subset of its
+                // own; the slab prune only drops nodes no ray point reaches.
+                let local_swept = aabb_to_local(swept, pos.0, inv_rot);
+                let (o, d) = (local_ray.origin, local_ray.dir);
+                for tri_id in trimesh.bvh().leaves(|node| {
+                    node.aabb().intersects(&local_swept)
+                        && ray_may_meet(o, d, max_distance, node.mins(), node.maxs())
+                }) {
+                    let tri = trimesh.triangle(tri_id);
+                    if (tri.b - tri.a).cross(tri.c - tri.a).dot(local_ray.dir) >= 0.0 {
+                        continue;
+                    }
+                    let Some(n) = tri.normal() else {
+                        continue;
+                    };
+                    if n.dot(local_ray.dir) > FACING_EPS {
+                        continue;
+                    }
+                    if tri
+                        .cast_local_ray_and_get_normal(&local_ray, max_distance, true)
+                        .is_some_and(|hit| hit.time_of_impact < max_distance)
+                    {
+                        blocked = true;
+                        return false;
+                    }
+                }
+            } else if collider
+                .shape_scaled()
+                .cast_local_ray_and_get_normal(&local_ray, max_distance, true)
+                .is_some_and(|hit| hit.time_of_impact < max_distance)
+            {
+                blocked = true;
+                return false;
+            }
+            true
+        });
+    blocked
 }
 
 /// One-sided [`MoveAndSlide::move_and_slide`]: avian's sweep, plane collection and velocity
@@ -521,65 +559,70 @@ fn for_each_contact(
         min: a.min - Vec3::splat(prediction),
         max: a.max + Vec3::splat(prediction),
     };
-    'outer: for entity in ms.spatial_query.aabb_intersections_with_aabb(grown) {
-        let Ok((collider, pos, rot, layers)) = ms.colliders.get(entity) else {
-            continue;
-        };
-        if !filter.test(entity, layers.copied().unwrap_or_default()) {
-            continue;
-        }
+    ms.spatial_query
+        .aabb_intersections_with_aabb_callback(grown, |entity| {
+            let Ok((collider, pos, rot, layers)) = ms.colliders.get(entity) else {
+                return true;
+            };
+            if !filter.test(entity, layers.copied().unwrap_or_default()) {
+                return true;
+            }
 
-        if let Some(trimesh) = collider.shape_scaled().as_trimesh() {
-            let inv_rot = rot.0.inverse();
-            let local_pose = Pose3::from_parts(inv_rot * (position - pos.0), inv_rot);
-            let local_dir = inv_rot * *motion_dir;
-            for tri_id in trimesh
-                .bvh()
-                .intersect_aabb(&aabb_to_local(grown, pos.0, inv_rot))
-            {
-                let tri = trimesh.triangle(tri_id);
-                let Some(n) = tri.normal() else {
-                    continue;
-                };
-                if n.dot(local_dir) > FACING_EPS {
-                    continue;
+            if let Some(trimesh) = collider.shape_scaled().as_trimesh() {
+                let inv_rot = rot.0.inverse();
+                let local_pose = Pose3::from_parts(inv_rot * (position - pos.0), inv_rot);
+                let local_dir = inv_rot * *motion_dir;
+                for tri_id in trimesh
+                    .bvh()
+                    .intersect_aabb(&aabb_to_local(grown, pos.0, inv_rot))
+                {
+                    let tri = trimesh.triangle(tri_id);
+                    if (tri.b - tri.a).cross(tri.c - tri.a).dot(local_dir) >= 0.0 {
+                        continue;
+                    }
+                    let Some(n) = tri.normal() else {
+                        continue;
+                    };
+                    if n.dot(local_dir) > FACING_EPS {
+                        continue;
+                    }
+                    let Ok(Some(c)) = contact(
+                        &Pose3::IDENTITY,
+                        &tri,
+                        &local_pose,
+                        shape.shape_scaled().as_ref(),
+                        prediction,
+                    ) else {
+                        continue;
+                    };
+                    // Front side only: behind a face, its plane does not exist for movement.
+                    if c.normal1.dot(n) <= 0.0 {
+                        continue;
+                    }
+                    // A face passed beyond the band is no slide plane, as the sweep never reports it.
+                    if c.dist < 0.0 && !band.keeps_local(&tri, pos.0, rot.0) {
+                        continue;
+                    }
+                    if !callback(entity, pos.0 + rot.0 * c.point1, rot.0 * c.normal1, c.dist) {
+                        return false;
+                    }
                 }
+            } else {
                 let Ok(Some(c)) = contact(
-                    &Pose3::IDENTITY,
-                    &tri,
-                    &local_pose,
+                    &Pose3::from_parts(pos.0, rot.0),
+                    collider.shape_scaled().as_ref(),
+                    &Pose3::from_parts(position, Quat::IDENTITY),
                     shape.shape_scaled().as_ref(),
                     prediction,
                 ) else {
-                    continue;
+                    return true;
                 };
-                // Front side only: behind a face, its plane does not exist for movement.
-                if c.normal1.dot(n) <= 0.0 {
-                    continue;
-                }
-                // A face passed beyond the band is no slide plane, as the sweep never reports it.
-                if c.dist < 0.0 && !band.keeps_local(&tri, pos.0, rot.0) {
-                    continue;
-                }
-                if !callback(entity, pos.0 + rot.0 * c.point1, rot.0 * c.normal1, c.dist) {
-                    break 'outer;
+                if !callback(entity, c.point1, c.normal1, c.dist) {
+                    return false;
                 }
             }
-        } else {
-            let Ok(Some(c)) = contact(
-                &Pose3::from_parts(pos.0, rot.0),
-                collider.shape_scaled().as_ref(),
-                &Pose3::from_parts(position, Quat::IDENTITY),
-                shape.shape_scaled().as_ref(),
-                prediction,
-            ) else {
-                continue;
-            };
-            if !callback(entity, c.point1, c.normal1, c.dist) {
-                break 'outer;
-            }
-        }
-    }
+            true
+        });
 }
 
 /// A plane `n·q + d`, with `q` inside at or below zero, as the reference stores its planes.
@@ -871,32 +914,34 @@ pub(crate) fn faces_near(
         max: at + half,
     };
     let mut out = Vec::new();
-    for entity in ms.spatial_query.aabb_intersections_with_aabb(box_aabb) {
-        let Ok((collider, pos, rot, layers)) = ms.colliders.get(entity) else {
-            continue;
-        };
-        if !filter.test(entity, layers.copied().unwrap_or_default()) {
-            continue;
-        }
-        let Some(trimesh) = collider.shape_scaled().as_trimesh() else {
-            continue;
-        };
-        let inv_rot = rot.0.inverse();
-        for tri_id in trimesh
-            .bvh()
-            .intersect_aabb(&aabb_to_local(box_aabb, pos.0, inv_rot))
-        {
-            let tri = trimesh.triangle(tri_id);
-            let Some(n) = tri.normal() else {
-                continue;
+    ms.spatial_query
+        .aabb_intersections_with_aabb_callback(box_aabb, |entity| {
+            let Ok((collider, pos, rot, layers)) = ms.colliders.get(entity) else {
+                return true;
             };
-            out.push(FaceProbe {
-                entity,
-                normal: rot.0 * n,
-                verts: [tri.a, tri.b, tri.c].map(|v| pos.0 + rot.0 * v),
-            });
-        }
-    }
+            if !filter.test(entity, layers.copied().unwrap_or_default()) {
+                return true;
+            }
+            let Some(trimesh) = collider.shape_scaled().as_trimesh() else {
+                return true;
+            };
+            let inv_rot = rot.0.inverse();
+            for tri_id in trimesh
+                .bvh()
+                .intersect_aabb(&aabb_to_local(box_aabb, pos.0, inv_rot))
+            {
+                let tri = trimesh.triangle(tri_id);
+                let Some(n) = tri.normal() else {
+                    continue;
+                };
+                out.push(FaceProbe {
+                    entity,
+                    normal: rot.0 * n,
+                    verts: [tri.a, tri.b, tri.c].map(|v| pos.0 + rot.0 * v),
+                });
+            }
+            true
+        });
     out.sort_by(|a, b| {
         a.centroid()
             .distance_squared(at)
