@@ -974,6 +974,7 @@ impl UvLoops {
 /// sampling is clock-indexed, so a re-appearing one has nothing to catch up. Drawn is
 /// `Visibility != Hidden` after `model_render::ModelVisSet`. Captures skip this, except the
 /// spell-effect lane ([`UvAnimEntry::instance_lane`]).
+#[allow(clippy::too_many_arguments)]
 pub(super) fn tick_anim_materials(
     time: Res<Time>,
     clocks: Query<&crate::rig_anim::SceneClock>,
@@ -981,6 +982,7 @@ pub(super) fn tick_anim_materials(
     mut uv_reg: ResMut<UvAnimMaterials>,
     mut tint_reg: ResMut<TintAnimMaterials>,
     materials: Res<Assets<benilla_assets::materials::WowModelMaterial>>,
+    mut asset_events: MessageReader<AssetEvent<benilla_assets::materials::WowModelMaterial>>,
     mut table: ResMut<crate::mat_anim_table::MatAnimTable>,
     parts: Query<
         (
@@ -994,8 +996,10 @@ pub(super) fn tick_anim_materials(
     mut drawn: Local<
         bevy::platform::collections::HashSet<AssetId<benilla_assets::materials::WowModelMaterial>>,
     >,
+    mut last_sweep: Local<f32>,
 ) {
     if uv_reg.0.is_empty() && tint_reg.0.is_empty() {
+        asset_events.clear();
         // Marked parts beside an empty registry mean this lane is dead, not that nothing animates.
         if parts.iter().next().is_some() {
             bevy::log::warn_once!(
@@ -1003,6 +1007,56 @@ pub(super) fn tick_anim_materials(
             );
         }
         return;
+    }
+    // Evict immediately on asset `Unused`/`Removed` events without touching the global `lazy`
+    // mutex every frame; fall back to a 1 Hz liveness sweep for handles dropped without an event.
+    for event in asset_events.read() {
+        if let AssetEvent::Unused { id } | AssetEvent::Removed { id } = *event {
+            if uv_reg.0.contains_key(&id) {
+                if let Some(entry) = uv_reg.0.remove(&id) {
+                    for slot in entry.slots() {
+                        table.free(slot);
+                    }
+                }
+            }
+            if tint_reg.0.contains_key(&id) {
+                if let Some(entry) = tint_reg.0.remove(&id) {
+                    table.free(entry.slot);
+                }
+            }
+        }
+    }
+    let real_now = real.elapsed_secs();
+    if real_now - *last_sweep >= 1.0 {
+        *last_sweep = real_now;
+        if uv_reg
+            .0
+            .keys()
+            .any(|id| !crate::model_render::lazy::holds(&materials, *id))
+        {
+            uv_reg.0.retain(|id, entry| {
+                if !crate::model_render::lazy::holds(&materials, *id) {
+                    for slot in entry.slots() {
+                        table.free(slot);
+                    }
+                    return false;
+                }
+                true
+            });
+        }
+        if tint_reg
+            .0
+            .keys()
+            .any(|id| !crate::model_render::lazy::holds(&materials, *id))
+        {
+            tint_reg.0.retain(|id, entry| {
+                if !crate::model_render::lazy::holds(&materials, *id) {
+                    table.free(entry.slot);
+                    return false;
+                }
+                true
+            });
+        }
     }
     if matanim_off(&real) {
         return;
@@ -1026,15 +1080,7 @@ pub(super) fn tick_anim_materials(
     // Rows are deltas from each entry's seed, so no material changes per frame and its far twin
     // shares the row; quantized (1/4096, 1/255 for tint) so an unchanged row is not re-uploaded.
     let gseq_now = f64::from(now);
-    uv_reg.0.retain(|id, entry| {
-        // Alive means either half holds it: a material parked by `model_render::lazy` is not in
-        // the store, and registration happens once, at spawn.
-        if !crate::model_render::lazy::holds(&materials, *id) {
-            for slot in entry.slots() {
-                table.free(slot);
-            }
-            return false;
-        }
+    for (id, entry) in &uv_reg.0 {
         // The effect lane skips the draw gate: its parts carry no `AnimMatPart`, and an effect
         // lives about a second, so an undrawn one costs little.
         let fx = entry.instance_lane();
@@ -1044,13 +1090,8 @@ pub(super) fn tick_anim_materials(
                 table.set(slot, row);
             }
         }
-        true
-    });
-    tint_reg.0.retain(|id, entry| {
-        if !crate::model_render::lazy::holds(&materials, *id) {
-            table.free(entry.slot);
-            return false;
-        }
+    }
+    for (id, entry) in &tint_reg.0 {
         if drawn.contains(id) && !frozen {
             let scene = entry.clock.and_then(|e| clocks.get(e).ok()).map(|c| c.0);
             table.set(
@@ -1058,8 +1099,7 @@ pub(super) fn tick_anim_materials(
                 entry.row(scene, now, gseq_now, host_seq(&hosts, entry.host())),
             );
         }
-        true
-    });
+    }
 }
 
 /// `WOW_MATANIM_DUTY=<start_s>:<period_s>` turns [`tick_anim_materials`] off and on every `period`

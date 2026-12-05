@@ -581,6 +581,9 @@ pub fn spawn_emitter(
     if emitter.recursion.is_some() {
         spawned.insert(PendingChildren);
     }
+    if emitter.geometry.is_some() {
+        spawned.insert(ModelParticleEmitter);
+    }
     if let Some(node) = lit_node {
         spawned.insert(crate::interior::EmitterLitBy(node));
     }
@@ -600,6 +603,11 @@ pub(crate) fn owner_last_bias(reach: f32) -> f32 {
 /// An emitter whose recursion model has not resolved, the only kind [`wire_child_emitters`] visits.
 #[derive(Component)]
 pub(crate) struct PendingChildren;
+
+/// An emitter whose particles draw a geometry model, the only kind [`model::update_model_particles`]
+/// visits.
+#[derive(Component)]
+pub(crate) struct ModelParticleEmitter;
 
 /// Once a parent's recursion model resolves, make up to 4 of its emitters (`0x7b5dfe`) the
 /// parent's children, as the reference does at the model's async-load completion (`0x7b5dd0`).

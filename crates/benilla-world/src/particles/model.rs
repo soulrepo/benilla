@@ -35,7 +35,7 @@ pub(super) fn update_model_particles(
     mut mesh_assets: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<WowModelMaterial>>,
     light: Res<crate::lighting::SharedLightBuffer>,
-    mut emitters: Query<&mut ParticleEmitter>,
+    mut emitters: Query<&mut ParticleEmitter, With<super::ModelParticleEmitter>>,
     mut draws: Query<
         (
             &mut Transform,

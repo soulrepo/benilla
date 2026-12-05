@@ -175,8 +175,15 @@ pub fn pending_len() -> usize {
 
 /// Top of `PostUpdate`, before `AssetEventSystems` and `VisibilityPropagate`: realizes the
 /// material of every bound entity visible last frame and purges every handle reported unused.
+#[allow(clippy::type_complexity)]
 pub(super) fn realize_bound(
-    bound: Query<(&MeshMaterial3d<WowModelMaterial>, Option<&ViewVisibility>)>,
+    bound: Query<
+        (&MeshMaterial3d<WowModelMaterial>, Option<&ViewVisibility>),
+        Or<(
+            Changed<ViewVisibility>,
+            Changed<MeshMaterial3d<WowModelMaterial>>,
+        )>,
+    >,
     mut materials: ResMut<Assets<WowModelMaterial>>,
     mut unused: MessageReader<AssetEvent<WowModelMaterial>>,
 ) {
@@ -186,10 +193,14 @@ pub(super) fn realize_bound(
                 p.purge(*id);
             }
         }
-        p.realize_visible(
-            &mut materials,
-            bound.iter().map(|(m, v)| (m.0.id(), v.map(|v| v.get()))),
-        );
+        // Check `is_empty()` before dereferencing `ResMut<Assets<WowModelMaterial>>` so steady
+        // frames with no parked materials neither dirty the store nor scan bound entities.
+        if !p.is_empty() {
+            p.realize_visible(
+                &mut materials,
+                bound.iter().map(|(m, v)| (m.0.id(), v.map(|v| v.get()))),
+            );
+        }
     });
 }
 
