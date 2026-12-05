@@ -215,20 +215,20 @@ impl Plate {
 pub(crate) struct NamePlates {
     plates: Vec<Plate>,
     /// Each live unit's pool slot, by [`PlateState::key`]: the reference's `[unit+0xe60]`.
-    assigned: std::collections::HashMap<u64, usize>,
+    assigned: crate::fast_map::FastHashMap<u64, usize>,
     /// Frame to pool slot, never removed: plates are never destroyed.
-    by_frame: std::collections::HashMap<FrameHandle, usize>,
+    by_frame: crate::fast_map::FastHashMap<FrameHandle, usize>,
     /// World-render shows after the WORLD batch build; these plates join the next UI tick.
-    pending_paint: std::collections::HashSet<FrameHandle>,
+    pending_paint: crate::fast_map::FastHashSet<FrameHandle>,
     /// Plates this sync hid while they were in the built batch: re-shown in the same pass, they
     /// still draw from the records the batch copied (`0x772fd0`).
-    retired_in_batch: std::collections::HashSet<FrameHandle>,
+    retired_in_batch: crate::fast_map::FastHashSet<FrameHandle>,
     /// The hit-test veto (`0x7cba30`). Not the mouse-enabled bit: it leaves `IsMouseEnabled()`
     /// true, where freelook (`0x60f830`) clears the bit.
     hit_test_vetoed: bool,
     geometry: Option<PlateGeometry>,
     /// The fills of the lit plates, which draw boosted ([`lit_fill_boost`]).
-    lit_fills: std::collections::HashSet<RegionHandle>,
+    lit_fills: crate::fast_map::FastHashSet<RegionHandle>,
     /// Bit `0x4` of `[0xc4da34]` (`0x605550`): the next sync refreshes the level and skull of each
     /// plate it keeps (`0x60875f` → `0x7cbb40`), then the latch clears (`0x48362e`).
     levels_due: bool,

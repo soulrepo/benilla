@@ -424,7 +424,7 @@ pub struct DrawEntry {
 pub type DrawList = std::sync::Arc<[DrawEntry]>;
 
 /// Each frame's ScrollFrame scope, for frames drawn under one; built once per draw-list rebuild.
-pub(crate) type ScopeMap = std::sync::Arc<std::collections::HashMap<FrameHandle, FrameHandle>>;
+pub(crate) type ScopeMap = std::sync::Arc<crate::fast_map::FastHashMap<FrameHandle, FrameHandle>>;
 
 /// A frame's place in a hit sweep: its `(strata, level)` plane, then its stamp in that plane's
 /// list, the earlier stamp probed first.
@@ -594,7 +594,7 @@ struct Nest<'a> {
     ordinal: u64,
     /// The frames on the current path: a scroll child that is its own ScrollFrame's ancestor
     /// would otherwise recurse forever.
-    path: std::collections::HashSet<FrameHandle>,
+    path: crate::fast_map::FastHashSet<FrameHandle>,
 }
 
 impl Nest<'_> {
@@ -609,7 +609,7 @@ impl Nest<'_> {
         fh: FrameHandle,
         scope: FrameHandle,
         draw: bool,
-        drawn: &mut std::collections::HashSet<FrameHandle>,
+        drawn: &mut crate::fast_map::FastHashSet<FrameHandle>,
         out: &mut Vec<DrawEntry>,
     ) {
         let arena = self.arena;
@@ -641,7 +641,7 @@ impl Nest<'_> {
 /// Every [`DrawEntry`] of the draw list: the flat pass in arena order, each ScrollFrame's
 /// subtree after it. Only frames under a ScrollFrame enter `drawn`.
 fn walk(arena: &WidgetArena, out: &mut Vec<DrawEntry>) {
-    let mut drawn = std::collections::HashSet::new();
+    let mut drawn = crate::fast_map::FastHashSet::default();
     for (fh, frame) in arena.iter_frames() {
         // The flat pass skips a scroll child's subtree (`0x7659df`).
         if !frame.effective_visible || frame.scroll_member {
@@ -658,7 +658,7 @@ fn walk(arena: &WidgetArena, out: &mut Vec<DrawEntry>) {
                 arena,
                 slot: term.frame().callback(DrawLayer::Highlight),
                 ordinal: 0,
-                path: std::collections::HashSet::new(),
+                path: crate::fast_map::FastHashSet::default(),
             };
             nest.frame(child, fh, true, &mut drawn, out);
         }

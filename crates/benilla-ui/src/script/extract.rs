@@ -284,7 +284,7 @@ impl<'a> QuadSink<'a> {
 struct ExtractScratch {
     batch_quads: Vec<layer_batch::BatchQuad>,
     sort: layer_batch::Scratch,
-    clip_memo: std::collections::HashMap<FrameHandle, Option<Rect>>,
+    clip_memo: crate::fast_map::FastHashMap<FrameHandle, Option<Rect>>,
 }
 
 thread_local! {

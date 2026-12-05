@@ -2,8 +2,7 @@
 //! the hit clip of a frame in it, which the pointer's probe applies. The two differ in the
 //! reference, and so here.
 
-use std::collections::HashMap;
-
+use crate::fast_map::FastHashMap;
 use crate::layout::Rect;
 
 use super::model::Model;
@@ -32,16 +31,16 @@ pub(super) fn hit_rect(model: &Model, fh: FrameHandle, r: Rect) -> Rect {
 pub(super) struct DrawClips<'a> {
     model: &'a Model,
     /// Each frame's own scope, for the frames drawn under one; the rest are under none.
-    scope_of: &'a HashMap<FrameHandle, FrameHandle>,
+    scope_of: &'a FastHashMap<FrameHandle, FrameHandle>,
     /// A ScrollFrame's callback clip, `None` when its callback draws nothing.
-    memo: &'a mut HashMap<FrameHandle, Option<Rect>>,
+    memo: &'a mut FastHashMap<FrameHandle, Option<Rect>>,
 }
 
 impl<'a> DrawClips<'a> {
     pub(super) fn new(
         model: &'a Model,
-        scope_of: &'a HashMap<FrameHandle, FrameHandle>,
-        memo: &'a mut HashMap<FrameHandle, Option<Rect>>,
+        scope_of: &'a FastHashMap<FrameHandle, FrameHandle>,
+        memo: &'a mut FastHashMap<FrameHandle, Option<Rect>>,
     ) -> DrawClips<'a> {
         memo.clear();
         DrawClips {
