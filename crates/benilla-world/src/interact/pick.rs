@@ -361,23 +361,58 @@ fn ray_submesh(
     })
 }
 
-/// The narrow phase for one skinned part: skin its vertices through `palette` (world-from-bind-pose
-/// joint matrices, as GPU skinning applies them) and return the nearest triangle hit's distance.
+/// The narrow phase for one skinned part: skin its vertices directly through `palettes`' 3×4
+/// rig-relative joint rows (as GPU skinning applies them) into `scratch`, reject via the skinned
+/// AABB before testing triangles, and return the nearest triangle hit closer than `max_t`.
 /// With `inflate`, each vertex also moves by its skinned normal, un-normalized: a halo of 1
 /// model-unit times the palette's scale (the reference's `skinned_pos + rot(palette)·normal`).
+#[allow(clippy::too_many_arguments)]
 pub fn ray_posed_mesh(
     mesh_assets: &Assets<Mesh>,
     mesh_id: AssetId<Mesh>,
-    palette: &[Mat4],
+    palettes: &crate::rig_palette::RigPalettes,
+    slot: u16,
+    bones: usize,
     origin: Vec3,
     dir: Vec3,
     inflate: bool,
+    max_t: f32,
+    scratch: &mut Vec<Vec3>,
+) -> Option<f32> {
+    let (rig_origin, rows) = palettes.slot_rows(slot, bones)?;
+    ray_posed_mesh_rows(
+        mesh_assets,
+        mesh_id,
+        rig_origin,
+        rows,
+        origin,
+        dir,
+        inflate,
+        max_t,
+        scratch,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ray_posed_mesh_rows(
+    mesh_assets: &Assets<Mesh>,
+    mesh_id: AssetId<Mesh>,
+    rig_origin: Vec3,
+    rows: &[[f32; 4]],
+    origin: Vec3,
+    dir: Vec3,
+    inflate: bool,
+    max_t: f32,
+    scratch: &mut Vec<Vec3>,
 ) -> Option<f32> {
     let mesh = mesh_assets.get(mesh_id)?;
     let VertexAttributeValues::Float32x3(positions) = mesh.attribute(Mesh::ATTRIBUTE_POSITION)?
     else {
         return None;
     };
+    if positions.is_empty() {
+        return None;
+    }
     // The joints ride the WOW attributes, not Bevy's skin attributes. Every mesh here is a skinned
     // twin (`RigPart` parts only), so a missing attribute is a broken authoring contract that
     // un-picks the whole unit: warn once.
@@ -399,46 +434,122 @@ pub fn ray_posed_mesh(
         _ if inflate => return None, // can't build the halo without normals
         _ => None,
     };
-    // Skin each vertex once by its blended matrix; pass 2 adds the rotated normal.
-    let world: Vec<Vec3> = positions
+    let bone_count = rows.len() / 3;
+    // Skin each vertex directly in rig-relative space using the 3×4 rows while accumulating the
+    // skinned AABB for a fast pre-triangle reject.
+    scratch.clear();
+    scratch.reserve(positions.len());
+    let mut bmin = Vec3::splat(f32::INFINITY);
+    let mut bmax = Vec3::splat(f32::NEG_INFINITY);
+    for (i, ((p, j), w)) in positions
         .iter()
+        .zip(joints.iter())
+        .zip(weights.iter())
         .enumerate()
-        .zip(joints.iter().zip(weights.iter()))
-        .map(|((i, p), (j, w))| {
-            let mut m = Mat4::ZERO;
+    {
+        let (r0, r1, r2) = if w[1] == 0.0 && w[2] == 0.0 && w[3] == 0.0 {
+            let b = j[0] as usize;
+            let s = w[0];
+            if s > 0.0 && b < bone_count {
+                let base = 3 * b;
+                let m0 = rows[base];
+                let m1 = rows[base + 1];
+                let m2 = rows[base + 2];
+                if s == 1.0 {
+                    (m0, m1, m2)
+                } else {
+                    (
+                        [m0[0] * s, m0[1] * s, m0[2] * s, m0[3] * s],
+                        [m1[0] * s, m1[1] * s, m1[2] * s, m1[3] * s],
+                        [m2[0] * s, m2[1] * s, m2[2] * s, m2[3] * s],
+                    )
+                }
+            } else {
+                ([0.0; 4], [0.0; 4], [0.0; 4])
+            }
+        } else {
+            let mut r0 = [0.0f32; 4];
+            let mut r1 = [0.0f32; 4];
+            let mut r2 = [0.0f32; 4];
             for k in 0..4 {
-                if w[k] > 0.0 {
-                    if let Some(mk) = palette.get(j[k] as usize) {
-                        m += *mk * w[k];
+                let s = w[k];
+                if s > 0.0 {
+                    let b = j[k] as usize;
+                    if b < bone_count {
+                        let base = 3 * b;
+                        let m0 = rows[base];
+                        let m1 = rows[base + 1];
+                        let m2 = rows[base + 2];
+                        for c in 0..4 {
+                            r0[c] += m0[c] * s;
+                            r1[c] += m1[c] * s;
+                            r2[c] += m2[c] * s;
+                        }
                     }
                 }
             }
-            let mut out = (m * Vec4::new(p[0], p[1], p[2], 1.0)).truncate();
-            if let Some(ns) = normals {
-                let n = ns[i];
-                out += m.transform_vector3(Vec3::new(n[0], n[1], n[2]));
+            (r0, r1, r2)
+        };
+        let mut x = r0[0] * p[0] + r0[1] * p[1] + r0[2] * p[2] + r0[3];
+        let mut y = r1[0] * p[0] + r1[1] * p[1] + r1[2] * p[2] + r1[3];
+        let mut z = r2[0] * p[0] + r2[1] * p[1] + r2[2] * p[2] + r2[3];
+        if let Some(ns) = normals {
+            let n = ns[i];
+            x += r0[0] * n[0] + r0[1] * n[1] + r0[2] * n[2];
+            y += r1[0] * n[0] + r1[1] * n[1] + r1[2] * n[2];
+            z += r2[0] * n[0] + r2[1] * n[1] + r2[2] * n[2];
+        }
+        let v = Vec3::new(x, y, z);
+        bmin = bmin.min(v);
+        bmax = bmax.max(v);
+        scratch.push(v);
+    }
+    let local_origin = origin - rig_origin;
+    let entry = ray_aabb(local_origin, dir, bmin, bmax)?;
+    if entry >= max_t {
+        return None;
+    }
+    let mut best = max_t;
+    let mut hit = false;
+    match mesh.indices()? {
+        Indices::U16(ix) => {
+            for c in ix.as_chunks::<3>().0 {
+                if let Some(t) = ray_triangle(
+                    local_origin,
+                    dir,
+                    &[
+                        scratch[c[0] as usize],
+                        scratch[c[1] as usize],
+                        scratch[c[2] as usize],
+                    ],
+                ) {
+                    if t < best {
+                        best = t;
+                        hit = true;
+                    }
+                }
             }
-            out
-        })
-        .collect();
-    let tri = |a: usize, b: usize, c: usize| -> Option<f32> {
-        ray_triangle(origin, dir, &[world[a], world[b], world[c]])
-    };
-    let hits = match mesh.indices()? {
-        Indices::U16(ix) => ix
-            .as_chunks::<3>()
-            .0
-            .iter()
-            .filter_map(|c| tri(c[0] as usize, c[1] as usize, c[2] as usize))
-            .fold(None::<f32>, |acc, t| Some(acc.map_or(t, |a| a.min(t)))),
-        Indices::U32(ix) => ix
-            .as_chunks::<3>()
-            .0
-            .iter()
-            .filter_map(|c| tri(c[0] as usize, c[1] as usize, c[2] as usize))
-            .fold(None::<f32>, |acc, t| Some(acc.map_or(t, |a| a.min(t)))),
-    };
-    hits
+        }
+        Indices::U32(ix) => {
+            for c in ix.as_chunks::<3>().0 {
+                if let Some(t) = ray_triangle(
+                    local_origin,
+                    dir,
+                    &[
+                        scratch[c[0] as usize],
+                        scratch[c[1] as usize],
+                        scratch[c[2] as usize],
+                    ],
+                ) {
+                    if t < best {
+                        best = t;
+                        hit = true;
+                    }
+                }
+            }
+        }
+    }
+    hit.then_some(best)
 }
 
 /// Ray-triangle intersection (Möller-Trumbore): `t ≥ 0` in `dir` lengths, `dir` need not be unit.
@@ -557,14 +668,25 @@ mod tests {
 
         // Bone 1 lifts the triangle 2 on Y and bone 0 is a zero row, so a hit at 3.0 proves the
         // WOW joint index picked row 1.
-        let palette = [Mat4::ZERO, Mat4::from_translation(Vec3::Y * 2.0)];
-        let t = ray_posed_mesh(
+        let rows: [[f32; 4]; 6] = [
+            [0.0; 4],
+            [0.0; 4],
+            [0.0; 4],
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 2.0],
+            [0.0, 0.0, 1.0, 0.0],
+        ];
+        let mut scratch = Vec::new();
+        let t = ray_posed_mesh_rows(
             &assets,
             handle.id(),
-            &palette,
+            Vec3::ZERO,
+            &rows,
             Vec3::new(0.0, 5.0, 0.0),
             Vec3::NEG_Y,
             false,
+            f32::INFINITY,
+            &mut scratch,
         )
         .expect("the posed pick must hit the WOW-attributed mesh");
         assert!((t - 3.0).abs() < 1e-5);

@@ -629,6 +629,11 @@ pub(in crate::net) fn extrapolate_remote_units(
             let s = speeds.map_or_else(MoveSpeeds::default, |u| u.0);
             let modes = rm.flags | granted.map_or(0, |m| m.0);
             let (pos, orientation, vertical_velocity, speed) = rm.advance(s, step.as_secs_f32());
+            let airborne = rm.flags & move_flags::FALLING != 0;
+            // Pure turning-in-place with no translation or fall needs no world collision sweep.
+            if !idle_off && !airborne && pos == rm.wow_pos {
+                continue;
+            }
             jobs.push(ReckonJob {
                 entity: e,
                 from_wow: rm.wow_pos,
@@ -637,13 +642,13 @@ pub(in crate::net) fn extrapolate_remote_units(
                 vertical_velocity,
                 speed,
                 held: 0.0,
-                airborne: rm.flags & move_flags::FALLING != 0,
+                airborne,
                 modes,
                 step,
             });
         }
-        // Pass 2: resolve world sweeps in parallel when two or more movers are active.
-        if jobs.len() >= 2 {
+        // Pass 2: resolve world sweeps in parallel when four or more movers are active.
+        if jobs.len() >= 4 {
             let pool = bevy::tasks::ComputeTaskPool::get();
             let threads = pool.thread_num().max(1);
             let chunk_size = jobs.len().div_ceil(threads).max(1);
@@ -703,12 +708,14 @@ pub(in crate::net) fn extrapolate_remote_units(
             continue;
         }
         // The window this mover steps: the frame's, or its rest past a move the tick fired in it.
-        let step = match rm.fired_at_ms.take() {
-            Some(fired) => {
-                let rest = ((now_ms - fired) / 1000.0).clamp(0.0, time.delta().as_secs_f64());
-                std::time::Duration::from_secs_f64(rest)
-            }
-            None => time.delta(),
+        // Check `is_some()` via `Deref` before `.take()` so an already-`None` unit does not trip
+        // `Changed<RemoteMotion>` every frame.
+        let step = if rm.fired_at_ms.is_some() {
+            let fired = rm.fired_at_ms.take().unwrap();
+            let rest = ((now_ms - fired) / 1000.0).clamp(0.0, time.delta().as_secs_f64());
+            std::time::Duration::from_secs_f64(rest)
+        } else {
+            time.delta()
         };
         let dt = step.as_secs_f32();
         if trace_enabled {
@@ -786,10 +793,18 @@ pub(in crate::net) fn extrapolate_remote_units(
         } else if latched {
             commands.entity(e).remove::<super::FacingStep>();
         }
-        rm.wow_pos = pos;
-        rm.orientation = orientation;
-        rm.vertical_velocity = vertical_velocity;
-        rm.speed = speed;
+        // Write only on change so a settled unit visited after an unrelated `ObjectStore` update
+        // does not trip `Changed<RemoteMotion>` and ping-pong back into Pass 3 on the next frame.
+        if rm.wow_pos != pos
+            || rm.orientation != orientation
+            || rm.vertical_velocity != vertical_velocity
+            || rm.speed != speed
+        {
+            rm.wow_pos = pos;
+            rm.orientation = orientation;
+            rm.vertical_velocity = vertical_velocity;
+            rm.speed = speed;
+        }
         if trace_enabled
             && sampled
                 .get(&e)

@@ -117,6 +117,20 @@ pub(crate) fn cast_move(
                 let shape_origin_proj = (center_w - pos.0).dot(*dir);
                 let shape_min_proj = shape_origin_proj - proj_half;
                 let shape_max_proj = shape_origin_proj + proj_half;
+                // Perpendicular axes to `local_dir`: the swept cross-section never grows laterally
+                // with `len`, tightening diagonal sweeps from an axis-aligned cube to an OBB.
+                let (u, v) = local_dir.any_orthonormal_pair();
+                let local_center = inv_rot * (center_w - pos.0);
+                let cu = local_center.dot(u);
+                let cv = local_center.dot(v);
+                let u_w = rot.0 * u;
+                let v_w = rot.0 * v;
+                let half_u =
+                    half_w.x * u_w.x.abs() + half_w.y * u_w.y.abs() + half_w.z * u_w.z.abs() + 1e-3;
+                let half_v =
+                    half_w.x * v_w.x.abs() + half_w.y * v_w.y.abs() + half_w.z * v_w.z.abs() + 1e-3;
+                let (u_min, u_max) = (cu - half_u, cu + half_u);
+                let (v_min, v_max) = (cv - half_v, cv + half_v);
                 for tri_id in trimesh
                     .bvh()
                     .intersect_aabb(&aabb_to_local(swept, pos.0, inv_rot))
@@ -128,13 +142,26 @@ pub(crate) fn cast_move(
                         continue;
                     }
                     // Prune faces already strictly past `best_toi + EDGE_TIE` or strictly behind
-                    // the starting shape along the sweep direction.
+                    // the starting shape along the sweep direction, or laterally outside the swept
+                    // shape's cross-section.
                     let pa = tri.a.dot(local_dir);
                     let pb = tri.b.dot(local_dir);
                     let pc = tri.c.dot(local_dir);
                     let tri_min = pa.min(pb).min(pc);
                     let tri_max = pa.max(pb).max(pc);
                     if tri_min > shape_max_proj + best_toi + EDGE_TIE || tri_max < shape_min_proj {
+                        continue;
+                    }
+                    let ua = tri.a.dot(u);
+                    let ub = tri.b.dot(u);
+                    let uc = tri.c.dot(u);
+                    if ua.min(ub).min(uc) > u_max || ua.max(ub).max(uc) < u_min {
+                        continue;
+                    }
+                    let va = tri.a.dot(v);
+                    let vb = tri.b.dot(v);
+                    let vc = tri.c.dot(v);
+                    if va.min(vb).min(vc) > v_max || va.max(vb).max(vc) < v_min {
                         continue;
                     }
                     let Some(n) = tri.normal() else {

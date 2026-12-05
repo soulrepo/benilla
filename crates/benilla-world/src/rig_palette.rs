@@ -451,6 +451,22 @@ impl RigPalettes {
         self.origin_mirror_generation += 1;
     }
 
+    /// Zero-allocation read of a slot's rig origin and contiguous 3×4 joint rows (`3 * len`
+    /// `[f32; 4]` rows, row-major affine per bone in rig-relative space).
+    pub fn slot_rows(&self, slot: u16, bones: usize) -> Option<(Vec3, &[[f32; 4]])> {
+        let s = slot as usize;
+        let len = (*self.slot_len.get(s)? as usize).min(bones);
+        if len == 0 {
+            return None;
+        }
+        let base = *self.table.get(s)? as usize;
+        let start = 3 * base;
+        let end = start + 3 * len;
+        let rows = self.rows.get(start..end)?;
+        let o = *self.origins.get(s)?;
+        Some((Vec3::new(o[0], o[1], o[2]), rows))
+    }
+
     /// The mouseover picker's read: the slot's world-space palette, origin added back.
     pub fn world_palette(&self, slot: u16, bones: usize) -> Option<Vec<Mat4>> {
         let o = *self.origins.get(slot as usize)?;

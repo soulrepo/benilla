@@ -132,7 +132,7 @@ pub(crate) struct Selection {
 /// This frame's character-model pick, by [`hover::update_hover`]. At most one slot is set: the
 /// reference makes one pick over all CGObjects and switches on type at the end (`0x480df0` →
 /// `0x7089c0`), and a corpse (`CGCorpse_C`) is not a unit, so it never answers as `target`.
-#[derive(Resource, Default, Clone, Copy)]
+#[derive(Resource, Default, Clone, Copy, PartialEq)]
 pub(crate) struct Hovered {
     /// The hovered unit or player, the selectable slot.
     pub(crate) target: Option<Entity>,
