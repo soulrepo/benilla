@@ -32,6 +32,22 @@ pub(super) fn fire_event_handler(lua: &Lua, id: u32, args: &[ScriptValue]) -> ml
 
 /// Fire a frame's `OnUpdate` with `arg1 = elapsed`.
 pub(super) fn fire_update_handler(lua: &Lua, id: u32, elapsed: f32) -> mlua::Result<()> {
+    if !super::host::holding(lua) && !super::handler_prof::armed() {
+        let outcome = super::origin::within(super::origin::Origin::Script, || {
+            super::stdlib::with_capture(|| {
+                lua.call_frame_update(
+                    REG_SCRIPTS,
+                    super::REG_WRAPPERS,
+                    super::stdlib::REG_ERRORFUNCTION,
+                    id,
+                    f64::from(elapsed),
+                )
+            })
+        })?;
+        if outcome != mlua::UpdateCall::NoWrapper {
+            return Ok(());
+        }
+    }
     fire(lua, id, "OnUpdate", vec![Value::Number(f64::from(elapsed))])
 }
 
@@ -137,14 +153,33 @@ pub(crate) fn invoke_with_globals(
     func: &Function,
     extra: Vec<Value>,
 ) -> mlua::Result<()> {
+    // A protected call; the globals are put back before its outcome returns.
+    let handler = super::stdlib::error_function(lua);
+    if extra.len() <= 3 {
+        let mut iter = extra.into_iter();
+        let mut buf: [(&str, Value); 4] = [
+            ("this", Value::Table(wrapper)),
+            ("arg1", Value::Nil),
+            ("arg2", Value::Nil),
+            ("arg3", Value::Nil),
+        ];
+        let mut len = 1usize;
+        while let Some(v) = iter.next() {
+            buf[len].1 = v;
+            len += 1;
+        }
+        return super::origin::within(super::origin::Origin::Script, || {
+            super::stdlib::with_capture(|| {
+                lua.call_with_globals(func, &buf[..len], handler.as_ref())
+            })
+        });
+    }
     let mut globals: Vec<(&str, Value)> = Vec::with_capacity(2 + extra.len());
     globals.push(("this", Value::Table(wrapper)));
     let names: Vec<Cow<'static, str>> = (1..=extra.len()).map(arg_name).collect();
     for (name, v) in names.iter().zip(extra) {
         globals.push((name.as_ref(), v));
     }
-    // A protected call; the globals are put back before its outcome returns.
-    let handler = super::stdlib::error_function(lua);
     super::origin::within(super::origin::Origin::Script, || {
         super::stdlib::with_capture(|| lua.call_with_globals(func, &globals, handler.as_ref()))
     })

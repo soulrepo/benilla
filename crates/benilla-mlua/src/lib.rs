@@ -72,28 +72,9 @@ pub(crate) struct Inner {
 const LENT: &str =
     "the Lua state's VM is lent out (`Lua::with_vm`); reach it through that reference";
 
-/// The host data, by type: callbacks read it on every call.
-type AppMap = HashMap<TypeId, Rc<dyn Any>, std::hash::BuildHasherDefault<TypeIdHasher>>;
-
-/// A `TypeId` is already a hash of its type, so the map takes its bits as they are.
-#[derive(Default)]
-struct TypeIdHasher(u64);
-
-impl std::hash::Hasher for TypeIdHasher {
-    fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.0 = self.0.rotate_left(8) ^ u64::from(b);
-        }
-    }
-
-    fn write_u64(&mut self, x: u64) {
-        self.0 ^= x;
-    }
-
-    fn finish(&self) -> u64 {
-        self.0
-    }
-}
+/// The host data, by type: callbacks read it on every call. Only a handful of types are ever
+/// registered (typically 2-3), so a linear `Vec` scan beats hashing `TypeId` on every call.
+type AppMap = Vec<(TypeId, Rc<dyn Any>)>;
 
 impl Drop for Inner {
     fn drop(&mut self) {
@@ -787,6 +768,60 @@ impl Lua {
         Ok(Some(Function(self.make_ref(g))))
     }
 
+    /// Fast-path [`Self::guard_receiver`] whose check only reads app data `T` and never touches the
+    /// Lua VM: skips the outer `in_callback` / `RUNNING` TLS swap and `Rc` clone on every valid
+    /// widget method call, entering `in_callback` only on an error or panic.
+    pub fn guard_receiver_with<T, C>(&self, f: &Function, check: C) -> Result<Option<Function>>
+    where
+        T: 'static,
+        C: Fn(&T, Receiver) -> Result<()> + 'static,
+    {
+        let (inner, name) = {
+            let vm = self.vm();
+            let V::Func(r) = f.0.get().unpack() else {
+                return Ok(None);
+            };
+            match vm.heap.func(r) {
+                benilla_lua::heap::FuncObj::Native {
+                    host: Some(host),
+                    name,
+                    ..
+                } => (host.clone(), *name),
+                _ => return Ok(None),
+            }
+        };
+        let tid = TypeId::of::<T>();
+        let host: HostFn = Rc::new(move |vm: &mut Vm, nargs: usize| {
+            let receiver = match vm.args(nargs).first().map(|v| v.unpack()) {
+                Some(V::Table(t)) => {
+                    match vm.heap.table(t).get(benilla_lua::Value::Num(0.0)).unpack() {
+                        V::Light(p) => Receiver::Object(p),
+                        _ => Receiver::NoObject,
+                    }
+                }
+                _ => Receiver::NotTable,
+            };
+            let lua = Lua::of_vm(vm);
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let app = lua.0.app.borrow();
+                let cell = app
+                    .iter()
+                    .find(|(id, _)| *id == tid)
+                    .and_then(|(_, any)| any.downcast_ref::<RefCell<T>>())
+                    .expect("app_data missing for guard_receiver_with");
+                let data = cell.borrow();
+                check(&data, receiver)
+            }));
+            match res {
+                Ok(Ok(())) => inner(vm, nargs),
+                Ok(Err(e)) => in_callback(&lua, vm, || Err(raise(&lua, nargs, e))),
+                Err(payload) => in_callback(&lua, vm, || Err(raise_panic(lua.vm(), payload))),
+            }
+        });
+        let g = self.vm().new_host(name, host);
+        Ok(Some(Function(self.make_ref(g))))
+    }
+
     /// Load a chunk. Unnamed, it is named after the Rust call site, as mlua names it.
     #[track_caller]
     pub fn load(&self, chunk: impl AsChunk) -> Chunk<'_> {
@@ -805,11 +840,15 @@ impl Lua {
     // ── host data ────────────────────────────────────────────────────────────────────────────
 
     pub fn set_app_data<T: 'static>(&self, data: T) -> Option<T> {
-        let old = self
-            .0
-            .app
-            .borrow_mut()
-            .insert(TypeId::of::<T>(), Rc::new(RefCell::new(data)));
+        let tid = TypeId::of::<T>();
+        let boxed: Rc<dyn Any> = Rc::new(RefCell::new(data));
+        let mut app = self.0.app.borrow_mut();
+        let old = if let Some((_, slot)) = app.iter_mut().find(|(id, _)| *id == tid) {
+            Some(std::mem::replace(slot, boxed))
+        } else {
+            app.push((tid, boxed));
+            None
+        };
         old.and_then(|o| {
             Rc::try_unwrap(o.downcast::<RefCell<T>>().ok()?)
                 .ok()
@@ -818,8 +857,9 @@ impl Lua {
     }
 
     fn app_cell<T: 'static>(&self) -> Option<Rc<RefCell<T>>> {
+        let tid = TypeId::of::<T>();
         let app = self.0.app.borrow();
-        let any = app.get(&TypeId::of::<T>())?.clone();
+        let any = app.iter().find(|(id, _)| *id == tid)?.1.clone();
         any.downcast::<RefCell<T>>().ok()
     }
 
@@ -840,7 +880,10 @@ impl Lua {
     }
 
     pub fn remove_app_data<T: 'static>(&self) -> Option<T> {
-        let old = self.0.app.borrow_mut().remove(&TypeId::of::<T>())?;
+        let tid = TypeId::of::<T>();
+        let mut app = self.0.app.borrow_mut();
+        let pos = app.iter().position(|(id, _)| *id == tid)?;
+        let (_, old) = app.swap_remove(pos);
         Rc::try_unwrap(old.downcast::<RefCell<T>>().ok()?)
             .ok()
             .map(RefCell::into_inner)
@@ -1040,12 +1083,75 @@ impl Lua {
     ) -> Result<()> {
         let f = self.unref(&func.0);
         let h = handler.map(|h| self.unref(&h.0));
-        let sets: Vec<(benilla_lua::value::StrRef, benilla_lua::Value)> = globals
-            .iter()
-            .map(|(name, v)| (self.vm().heap.intern(name.as_bytes()), self.unwrap(v)))
-            .collect();
-        self.vm()
-            .call_with_globals(f, &sets, h)
+        if globals.len() <= 8 {
+            let mut buf = [
+                (
+                    benilla_lua::value::StrRef { id: 0, hash: 0 },
+                    benilla_lua::Value::Nil,
+                );
+                8
+            ];
+            for (slot, (name, v)) in buf.iter_mut().zip(globals) {
+                let val = self.unwrap(v);
+                let key = self.vm().heap.intern(name.as_bytes());
+                *slot = (key, val);
+            }
+            self.vm()
+                .call_with_globals(f, &buf[..globals.len()], h)
+                .map_err(|e| self.error_from(e))
+        } else {
+            let sets: Vec<(benilla_lua::value::StrRef, benilla_lua::Value)> = globals
+                .iter()
+                .map(|(name, v)| (self.vm().heap.intern(name.as_bytes()), self.unwrap(v)))
+                .collect();
+            self.vm()
+                .call_with_globals(f, &sets, h)
+                .map_err(|e| self.error_from(e))
+        }
+    }
+
+    /// Zero-allocation fast path for firing a frame's `OnUpdate` handler: resolves
+    /// `registry[scripts_key][id]["OnUpdate"]`, `registry[wrappers_key][id]`, and
+    /// `registry[error_fn_key]` directly on the VM with no `RefH` roots or heap allocations.
+    pub fn call_frame_update(
+        &self,
+        scripts_key: &str,
+        wrappers_key: &str,
+        error_fn_key: &str,
+        id: u32,
+        elapsed: f64,
+    ) -> Result<UpdateCall> {
+        let vm = self.vm();
+        let reg = vm.registry;
+        let scripts_k = vm.str(scripts_key.as_bytes());
+        let Some(scripts_t) = vm.heap.table(reg).get(scripts_k).as_table() else {
+            return Ok(UpdateCall::NoHandler);
+        };
+        let id_k = benilla_lua::Value::Num(f64::from(id));
+        let Some(per_t) = vm.heap.table(scripts_t).get(id_k).as_table() else {
+            return Ok(UpdateCall::NoHandler);
+        };
+        let on_update_k = vm.str(b"OnUpdate");
+        let func = vm.heap.table(per_t).get(on_update_k);
+        if !matches!(func.unpack(), V::Func(_)) {
+            return Ok(UpdateCall::NoHandler);
+        }
+        let wrappers_k = vm.str(wrappers_key.as_bytes());
+        let wrapper = match vm.heap.table(reg).get(wrappers_k).as_table() {
+            Some(wt) => vm.heap.table(wt).get(id_k),
+            None => benilla_lua::Value::Nil,
+        };
+        if !matches!(wrapper.unpack(), V::Table(_)) {
+            return Ok(UpdateCall::NoWrapper);
+        }
+        let err_k = vm.str(error_fn_key.as_bytes());
+        let err_v = vm.heap.table(reg).get(err_k);
+        let handler = matches!(err_v.unpack(), V::Func(_)).then_some(err_v);
+        let this_k = vm.heap.intern(b"this");
+        let arg1_k = vm.heap.intern(b"arg1");
+        let sets = [(this_k, wrapper), (arg1_k, benilla_lua::Value::Num(elapsed))];
+        vm.call_with_globals(func, &sets, handler)
+            .map(|()| UpdateCall::Called)
             .map_err(|e| self.error_from(e))
     }
 
@@ -1159,6 +1265,17 @@ pub struct Thread(());
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct LightUserData(pub *mut c_void);
+
+/// Outcome of [`Lua::call_frame_update`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UpdateCall {
+    /// No `OnUpdate` function is registered for this frame id.
+    NoHandler,
+    /// A handler exists, but the frame wrapper table is not yet in the wrapper registry.
+    NoWrapper,
+    /// The handler ran.
+    Called,
+}
 
 /// A method's argument 1 as the 1.12 member prologue reads it ([`Lua::guard_receiver`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

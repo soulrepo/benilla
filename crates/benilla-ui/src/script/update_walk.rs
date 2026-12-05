@@ -161,11 +161,20 @@ impl UiScript {
                             .get(&h)
                             .is_some_and(|s| s.contains("OnUpdate"));
                     // The plate's override runs first and tail-calls the script (`0x7cb950`).
-                    if here {
+                    if here && !sc.plates.is_empty() {
                         super::nameplate::update(&mut model, h, elapsed);
+                    }
+                    // Fast path: a StatusBar with no `OnUpdate` runs inline under this borrow and
+                    // cannot fire Lua or link/unlink frames, avoiding two extra `model_mut()` locks.
+                    if !on_update && kind_update == Some(KindUpdate::StatusBar) {
+                        statusbar::update(&mut model, h);
+                        continue;
                     }
                     (on_update.then(|| model.frame_id(h)), kind_update)
                 };
+                if on_update.is_none() && kind_update.is_none() {
+                    continue;
+                }
                 if let Some(id) = on_update {
                     if let Err(e) = event::fire_update_handler(&self.lua, id, elapsed) {
                         self.push_error(e);

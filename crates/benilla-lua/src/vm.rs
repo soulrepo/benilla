@@ -747,26 +747,40 @@ impl Vm {
         let base = self.top;
         let n = globals.len();
         let g = Value::Table(self.globals);
+        let no_meta = self.heap.table(self.globals).meta.is_none();
         for &(k, _) in globals {
             self.push(Value::Str(k));
         }
-        let read = self.protected(|vm| {
+        let set = if no_meta {
+            // Fast path: `_G` has no metatable, so reading and setting string keys on it cannot
+            // raise or invoke metamethods — skip both `self.protected` (`catch_unwind`) wrappers.
             for &(k, _) in globals {
-                let old = vm.index(g, Value::Str(k), None)?;
-                vm.push(old);
+                let old = self.heap.table(self.globals).get(Value::Str(k));
+                self.push(old);
             }
-            Ok(())
-        });
-        if let Err(e) = read {
-            self.top = base;
-            return Err(e);
-        }
-        let set = self.protected(|vm| {
             for &(k, v) in globals {
-                vm.setindex(g, Value::Str(k), v, None)?;
+                let _ = self.heap.table_mut(self.globals).set(Value::Str(k), v);
             }
             Ok(())
-        });
+        } else {
+            let read = self.protected(|vm| {
+                for &(k, _) in globals {
+                    let old = vm.index(g, Value::Str(k), None)?;
+                    vm.push(old);
+                }
+                Ok(())
+            });
+            if let Err(e) = read {
+                self.top = base;
+                return Err(e);
+            }
+            self.protected(|vm| {
+                for &(k, v) in globals {
+                    vm.setindex(g, Value::Str(k), v, None)?;
+                }
+                Ok(())
+            })
+        };
         let called = set.and_then(|()| {
             let func_idx = self.top;
             self.push(f);
@@ -776,15 +790,24 @@ impl Vm {
             }
         });
         let mut restored = Ok(());
-        for (i, &(k, _)) in globals.iter().enumerate() {
-            let old = self.stack[base + n + i];
-            if self.abort.is_some() {
-                // An abort raises again in any Lua `__newindex`: put the value back raw.
+        let raw_restore =
+            self.abort.is_some() || self.heap.table(self.globals).meta.is_none();
+        if raw_restore {
+            for (i, &(k, _)) in globals.iter().enumerate() {
+                let old = self.stack[base + n + i];
                 let _ = self.heap.table_mut(self.globals).set(Value::Str(k), old);
-                continue;
             }
-            let r = self.protected(|vm| vm.setindex(g, Value::Str(k), old, None));
-            restored = restored.and(r);
+        } else {
+            for (i, &(k, _)) in globals.iter().enumerate() {
+                let old = self.stack[base + n + i];
+                if self.abort.is_some() {
+                    // An abort raises again in any Lua `__newindex`: put the value back raw.
+                    let _ = self.heap.table_mut(self.globals).set(Value::Str(k), old);
+                    continue;
+                }
+                let r = self.protected(|vm| vm.setindex(g, Value::Str(k), old, None));
+                restored = restored.and(r);
+            }
         }
         self.top = base;
         called.and(restored)
