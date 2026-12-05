@@ -137,10 +137,8 @@ pub struct SharedLightBuffer(pub Buffer);
 /// Registers the light pack, the probe publish, their extracts and the render-world uploads.
 pub(super) fn register(app: &mut App) {
     app.init_resource::<WowLightData>()
-        .init_resource::<super::prop_probes::PropProbeExtract>()
         .add_plugins(ExtractResourcePlugin::<WowLightData>::default())
         .add_plugins(ExtractResourcePlugin::<SharedLightBuffer>::default())
-        .add_plugins(ExtractResourcePlugin::<super::prop_probes::PropProbeExtract>::default())
         // After transform propagation: a carried light (a torch in a hand) is a child of a moving
         // joint, so its `GlobalTransform` is this frame's only once `Propagate` has run.
         .add_systems(
@@ -149,15 +147,21 @@ pub(super) fn register(app: &mut App) {
                 .after(bevy::transform::TransformSystems::Propagate)
                 .after(super::update_time_lighting),
         )
-        // After the spawners (PostUpdate): publish the probe table for extraction on change.
+        // After the spawners (PostUpdate): snapshot the probe table's dirty span for extraction.
         .add_systems(PostUpdate, super::prop_probes::publish_prop_probes);
     // A headless build (no GPU, `backends: None`), as the schedule tests use, has no render app.
     if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
-        render_app.add_systems(
-            Render,
-            (upload_light, super::prop_probes::upload_prop_probes)
-                .in_set(RenderSystems::PrepareResources),
-        );
+        render_app
+            .init_resource::<super::prop_probes::PropProbeExtract>()
+            .add_systems(
+                bevy::render::ExtractSchedule,
+                super::prop_probes::extract_prop_probes,
+            )
+            .add_systems(
+                Render,
+                (upload_light, super::prop_probes::upload_prop_probes)
+                    .in_set(RenderSystems::PrepareResources),
+            );
     }
 }
 

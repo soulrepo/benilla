@@ -665,9 +665,15 @@ impl StaticGx {
         self.cells.clear();
         self.wmos.clear();
         self.props.clear();
-        self.world.cells.clear();
-        self.world.wmos.clear();
-        self.world.props.clear();
+        if !self.world.cells.is_empty() {
+            std::sync::Arc::make_mut(&mut self.world.cells).clear();
+        }
+        if !self.world.wmos.is_empty() {
+            std::sync::Arc::make_mut(&mut self.world.wmos).clear();
+        }
+        if !self.world.props.is_empty() {
+            std::sync::Arc::make_mut(&mut self.world.props).clear();
+        }
         self.world.visible.clear();
         self.world.visible_wmos.clear();
         // The census counts this world only; carried across a map change it reads as a leak.

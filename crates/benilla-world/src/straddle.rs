@@ -14,15 +14,12 @@
 //! their body's word. Slot-0 content (map doodads, unskinned models) keeps one list per model by a
 //! sign test at its origin; its only translucent moments are the distance-fade ring's small props.
 
-use std::sync::Arc;
-
 use bevy::camera::primitives::Aabb;
 use bevy::camera::visibility::{NoFrustumCulling, RenderLayers};
 use bevy::mesh::MeshTag;
 use bevy::prelude::*;
-use bevy::render::extract_resource::{ExtractResource, ExtractResourcePlugin};
 use bevy::render::renderer::RenderQueue;
-use bevy::render::{Render, RenderApp, RenderSystems};
+use bevy::render::{Extract, ExtractSchedule, Render, RenderApp, RenderSystems};
 
 use benilla_assets::materials::WowModelMaterial;
 
@@ -55,18 +52,28 @@ pub(crate) fn region_bytes() -> u64 {
     MAX_RIG_SLOTS as u64 * SLOT_BYTES
 }
 
-/// The clip table by `MeshTag` rig slot; generation-stamped, so a dry world uploads nothing.
-#[derive(Resource, Clone, ExtractResource)]
+/// The clip table by `MeshTag` rig slot; mutated in place and incrementally copied into the render
+/// world during `ExtractSchedule`, so a dry world uploads nothing and a straddling unit never
+/// triggers a 16 KB copy-on-write clone.
+#[derive(Resource)]
 pub struct WaterClips {
-    slots: Arc<Vec<ClipWord>>,
+    slots: Vec<ClipWord>,
     generation: u64,
+    dirty: Option<(usize, usize)>,
+    prev_staged_gen: u64,
+    staged_gen: u64,
+    staged_dirty: Option<(usize, usize)>,
 }
 
 impl Default for WaterClips {
     fn default() -> Self {
         Self {
-            slots: Arc::new(vec![NO_CLIP; MAX_RIG_SLOTS]),
+            slots: vec![NO_CLIP; MAX_RIG_SLOTS],
             generation: 0,
+            dirty: None,
+            prev_staged_gen: 0,
+            staged_gen: 0,
+            staged_dirty: None,
         }
     }
 }
@@ -78,7 +85,11 @@ impl WaterClips {
         if i == 0 || i >= MAX_RIG_SLOTS || self.slots[i] == word {
             return;
         }
-        Arc::make_mut(&mut self.slots)[i] = word;
+        self.slots[i] = word;
+        self.dirty = Some(match self.dirty {
+            Some((lo, hi)) => (lo.min(i), hi.max(i + 1)),
+            None => (i, i + 1),
+        });
         self.generation += 1;
     }
 
@@ -410,31 +421,87 @@ fn trace(what: &str, part: Entity) {
     benilla_assets::trace::line("fx", &format!("straddle-twin {what} part={part}"));
 }
 
-/// Render world: write the whole region to the shared buffer on a change; studio buffers stay zero.
+/// Main world (`PostUpdate`): snapshot this frame's dirty span for extraction.
+fn publish_water_clips(mut clips: ResMut<WaterClips>) {
+    if clips.generation != clips.staged_gen {
+        clips.prev_staged_gen = clips.staged_gen;
+        clips.staged_gen = clips.generation;
+        clips.staged_dirty = clips.dirty.take();
+    }
+}
+
+/// Render-world staging buffer for [`WaterClips`].
+#[derive(Resource)]
+struct RenderWaterClips {
+    slots: Vec<ClipWord>,
+    lo: usize,
+    generation: u64,
+    uploaded_gen: Option<u64>,
+}
+
+impl Default for RenderWaterClips {
+    fn default() -> Self {
+        Self {
+            slots: Vec::new(),
+            lo: 0,
+            generation: 0,
+            uploaded_gen: Some(0),
+        }
+    }
+}
+
+/// Render world (`ExtractSchedule`): copy only the dirty clip span from the main world.
+fn extract_water_clips(
+    src: Extract<Option<Res<WaterClips>>>,
+    mut dst: ResMut<RenderWaterClips>,
+) {
+    let Some(src) = src.as_deref() else {
+        return;
+    };
+    if dst.uploaded_gen == Some(src.generation) {
+        return;
+    }
+    let (lo, hi) = match src.staged_dirty {
+        Some((lo, hi))
+            if src.staged_gen == src.generation
+                && src.dirty.is_none()
+                && dst.uploaded_gen == Some(src.prev_staged_gen) =>
+        {
+            (lo.min(MAX_RIG_SLOTS), hi.min(MAX_RIG_SLOTS))
+        }
+        _ => (0, MAX_RIG_SLOTS),
+    };
+    dst.slots.clear();
+    dst.slots.extend_from_slice(&src.slots[lo..hi]);
+    dst.lo = lo;
+    dst.generation = src.generation;
+}
+
+/// Render world: write the dirty clip span to the shared buffer on a change; studio buffers stay zero.
 fn upload_water_clips(
     queue: Res<RenderQueue>,
     shared: Option<Res<crate::lighting::SharedLightBuffer>>,
-    clips: Option<Res<WaterClips>>,
-    mut last: Local<Option<u64>>,
+    mut clips: ResMut<RenderWaterClips>,
 ) {
-    let (Some(shared), Some(clips)) = (shared, clips) else {
+    let Some(shared) = shared else {
         return;
     };
-    if *last == Some(clips.generation) {
+    if clips.uploaded_gen == Some(clips.generation) {
         return;
     }
-    *last = Some(clips.generation);
-    queue.write_buffer(
-        &shared.0,
-        region_offset(),
-        bytemuck::cast_slice(clips.slots.as_slice()),
-    );
+    clips.uploaded_gen = Some(clips.generation);
+    if !clips.slots.is_empty() {
+        queue.write_buffer(
+            &shared.0,
+            region_offset() + (clips.lo as u64) * SLOT_BYTES,
+            bytemuck::cast_slice(&clips.slots),
+        );
+    }
 }
 
 /// The straddle split's registration.
 pub fn plugin(app: &mut App) {
     app.init_resource::<WaterClips>()
-        .add_plugins(ExtractResourcePlugin::<WaterClips>::default())
         .add_systems(
             Update,
             band_instances
@@ -443,13 +510,19 @@ pub fn plugin(app: &mut App) {
         )
         .add_systems(
             PostUpdate,
-            sync_straddle_twins.after(crate::zfill::sync_zfill_twins),
+            (
+                sync_straddle_twins.after(crate::zfill::sync_zfill_twins),
+                publish_water_clips,
+            ),
         );
     if let Some(render) = app.get_sub_app_mut(RenderApp) {
-        render.add_systems(
-            Render,
-            upload_water_clips.in_set(RenderSystems::PrepareResources),
-        );
+        render
+            .init_resource::<RenderWaterClips>()
+            .add_systems(ExtractSchedule, extract_water_clips)
+            .add_systems(
+                Render,
+                upload_water_clips.in_set(RenderSystems::PrepareResources),
+            );
     }
 }
 

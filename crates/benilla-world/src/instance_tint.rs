@@ -16,12 +16,10 @@
 //! is `0xff000000`. The tint applies on change with no easing (`unit+0xd04` into `0x710cf0`),
 //! unlike the alpha's 1000 ms ramp (`0x614f80`).
 
-use std::sync::Arc;
-
 use bevy::prelude::*;
 use bevy::render::extract_resource::{ExtractResource, ExtractResourcePlugin};
 use bevy::render::renderer::RenderQueue;
-use bevy::render::{Render, RenderApp, RenderSystems};
+use bevy::render::{Extract, ExtractSchedule, Render, RenderApp, RenderSystems};
 
 use crate::mesh_tag::MAX_RIG_SLOTS;
 
@@ -59,19 +57,28 @@ pub struct InstanceTintMirrors(
     pub std::collections::HashMap<&'static str, bevy::render::render_resource::Buffer>,
 );
 
-/// The per-slot tint table, indexed by the `MeshTag` rig slot; `Arc`-shared for a cheap extract
-/// and generation-stamped so an untinted world uploads nothing.
-#[derive(Resource, Clone, ExtractResource)]
+/// The per-slot tint table, indexed by the `MeshTag` rig slot; mutated in place and incrementally
+/// copied into the render world during `ExtractSchedule` so an untinted world uploads nothing and
+/// a tinted unit never triggers an 8 KB copy-on-write clone.
+#[derive(Resource)]
 pub struct InstanceTints {
-    slots: Arc<Vec<u32>>,
+    slots: Vec<u32>,
     generation: u64,
+    dirty: Option<(usize, usize)>,
+    prev_staged_gen: u64,
+    staged_gen: u64,
+    staged_dirty: Option<(usize, usize)>,
 }
 
 impl Default for InstanceTints {
     fn default() -> Self {
         Self {
-            slots: Arc::new(vec![IDENTITY; MAX_RIG_SLOTS]),
+            slots: vec![IDENTITY; MAX_RIG_SLOTS],
             generation: 0,
+            dirty: None,
+            prev_staged_gen: 0,
+            staged_gen: 0,
+            staged_dirty: None,
         }
     }
 }
@@ -84,7 +91,11 @@ impl InstanceTints {
         if i == 0 || i >= MAX_RIG_SLOTS || self.slots[i] == word {
             return;
         }
-        Arc::make_mut(&mut self.slots)[i] = word;
+        self.slots[i] = word;
+        self.dirty = Some(match self.dirty {
+            Some((lo, hi)) => (lo.min(i), hi.max(i + 1)),
+            None => (i, i + 1),
+        });
         self.generation += 1;
     }
 
@@ -101,40 +112,126 @@ impl InstanceTints {
     }
 }
 
-/// Render world (`PrepareResources`): writes the whole 8 KB region when the generation changed.
+/// Main world (`PostUpdate`): snapshot this frame's dirty span for extraction.
+fn publish_instance_tints(mut tints: ResMut<InstanceTints>) {
+    if tints.generation != tints.staged_gen {
+        tints.prev_staged_gen = tints.staged_gen;
+        tints.staged_gen = tints.generation;
+        tints.staged_dirty = tints.dirty.take();
+    }
+}
+
+/// Render-world mirror of [`InstanceTints`]: retains the full backing array so a newly-registered
+/// mirror buffer can be filled whole while steady-state frames copy and upload only the dirty span.
+#[derive(Resource)]
+struct RenderInstanceTints {
+    slots: Vec<u32>,
+    generation: u64,
+    pending_span: Option<(usize, usize)>,
+    uploaded_gen: Option<u64>,
+    uploaded_mirrors: usize,
+    uploaded_shared: bool,
+}
+
+impl Default for RenderInstanceTints {
+    fn default() -> Self {
+        Self {
+            slots: vec![IDENTITY; MAX_RIG_SLOTS],
+            generation: 0,
+            pending_span: None,
+            uploaded_gen: Some(0),
+            uploaded_mirrors: 0,
+            uploaded_shared: false,
+        }
+    }
+}
+
+/// Render world (`ExtractSchedule`): copy only the dirty tint slots from the main world.
+fn extract_instance_tints(
+    src: Extract<Option<Res<InstanceTints>>>,
+    mut dst: ResMut<RenderInstanceTints>,
+) {
+    let Some(src) = src.as_deref() else {
+        return;
+    };
+    if dst.uploaded_gen == Some(src.generation) {
+        return;
+    }
+    let (lo, hi) = match src.staged_dirty {
+        Some((lo, hi))
+            if src.staged_gen == src.generation
+                && src.dirty.is_none()
+                && dst.uploaded_gen == Some(src.prev_staged_gen) =>
+        {
+            (lo.min(MAX_RIG_SLOTS), hi.min(MAX_RIG_SLOTS))
+        }
+        _ => (0, MAX_RIG_SLOTS),
+    };
+    if lo < hi {
+        dst.slots[lo..hi].copy_from_slice(&src.slots[lo..hi]);
+        dst.pending_span = Some(match dst.pending_span {
+            Some((plo, phi)) => (plo.min(lo), phi.max(hi)),
+            None => (lo, hi),
+        });
+    }
+    dst.generation = src.generation;
+}
+
+/// Render world (`PrepareResources`): writes the dirty span (or the whole 8 KB region when a new
+/// mirror buffer appears) to every carrying buffer.
 fn upload_instance_tints(
     queue: Res<RenderQueue>,
     shared: Option<Res<crate::lighting::SharedLightBuffer>>,
     mirrors: Option<Res<InstanceTintMirrors>>,
-    tints: Option<Res<InstanceTints>>,
-    mut last: Local<Option<u64>>,
+    mut tints: ResMut<RenderInstanceTints>,
 ) {
-    let Some(tints) = tints else { return };
-    // The mirror count is in the gate, so a mirror registered after the last write still fills.
-    let mirrors = mirrors
-        .map(|m| m.0.values().cloned().collect::<Vec<_>>())
-        .unwrap_or_default();
-    let gate = tints.generation ^ ((mirrors.len() as u64) << 40);
-    if *last == Some(gate) {
+    let mirror_count = mirrors.as_ref().map_or(0, |m| m.0.len());
+    let has_shared = shared.is_some();
+    if !has_shared && mirror_count == 0 {
         return;
     }
-    *last = Some(gate);
-    let words = bytemuck::cast_slice(tints.slots.as_slice());
-    for buffer in shared.iter().map(|s| &s.0).chain(mirrors.iter()) {
-        queue.write_buffer(buffer, region_offset(), words);
+    let targets_changed =
+        tints.uploaded_mirrors != mirror_count || tints.uploaded_shared != has_shared;
+    if tints.uploaded_gen == Some(tints.generation) && !targets_changed {
+        return;
+    }
+    let span = if targets_changed || tints.uploaded_gen.is_none() {
+        Some((0, MAX_RIG_SLOTS))
+    } else {
+        tints.pending_span
+    };
+    tints.uploaded_gen = Some(tints.generation);
+    tints.uploaded_mirrors = mirror_count;
+    tints.uploaded_shared = has_shared;
+    tints.pending_span = None;
+    let Some((lo, hi)) = span.filter(|&(lo, hi)| lo < hi) else {
+        return;
+    };
+    let offset = region_offset() + (lo as u64) * SLOT_BYTES;
+    let words = bytemuck::cast_slice(&tints.slots[lo..hi]);
+    if let Some(shared) = shared.as_deref() {
+        queue.write_buffer(&shared.0, offset, words);
+    }
+    if let Some(mirrors) = mirrors.as_deref() {
+        for buffer in mirrors.0.values() {
+            queue.write_buffer(buffer, offset, words);
+        }
     }
 }
 
 pub fn plugin(app: &mut App) {
     app.init_resource::<InstanceTints>()
         .init_resource::<InstanceTintMirrors>()
-        .add_plugins(ExtractResourcePlugin::<InstanceTints>::default())
-        .add_plugins(ExtractResourcePlugin::<InstanceTintMirrors>::default());
+        .add_plugins(ExtractResourcePlugin::<InstanceTintMirrors>::default())
+        .add_systems(PostUpdate, publish_instance_tints);
     if let Some(render) = app.get_sub_app_mut(RenderApp) {
-        render.add_systems(
-            Render,
-            upload_instance_tints.in_set(RenderSystems::PrepareResources),
-        );
+        render
+            .init_resource::<RenderInstanceTints>()
+            .add_systems(ExtractSchedule, extract_instance_tints)
+            .add_systems(
+                Render,
+                upload_instance_tints.in_set(RenderSystems::PrepareResources),
+            );
     }
 }
 

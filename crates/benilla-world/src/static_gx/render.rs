@@ -105,16 +105,17 @@ pub(crate) struct GxSel {
     pub fog: Vec<bool>,
 }
 
-/// The published half the render world clones each frame. Regions sit behind `Arc`, so the clones
-/// are refcount bumps and the kill scan, the one writer, copies a region on write.
+/// The published half the render world clones each frame. Both the maps and their regions sit
+/// behind `Arc`, so camera-driven `visible` updates clone three pointer bumps instead of three
+/// `HashMap`s, and `publish_gx_world` checks map identity in O(1).
 #[derive(Clone, Default, Resource, ExtractResource)]
 pub(crate) struct GxWorld {
-    pub cells: HashMap<(i32, i32), std::sync::Arc<GxCellDraw>>,
+    pub cells: std::sync::Arc<HashMap<(i32, i32), std::sync::Arc<GxCellDraw>>>,
     /// This frame's doodad-phase draw list, near-first across cells and prop regions.
     pub visible: Vec<GxDoodadVis>,
-    pub wmos: HashMap<Entity, std::sync::Arc<GxCellDraw>>,
+    pub wmos: std::sync::Arc<HashMap<Entity, std::sync::Arc<GxCellDraw>>>,
     /// The prop regions, keyed like `wmos` but apart, so a prop arrival never re-bakes a building.
-    pub props: HashMap<Entity, std::sync::Arc<GxCellDraw>>,
+    pub props: std::sync::Arc<HashMap<Entity, std::sync::Arc<GxCellDraw>>>,
     /// This frame's per-group admission per WMO region; the node draws only admitted runs.
     pub visible_wmos: Vec<(Entity, GxSel)>,
 }
@@ -805,28 +806,21 @@ pub(super) fn build(app: &mut App) {
 /// Copy the collector's published half into the extractable resource.
 pub(super) fn publish_gx_world(gx: Res<super::StaticGx>, mut out: ResMut<GxWorld>) {
     let _t = super::gx_perf_guard(2);
-    // Write only what changed: a write through `ResMut` marks the resource changed, which costs a
-    // full clone at extract. The maps hold `Arc`s, so identity is pointer identity.
-    fn same_arcs<K: std::hash::Hash + Eq>(
-        a: &HashMap<K, std::sync::Arc<GxCellDraw>>,
-        b: &HashMap<K, std::sync::Arc<GxCellDraw>>,
-    ) -> bool {
-        a.len() == b.len()
-            && a.iter()
-                .all(|(k, v)| b.get(k).is_some_and(|w| std::sync::Arc::ptr_eq(v, w)))
-    }
+    // Write only what changed: a write through `ResMut` marks the resource changed, which triggers
+    // extraction. Maps are `Arc`-wrapped, so identity is an O(1) pointer check and map extraction
+    // is a refcount bump even when `visible`/`visible_wmos` change.
     let w = &gx.world;
-    if !same_arcs(&out.cells, &w.cells) {
-        out.cells.clone_from(&w.cells);
+    if !std::sync::Arc::ptr_eq(&out.cells, &w.cells) {
+        out.cells = std::sync::Arc::clone(&w.cells);
     }
     if out.visible != w.visible {
         out.visible.clone_from(&w.visible);
     }
-    if !same_arcs(&out.wmos, &w.wmos) {
-        out.wmos.clone_from(&w.wmos);
+    if !std::sync::Arc::ptr_eq(&out.wmos, &w.wmos) {
+        out.wmos = std::sync::Arc::clone(&w.wmos);
     }
-    if !same_arcs(&out.props, &w.props) {
-        out.props.clone_from(&w.props);
+    if !std::sync::Arc::ptr_eq(&out.props, &w.props) {
+        out.props = std::sync::Arc::clone(&w.props);
     }
     if out.visible_wmos != w.visible_wmos {
         out.visible_wmos.clone_from(&w.visible_wmos);

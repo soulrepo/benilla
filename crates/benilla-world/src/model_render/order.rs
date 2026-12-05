@@ -185,19 +185,31 @@ fn depth_fill(
     true
 }
 
-/// Link every new M2 batch entity to its instance.
+/// Link every transparent M2 batch entity to its instance, and unlink batches that swap back to
+/// opaque/cutout (e.g. after a spawn or distance fade ends), so opaque creature/doodad/WMO parts
+/// never pay for `M2SortLink` extraction or per-frame `refresh_m2_links` updates.
 #[allow(clippy::type_complexity)] // one system's full input set
 pub(crate) fn link_m2_batches(
     mut commands: Commands,
+    materials: Option<Res<Assets<WowModelMaterial>>>,
     fresh: Query<
         (
             Entity,
             &GlobalTransform,
+            &MeshMaterial3d<WowModelMaterial>,
+            Option<&super::ModelPart>,
             Option<&crate::zfill::ZfillTwinOf>,
             Option<&crate::billboard::BillboardCard>,
             Option<&crate::interact::PickMesh>,
         ),
-        (With<MeshMaterial3d<WowModelMaterial>>, Without<M2SortLink>),
+        (
+            Without<M2SortLink>,
+            Changed<MeshMaterial3d<WowModelMaterial>>,
+        ),
+    >,
+    swapped: Query<
+        (Entity, &MeshMaterial3d<WowModelMaterial>),
+        (With<M2SortLink>, Changed<MeshMaterial3d<WowModelMaterial>>),
     >,
     picks: Query<&crate::interact::PickMesh>,
     cards: Query<&crate::billboard::BillboardCard>,
@@ -207,7 +219,28 @@ pub(crate) fn link_m2_batches(
     off: Query<(), With<NoDepthFill>>,
     globals: Query<&GlobalTransform>,
 ) {
-    for (entity, g, twin, card, pick) in &fresh {
+    let is_opaque = |mat: &MeshMaterial3d<WowModelMaterial>| -> bool {
+        materials.as_deref().is_some_and(|mats| {
+            super::lazy::with_material(mats, mat.id(), |m| {
+                matches!(m.base.alpha_mode, AlphaMode::Opaque | AlphaMode::Mask(_))
+            }) == Some(true)
+        })
+    };
+    for (entity, mat) in &swapped {
+        if is_opaque(mat) {
+            commands.entity(entity).remove::<M2SortLink>();
+        }
+    }
+    for (entity, g, mat, part, twin, card, pick) in &fresh {
+        // WMO batches never carry M2 `BatchOrder` and never participate in `order_m2_transparents`.
+        if part.is_some_and(|p| p.kind == super::ModelKind::Wmo) {
+            continue;
+        }
+        // Only transparent materials enter `Transparent3d`; if this batch later swaps to a blend
+        // fade twin, `Changed<MeshMaterial3d<WowModelMaterial>>` fires and links it that frame.
+        if twin.is_none() && is_opaque(mat) {
+            continue;
+        }
         // A twin draws its part's mesh in its part's frame.
         let (source, card) = match twin {
             Some(t) => (t.part(), cards.get(t.part()).ok()),
