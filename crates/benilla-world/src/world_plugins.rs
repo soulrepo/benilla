@@ -159,6 +159,14 @@ impl Plugin for WorldFoundation {
                 ..Default::default()
             });
         }
+        // Narrow phase and solver are disabled, so no spatial queries run during the physics step:
+        // optimize the collider tree in place on the main thread without cloning subtrees or
+        // spawning/blocking async tasks 64 times/second.
+        app.insert_resource(ColliderTreeOptimization {
+            optimize_in_place: true,
+            use_async_tasks: false,
+            ..Default::default()
+        });
         // `WOW_PHYS_HZ=<hz>`: the fixed loop's rate, a measurement lever and never a setting (at
         // 8 Hz streamed colliders reach the spatial trees up to 125 ms late).
         if let Some(hz) = std::env::var("WOW_PHYS_HZ")
