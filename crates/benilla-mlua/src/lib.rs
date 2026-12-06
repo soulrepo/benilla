@@ -426,13 +426,45 @@ impl Lua {
         });
         let vm = lua.vm();
         vm.host = Some(host);
+        vm.host_ptr = Rc::as_ptr(&lua.0) as *const ();
         vm.reentry = Some(reentry);
         lua
     }
 
+    /// Raw pointer to the state a host closure runs in without bumping the `Rc` count or
+    /// downcasting through `dyn Any`. Valid as long as `vm.host`'s `Rc` stays live (guaranteed for
+    /// the duration of a host callback invoked through `Lua`).
+    #[inline]
+    fn inner_ptr_of_vm(vm: &Vm) -> *const Inner {
+        let ptr = vm.host_ptr as *const Inner;
+        if !ptr.is_null() && vm.host.as_ref().is_some_and(|w| w.strong_count() > 0) {
+            return ptr;
+        }
+        panic!("a VM called back after its Lua state was dropped");
+    }
+
+    /// Borrow the state a host closure runs in without bumping the `Rc` count or downcasting
+    /// through `dyn Any`.
+    #[inline]
+    fn inner_of_vm(vm: &Vm) -> &Inner {
+        // SAFETY: `inner_ptr_of_vm` verified `ptr` came from `Rc::as_ptr(&lua.0)` and
+        // `strong_count > 0`.
+        unsafe { &*Self::inner_ptr_of_vm(vm) }
+    }
+
     /// The state a host closure runs in: the one the VM it was handed belongs to, so a forked
     /// VM's closures reach the fork.
+    #[inline]
     fn of_vm(vm: &Vm) -> Lua {
+        let ptr = vm.host_ptr as *const Inner;
+        if !ptr.is_null() && vm.host.as_ref().is_some_and(|w| w.strong_count() > 0) {
+            // SAFETY: `ptr` was stored from `Rc::as_ptr(&lua.0)` in `Lua::over` and `strong_count`
+            // is positive; incrementing strong count creates a valid `Rc<Inner>`.
+            unsafe {
+                Rc::increment_strong_count(ptr);
+                return Lua(Rc::from_raw(ptr));
+            }
+        }
         let any = vm
             .host
             .as_ref()
@@ -812,18 +844,10 @@ impl Lua {
         };
         let tid = TypeId::of::<T>();
         let host: HostFn = Rc::new(move |vm: &mut Vm, nargs: usize| {
-            let receiver = match vm.args(nargs).first().map(|v| v.unpack()) {
-                Some(V::Table(t)) => {
-                    match vm.heap.table(t).get(benilla_lua::Value::Num(0.0)).unpack() {
-                        V::Light(p) => Receiver::Object(p),
-                        _ => Receiver::NoObject,
-                    }
-                }
-                _ => Receiver::NotTable,
-            };
-            let lua = Lua::of_vm(vm);
+            let receiver = Self::receiver_of(vm, nargs);
+            let inner_state = Lua::inner_of_vm(vm);
             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let app = lua.0.app.borrow();
+                let app = inner_state.app.borrow();
                 let cell = app
                     .iter()
                     .find(|(id, _)| *id == tid)
@@ -834,12 +858,75 @@ impl Lua {
             }));
             match res {
                 Ok(Ok(())) => inner(vm, nargs),
-                Ok(Err(e)) => in_callback(&lua, vm, || Err(raise(&lua, nargs, e))),
-                Err(payload) => in_callback(&lua, vm, || Err(raise_panic(lua.vm(), payload))),
+                Ok(Err(e)) => {
+                    let lua = Lua::of_vm(vm);
+                    in_callback(&lua, vm, || Err(raise(&lua, nargs, e)))
+                }
+                Err(payload) => {
+                    let lua = Lua::of_vm(vm);
+                    in_callback(&lua, vm, || Err(raise_panic(lua.vm(), payload)))
+                }
             }
         });
         let g = self.vm().new_host(name, host);
         Ok(Some(Function(self.make_ref(g))))
+    }
+
+    /// Read argument 1 of a host callback as a [`Receiver`] without rooting the table.
+    #[inline]
+    pub fn receiver_of(vm: &Vm, nargs: usize) -> Receiver {
+        match vm.args(nargs).first().map(|v| v.unpack()) {
+            Some(V::Table(t)) => match vm.heap.table(t).get(benilla_lua::Value::Num(0.0)).unpack() {
+                V::Light(p) => Receiver::Object(p),
+                _ => Receiver::NoObject,
+            },
+            _ => Receiver::NotTable,
+        }
+    }
+
+    /// Fast-path host callback that only reads app data `T` and pushes raw [`benilla_lua::Value`]
+    /// results without entering `in_callback`, bumping `Lua`'s `Rc`, or rooting arguments in
+    /// `RootTable`. Enters `in_callback` only on an error or panic.
+    pub fn create_app_function<T, F>(&self, name: &'static str, func: F) -> Result<Function>
+    where
+        T: 'static,
+        F: Fn(&T, &mut Vm, usize) -> Result<usize> + 'static,
+    {
+        let tid = TypeId::of::<T>();
+        let host: HostFn = Rc::new(move |vm: &mut Vm, nargs: usize| {
+            let inner_ptr = Lua::inner_ptr_of_vm(vm);
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let n = {
+                    // SAFETY: `inner_ptr` is disjoint from `*vm` and stays live for the callback.
+                    let inner_state = unsafe { &*inner_ptr };
+                    let app = inner_state.app.borrow();
+                    let cell = app
+                        .iter()
+                        .find(|(id, _)| *id == tid)
+                        .and_then(|(_, any)| any.downcast_ref::<RefCell<T>>())
+                        .expect("app_data missing for create_app_function");
+                    let data = cell.borrow();
+                    func(&data, vm, nargs)?
+                };
+                if nargs + n >= MAXCSTACK {
+                    return Err(Error::StackError);
+                }
+                Ok(n)
+            }));
+            match res {
+                Ok(Ok(n)) => Ok(n),
+                Ok(Err(e)) => {
+                    let lua = Lua::of_vm(vm);
+                    in_callback(&lua, vm, || Err(raise(&lua, nargs, e)))
+                }
+                Err(payload) => {
+                    let lua = Lua::of_vm(vm);
+                    in_callback(&lua, vm, || Err(raise_panic(lua.vm(), payload)))
+                }
+            }
+        });
+        let f = self.vm().new_host(name, host);
+        Ok(Function(self.make_ref(f)))
     }
 
     /// Load a chunk. Unnamed, it is named after the Rust call site, as mlua names it.

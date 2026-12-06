@@ -243,6 +243,9 @@ pub struct Vm {
     /// instead of capturing it, so a cloned VM's closures reach the clone's host. Weak, so the
     /// host owning this VM makes no cycle.
     pub host: Option<std::rc::Weak<dyn std::any::Any>>,
+    /// Cached raw pointer to the embedding host's state alongside [`Self::host`], letting host
+    /// callbacks avoid `Weak::upgrade` and `Rc::downcast` on every call while `host` is live.
+    pub host_ptr: *const (),
     /// How the host runs its own code against this VM from inside it (`Vm::as_host`): it makes
     /// the `&mut Vm` it is handed the one its API reaches, as for a callback.
     pub reentry: Option<Reentry>,
@@ -495,6 +498,7 @@ impl Vm {
             abort: None,
             profile: None,
             host: None,
+            host_ptr: std::ptr::null(),
             reentry: None,
             rand: crate::lib_math::CrtRand::from_clock(),
             identity: Default::default(),
@@ -1584,12 +1588,17 @@ impl Vm {
         if !self.frames.is_empty() {
             return self.call_at_inner(func_idx, nargs, nres);
         }
+        self.unwind_guard(|vm| vm.call_at_top(func_idx, nargs, nres))
+    }
+
+    /// Outermost host entry into Lua, run inside a single [`Self::unwind_guard`].
+    fn call_at_top(&mut self, func_idx: usize, nargs: usize, nres: i32) -> Result<(), LuaError> {
         self.clear_below = 0;
         if self.abort.take().is_some() {
             // One a panic carried past the host's last call.
             self.hooked = self.hook.is_some() || self.profile.is_some();
         }
-        let mut r = self.unwind_guard(|vm| vm.call_at_inner(func_idx, nargs, nres));
+        let mut r = self.call_at_inner(func_idx, nargs, nres);
         if let Some(p) = self.profile.as_mut() {
             p.close();
         }
@@ -1712,8 +1721,15 @@ impl Vm {
         let handlers = self.handlers.len();
         self.handlers.push(handler);
         // A panic that passes leaves this call's handler, frames and depth as they were, so a
-        // native that catches it finds the state as at this call.
-        let r = self.unwind_guard(|vm| vm.call_at(func_idx, nargs, nres));
+        // native that catches it finds the state as at this call. Skip a second nested
+        // `unwind_guard` when entering from the host (`frames.is_empty()`).
+        let r = self.unwind_guard(|vm| {
+            if vm.frames.is_empty() {
+                vm.call_at_top(func_idx, nargs, nres)
+            } else {
+                vm.call_at_inner(func_idx, nargs, nres)
+            }
+        });
         self.handlers.truncate(handlers);
         if let Err(e) = r {
             self.close_upvals(func_idx);
