@@ -59,6 +59,9 @@ pub struct RigPose {
     pub(crate) last_cam_basis: Option<(Vec3, Vec3, Vec3)>,
     /// Transient per-frame marker set by `finalize_rig_worlds` Pass 1 and consumed by Pass 2.
     pub(crate) needs_finalize: bool,
+    /// Bumped each time [`Self::compose`] writes `model`, letting `write_rig_riders` skip
+    /// stationary rigs without recomposing attachment transforms.
+    pub(crate) model_version: u32,
 }
 
 impl RigPose {
@@ -98,6 +101,7 @@ impl RigPose {
             last_single_eval: None,
             last_cam_basis: None,
             needs_finalize: false,
+            model_version: 0,
         };
         rig.compose();
         rig
@@ -107,6 +111,7 @@ impl RigPose {
     /// from it; a model frame is a similarity, so this agrees with the world pass's arm. M2 bones
     /// are parent-sorted; a malformed child whose parent follows it composes from the root.
     pub(crate) fn compose(&mut self) {
+        self.model_version = self.model_version.wrapping_add(1);
         if !self.has_special {
             for i in 0..self.locals.len() {
                 let local = self.locals[i].compute_affine();

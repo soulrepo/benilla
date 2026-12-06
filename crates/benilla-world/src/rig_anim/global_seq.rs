@@ -89,43 +89,74 @@ fn apply_global_sequences(
     // Collapsed rigs write only their own `RigPose`, so run in parallel.
     rig_drives
         .par_iter_mut()
-        .for_each(|(mut drive, parked, clock, rig)| {
+        .for_each(|(mut drive, parked, clock, mut rig)| {
             let scene_now = clock.map_or(now, |c| c.0);
             // Stamped even while parked: the reference stamps `+0x68` at attach, not at first draw.
-            let t = scene_now - *drive.anchor.get_or_insert(scene_now);
-            if drive.paused || parked || rig.lod_skip {
+            let anchor = match drive.as_ref().anchor {
+                Some(a) => a,
+                None => {
+                    drive.anchor = Some(scene_now);
+                    scene_now
+                }
+            };
+            let t = scene_now - anchor;
+            let drive_ref = drive.as_ref();
+            if drive_ref.paused || parked || rig.as_ref().lod_skip {
                 return;
             }
-            let rig = rig.into_inner();
-            for (target, bone) in &drive.bones {
+            let rig = rig.bypass_change_detection();
+            let mut any_changed = false;
+            for (target, bone) in &drive_ref.bones {
                 let SeqTarget::Bone(b) = target else {
                     continue;
                 };
-                rig.pose_dirty = true;
                 let Some(tf) = rig.locals.get_mut(*b as usize) else {
                     continue;
                 };
                 let at = |period: f32| (t % f64::from(period.max(1e-3))) as f32;
                 if let Some(c) = &bone.translation {
-                    tf.translation = c.sample(at(c.period));
+                    let v = c.sample(at(c.period));
+                    if tf.translation != v {
+                        tf.translation = v;
+                        any_changed = true;
+                    }
                 }
                 if let Some(c) = &bone.rotation {
-                    tf.rotation = c.sample(at(c.period));
+                    let v = c.sample(at(c.period));
+                    if tf.rotation != v {
+                        tf.rotation = v;
+                        any_changed = true;
+                    }
                 }
                 if let Some(c) = &bone.scale {
-                    tf.scale = c.sample(at(c.period));
+                    let v = c.sample(at(c.period));
+                    if tf.scale != v {
+                        tf.scale = v;
+                        any_changed = true;
+                    }
                 }
+            }
+            if any_changed {
+                rig.pose_dirty = true;
             }
         });
     // Legacy joint-entity drives (effects, tests).
     for (mut drive, parked, clock) in &mut joint_drives {
         let scene_now = clock.map_or(now, |c| c.0);
         // Stamped even while parked: the reference stamps `+0x68` at attach, not at first draw.
-        let t = scene_now - *drive.anchor.get_or_insert(scene_now);
-        if drive.paused || parked {
+        let anchor = match drive.as_ref().anchor {
+            Some(a) => a,
+            None => {
+                drive.anchor = Some(scene_now);
+                scene_now
+            }
+        };
+        let t = scene_now - anchor;
+        let drive_ref = drive.as_ref();
+        if drive_ref.paused || parked {
             continue;
         }
-        for (target, bone) in &drive.bones {
+        for (target, bone) in &drive_ref.bones {
             let SeqTarget::Joint(joint) = target else {
                 continue;
             };

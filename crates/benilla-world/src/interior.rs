@@ -509,7 +509,7 @@ pub fn classify_entity_interior(
         // Precompute WMO asset lookups, inverses, and world AABBs once for the entire batch.
         let placements = crate::wmo_portal::prepare_wmo_placements(&wmos, instances.iter());
         verdicts.clear();
-        if pending.len() >= 4 {
+        if pending.len() >= 16 {
             let pool = bevy::tasks::ComputeTaskPool::get();
             let chunks = pool.thread_num().max(1).min(pending.len());
             let chunk_size = pending.len().div_ceil(chunks);

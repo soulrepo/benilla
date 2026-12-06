@@ -146,8 +146,18 @@ pub(crate) struct ShadeDirtyRoots(bevy::ecs::entity::EntityHashSet);
 
 /// Flag the root above every part whose `MeshTag` changed; its own system, since the walk holds
 /// `&mut MeshTag`. The walk's own writes echo back for one frame, which then writes nothing.
+#[allow(clippy::type_complexity)]
 pub(crate) fn detect_shade_reclaims(
-    changed_parts: Query<Entity, (Changed<MeshTag>, Without<crate::billboard::BillboardCard>)>,
+    changed_parts: Query<
+        Entity,
+        (
+            Changed<MeshTag>,
+            Without<crate::billboard::BillboardCard>,
+            Without<crate::model_fade::DoodadFade>,
+            Without<crate::wmo_portal::WmoGroupVis>,
+            Without<DoodadDefLit>,
+        ),
+    >,
     shade_roots: Query<(), With<GroundShade>>,
     child_of: Query<&ChildOf>,
     mut dirty: ResMut<ShadeDirtyRoots>,
@@ -258,12 +268,34 @@ pub(crate) fn update_ground_shade(
         Without<crate::billboard::BillboardCard>,
     >,
     // Cards are world roots the walk cannot reach; each resolves up from its owner instead.
-    mut cards: Query<(
-        &crate::billboard::BillboardCard,
-        &mut MeshTag,
-        Option<&InteriorLit>,
-        Has<InteriorProbePayload>,
-        Has<DoodadDefLit>,
+    // Exterior doodads and WMO-def-lit props never belong to a `GroundShade` root; on frames where
+    // no root's shade byte changed, only newly added or externally rewritten cards need visiting.
+    mut cards: ParamSet<(
+        Query<
+            (
+                &crate::billboard::BillboardCard,
+                &mut MeshTag,
+                Option<&InteriorLit>,
+                Has<InteriorProbePayload>,
+            ),
+            (
+                Without<crate::exterior_cull::ExteriorScene>,
+                Without<DoodadDefLit>,
+            ),
+        >,
+        Query<
+            (
+                &crate::billboard::BillboardCard,
+                &mut MeshTag,
+                Option<&InteriorLit>,
+                Has<InteriorProbePayload>,
+            ),
+            (
+                Without<crate::exterior_cull::ExteriorScene>,
+                Without<DoodadDefLit>,
+                Or<(Added<crate::billboard::BillboardCard>, Changed<MeshTag>)>,
+            ),
+        >,
     )>,
     // Each shaded root's byte, kept across frames (entity ids are generational).
     mut root_shade: Local<bevy::ecs::entity::EntityHashMap<u8>>,
@@ -277,26 +309,46 @@ pub(crate) fn update_ground_shade(
     };
     let step = SHADE_RAMP_PER_SEC * time.delta_secs();
     let ambient_step = AMBIENT_RAMP_PER_SEC * time.delta_secs();
+    let mut any_root_shade_changed = false;
     for (root, gt, shade, is_self, root_vis) in &mut roots {
         // `WOW_INTERIOR_LOG=1`: the viewer's own node state every 3 s.
         if is_self.is_some() && time.elapsed_secs() - *self_log > 3.0 && interior_log_enabled() {
             let p = gt.translation();
+            let s = shade.as_ref();
             eprintln!(
                 "[self-node] at wow ({:.1}, {:.1}, {:.1})  t {:.2} -> {:.2} (I {:.2})  indoor {} \
                  on_wmo {}",
                 -p.z,
                 -p.x,
                 p.y,
-                shade.t,
-                shade.effective_target(),
-                2.5 - 2.0 * shade.t,
-                shade.indoor,
-                shade.on_wmo,
+                s.t,
+                s.effective_target(),
+                2.5 - 2.0 * s.t,
+                s.indoor,
+                s.on_wmo,
             );
             *self_log = time.elapsed_secs();
         }
-        let shade = shade.into_inner();
         let pos = gt.translation();
+        let hidden = root_vis.is_some_and(|v| *v == Visibility::Hidden);
+        // Settled fast path: avoid marking `GroundShade` mutated when sample, ramps, and asserted
+        // byte are all converged.
+        {
+            let s = shade.as_ref();
+            let target = s.effective_target();
+            let byte = (s.t * 255.0).round().clamp(0.0, 255.0) as u8;
+            if s.sampled
+                && pos.distance_squared(s.last_pos) < RESAMPLE_DIST_SQ
+                && (s.t - target).abs() <= f32::EPSILON
+                && (s.ambient - s.ambient_target).length_squared() <= f32::EPSILON
+                && root_shade.get(&root) == Some(&byte)
+                && ((!hidden && s.asserted == Some(byte) && !dirty_roots.0.contains(&root))
+                    || (hidden && s.asserted.is_none()))
+            {
+                continue;
+            }
+        }
+        let shade = shade.into_inner();
         if !shade.sampled || pos.distance_squared(shade.last_pos) >= RESAMPLE_DIST_SQ {
             match doodad_ground_shade(&streamer, &adt_tiles, &asset_server, pos) {
                 ShadeResolve::Ready(shadowed) => {
@@ -333,6 +385,7 @@ pub(crate) fn update_ground_shade(
         // Before the hidden skip: a hidden body's card must still find its root here.
         if root_shade.get(&root) != Some(&byte) {
             root_shade.insert(root, byte);
+            any_root_shade_changed = true;
         }
         // A hidden root skips the walk; its ramps kept stepping, and the cleared `asserted` makes
         // the wake frame's walk unconditional.
@@ -366,19 +419,27 @@ pub(crate) fn update_ground_shade(
     }
     // The cards: the reference shades every batch of an object through one node, so a card takes
     // the nearest shaded root above its owner (on a mounted unit, the mount's).
-    for (card, mut tag, lit, own_probe, own_def) in &mut cards {
-        // As in the walk: walking up, a prop's card would reach a host that does not light it.
-        if own_def {
-            continue;
-        }
+    let apply_card = |card: &crate::billboard::BillboardCard,
+                      mut tag: Mut<'_, MeshTag>,
+                      lit: Option<&InteriorLit>,
+                      own_probe: bool| {
         let Some(ext) = exterior_payload(lit.is_some_and(InteriorLit::is_bake), own_probe) else {
-            continue;
+            return;
         };
         let Some(byte) = card_root_shade(&root_shade, &child_of, card.follows()) else {
-            continue; // a fixed terrain doodad's card: its shade rides the material selector
+            return; // a fixed terrain doodad's card: its shade rides the material selector
         };
         if shade_of(tag.0, ext) != byte {
             tag.0 = with_shade(tag.0, byte, ext);
+        }
+    };
+    if any_root_shade_changed {
+        for (card, tag, lit, own_probe) in cards.p0().iter_mut() {
+            apply_card(card, tag, lit, own_probe);
+        }
+    } else {
+        for (card, tag, lit, own_probe) in cards.p1().iter_mut() {
+            apply_card(card, tag, lit, own_probe);
         }
     }
 }

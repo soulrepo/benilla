@@ -281,8 +281,8 @@ pub(crate) fn compute_wmo_pvs(
         Query<(Entity, &mut WmoPortalInstance)>,
         Query<(), Changed<WmoPortalInstance>>,
     )>,
-    mut wmo_events: MessageReader<bevy::asset::AssetEvent<WmoModel>>,
-    mut adt_events: MessageReader<bevy::asset::AssetEvent<AdtTile>>,
+    mut wmo_events: Option<MessageReader<bevy::asset::AssetEvent<WmoModel>>>,
+    mut adt_events: Option<MessageReader<bevy::asset::AssetEvent<AdtTile>>>,
     streamer: Res<TerrainStreamer>,
     adt_tiles: Res<Assets<AdtTile>>,
     mut probe: ResMut<WmoCullProbe>,
@@ -305,8 +305,12 @@ pub(crate) fn compute_wmo_pvs(
         .get_or_init(|| std::env::var_os("WOW_CULLDUMP").map(std::path::PathBuf::from))
         .as_ref();
     let want_dump = probe.dump_to.is_some() || env_dump.is_some();
-    let wmo_changed = wmo_events.read().next().is_some();
-    let adt_changed = adt_events.read().next().is_some();
+    let wmo_changed = wmo_events
+        .as_mut()
+        .map_or(true, |r| r.read().next().is_some());
+    let adt_changed = adt_events
+        .as_mut()
+        .map_or(true, |r| r.read().next().is_some());
     let instances_changed = !instances_set.p1().is_empty();
     let mut instances = instances_set.p0();
     let instance_count = instances.iter().count();

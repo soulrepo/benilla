@@ -301,20 +301,32 @@ impl WorldPoint<'_, '_> {
         radius: f32,
     ) -> [Option<NearestLiquid>; 4] {
         let mut best: [Option<NearestLiquid>; 4] = [None, None, None, None];
-        for (src, info) in &self.sound_sources {
+        let radius_sq = radius * radius;
+        let mut consider = |src: &LiquidSoundSource, info: &WaterChunkInfo| {
             let point = info.nearest_point_wow(wow[0], wow[1]);
             let dist_sq = (point[0] - wow[0]).powi(2)
                 + (point[1] - wow[1]).powi(2)
                 + (point[2] - wow[2]).powi(2);
             let class = (src.nibble & 3) as usize;
-            if dist_sq <= radius * radius
-                && best[class].as_ref().is_none_or(|b| dist_sq < b.dist_sq)
-            {
+            if dist_sq <= radius_sq && best[class].as_ref().is_none_or(|b| dist_sq < b.dist_sq) {
                 best[class] = Some(NearestLiquid {
                     dist_sq,
                     point,
                     nibble: src.nibble,
                 });
+            }
+        };
+        if !self.index.is_empty() {
+            let lo = [wow[0] - radius, wow[1] - radius];
+            let hi = [wow[0] + radius, wow[1] + radius];
+            self.index.for_each_in_box(lo, hi, |e| {
+                if let Ok((src, info)) = self.sound_sources.get(e) {
+                    consider(src, info);
+                }
+            });
+        } else {
+            for (src, info) in &self.sound_sources {
+                consider(src, info);
             }
         }
         best

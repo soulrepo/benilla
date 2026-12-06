@@ -47,6 +47,7 @@ impl MatAnim {
     ) -> Self {
         // Seed at both clocks' 0: nothing is armed, and the gseq cursor opens at its anchor.
         let current = anim.sample(None, 0.0, 0.0);
+        let frozen = frozen || anim.seq(None).is_constant();
         Self {
             anim,
             host: None,
@@ -60,18 +61,27 @@ impl MatAnim {
         }
     }
 
-    /// The spell-effect lane: never frozen, driving the part's tag itself, and pinned to the
-    /// sequence its rig plays (`seq`: the missile's InFlight, else the file-order-first clip).
+    /// The spell-effect lane: never frozen unless its pinned sequence is constant, driving the
+    /// part's tag itself, and pinned to the sequence its rig plays (`seq`: the missile's InFlight,
+    /// else the file-order-first clip).
     pub fn driving_tag(
         anim: std::sync::Arc<benilla_formats::AlphaAnim>,
         now: f32,
         seq: Option<usize>,
     ) -> Self {
-        let mut m = Self::new(anim, now, false);
-        m.drives_tag = true;
-        m.seq = seq;
-        m.current = m.anim.sample(seq, 0.0, 0.0);
-        m
+        let frozen = anim.seq(seq).is_constant();
+        let current = anim.sample(seq, 0.0, 0.0);
+        Self {
+            anim,
+            host: None,
+            seq,
+            spawned_at: now,
+            frozen,
+            drives_tag: true,
+            unit_lane: false,
+            gseq_attach: None,
+            current,
+        }
     }
 
     /// Read the sequence and clock from `host`'s live `AnimationPlayer` each frame, for an effect
@@ -79,6 +89,9 @@ impl MatAnim {
     /// leg with its own alpha loops. It keeps [`Self::drives_tag`]; `None` leaves it pinned.
     pub fn following_host(mut self, host: Option<Entity>) -> Self {
         self.host = host;
+        if host.is_some() {
+            self.frozen = false;
+        }
         self
     }
 
@@ -87,6 +100,7 @@ impl MatAnim {
     pub fn following(anim: std::sync::Arc<benilla_formats::AlphaAnim>, host: Entity) -> Self {
         Self {
             host: Some(host),
+            frozen: false,
             ..Self::new(anim, 0.0, false)
         }
     }

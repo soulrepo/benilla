@@ -216,9 +216,10 @@ pub(super) fn apply_model_visibility(
         With<WorldCamera>,
     >,
     // Scene edges the per-part skip cannot read off its own row: a portal set changing (a
-    // building's asset lands frames after its spawn) and any owner's inherited verdict flipping.
+    // building's asset lands frames after its spawn). Non-exterior billboard cards (`p2`) are small
+    // and checked directly on still frames so we avoid scanning all ~100k `InheritedVisibility`
+    // entities just to detect owner flips.
     new_portals: Query<(), Changed<WmoPortalInstance>>,
-    owner_flips: Query<(), Changed<InheritedVisibility>>,
     // A far-side mark the classifier strips under a still camera must un-skip its part.
     mut unmarked: RemovedComponents<super::FarSideOfWater>,
     instances: Query<&'static WmoPortalInstance>,
@@ -304,10 +305,8 @@ pub(super) fn apply_model_visibility(
         for item in parts.p1().iter_mut() {
             eval_part(&ctx, item);
         }
-        if !owner_flips.is_empty() {
-            for item in parts.p2().iter_mut() {
-                eval_part(&ctx, item);
-            }
+        for item in parts.p2().iter_mut() {
+            eval_part(&ctx, item);
         }
         if !unmarked_scratch.is_empty() {
             let mut all = parts.p0();

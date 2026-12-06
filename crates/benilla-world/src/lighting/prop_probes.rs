@@ -109,7 +109,16 @@ impl PropProbes {
             warn_once!("update_owned({slot}) on a non-owned slot — the holder's slot is stale");
             return;
         }
-        self.rows[slot as usize] = coeffs.map(|v| v.to_array());
+        let next = coeffs.map(|v| v.to_array());
+        let cur = &self.rows[slot as usize];
+        if cur
+            .iter()
+            .zip(&next)
+            .all(|(a, b)| a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits()))
+        {
+            return;
+        }
+        self.rows[slot as usize] = next;
         self.touch(slot);
     }
 

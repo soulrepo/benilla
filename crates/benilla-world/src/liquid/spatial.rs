@@ -30,6 +30,28 @@ impl WaterIndex {
             .map_or(&[], Vec::as_slice)
     }
 
+    /// Whether the spatial index has no indexed liquid cells.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.cells.is_empty()
+    }
+
+    /// Visit every entity in any cell the WoW box `[lo, hi]` touches without allocating.
+    /// Entities spanning multiple cells may be visited more than once; callers computing an
+    /// idempotent reduction (such as nearest distance) can process each visit directly.
+    pub(crate) fn for_each_in_box(&self, lo: [f32; 2], hi: [f32; 2], mut f: impl FnMut(Entity)) {
+        let [x0, y0] = Self::cell_of(lo[0], lo[1]);
+        let [x1, y1] = Self::cell_of(hi[0], hi[1]);
+        for cx in x0..=x1 {
+            for cy in y0..=y1 {
+                if let Some(bucket) = self.cells.get(&[cx, cy]) {
+                    for &e in bucket {
+                        f(e);
+                    }
+                }
+            }
+        }
+    }
+
     /// The surfaces in any cell the WoW box `[lo, hi]` touches, deduplicated: a superset, as
     /// [`Self::over`].
     pub(crate) fn over_box(&self, lo: [f32; 2], hi: [f32; 2]) -> Vec<Entity> {

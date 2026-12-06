@@ -38,13 +38,16 @@ pub struct RigRider {
 /// re-arms on `[CGUnit+0xd24]`'s instance (BowPull 160 at `$BWP`, BowRelease 161 or Stand 0 at
 /// `$BWR`), writes row `b` as `F × own.model[b] × ibp[b]`, every frame.
 pub(crate) fn write_rig_riders(
-    riders: Query<(Entity, &RigRider)>,
+    riders: Query<(Entity, Ref<RigRider>)>,
     poses: Query<&RigPose>,
     skins: Query<&RigSkin>,
     frames: Query<&GlobalTransform>,
     ibps: Res<Assets<SkinnedMeshInverseBindposes>>,
     // Row scratch for the posed arm, reused across frames and riders.
     mut scratch: Local<Vec<GlobalTransform>>,
+    // Last `(host_model_version, own_model_version, root_affine)` written per rider entity so
+    // stationary standing rigs skip matrix math and palette writes altogether.
+    mut written: Local<bevy::ecs::entity::EntityHashMap<(u32, Option<u32>, bevy::math::Affine3A)>>,
     mut palettes: ResMut<RigPalettes>,
 ) {
     for (entity, rider) in &riders {
@@ -59,16 +62,23 @@ pub(crate) fn write_rig_riders(
         let Some(bone) = pose.model.get(rider.bone as usize) else {
             continue;
         };
+        let own_pose = poses.get(entity).ok().filter(|own| !own.model.is_empty());
+        let root_affine = root_g.affine();
+        let key = (
+            pose.model_version,
+            own_pose.map(|own| own.model_version),
+            root_affine,
+        );
+        if !rider.is_changed() && written.get(&entity) == Some(&key) {
+            continue;
+        }
         let origin = rebase_origin(root_g.translation());
-        let mut basis = root_g.affine();
+        let mut basis = root_affine;
         basis.translation -= bevy::math::Vec3A::from(origin);
         let frame = basis * *bone * bevy::math::Affine3A::from_translation(rider.local);
         // A prop with its own pose: its bone frames compose onto the placement and are written as
         // a body's rows.
-        let posed = poses
-            .get(entity)
-            .ok()
-            .filter(|own| !own.model.is_empty())
+        let posed = own_pose
             .zip(skins.get(entity).ok())
             .and_then(|(own, skin)| Some((own, skin, ibps.get(&skin.ibp)?)));
         match posed {
@@ -79,6 +89,7 @@ pub(crate) fn write_rig_riders(
             }
             None => palettes.write_rider(rider.slot, frame, origin),
         }
+        written.insert(entity, key);
     }
 }
 

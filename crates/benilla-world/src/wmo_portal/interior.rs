@@ -262,6 +262,7 @@ const UNIT_ROOM_RESAMPLE_DIST_SQ: f32 = 0.25 * 0.25;
 /// claim, cast from the unit's own position as the client casts its position legs (`0x6a8a20`).
 /// Which leg the reference's per-unit liquid depth uses, and whether it scopes to the group rather
 /// than the placement, is untraced.
+#[allow(clippy::type_complexity)]
 pub(super) fn track_unit_interiors(
     mut commands: Commands,
     wmos: Res<Assets<WmoModel>>,
@@ -269,18 +270,39 @@ pub(super) fn track_unit_interiors(
     streamer: Res<TerrainStreamer>,
     adt_tiles: Res<Assets<AdtTile>>,
     residency: Res<crate::interior::WmoResidency>,
-    mut units: Query<(
-        Entity,
-        &GlobalTransform,
-        &crate::world_unit::WorldUnit,
-        Option<&mut UnitWmoRoom>,
+    mut last_gen: Local<Option<u32>>,
+    mut units: ParamSet<(
+        Query<(
+            Entity,
+            &GlobalTransform,
+            &crate::world_unit::WorldUnit,
+            Option<&mut UnitWmoRoom>,
+        )>,
+        Query<
+            (
+                Entity,
+                &GlobalTransform,
+                &crate::world_unit::WorldUnit,
+                Option<&mut UnitWmoRoom>,
+            ),
+            Or<(
+                Changed<GlobalTransform>,
+                Added<crate::world_unit::WorldUnit>,
+                Without<UnitWmoRoom>,
+            )>,
+        >,
     )>,
 ) {
     let generation = residency.generation();
+    let gen_changed = *last_gen != Some(generation);
+    *last_gen = Some(generation);
     // Lazily prepare WMO placements (asset lookup + inverse + world AABB) only when at least one
     // unit actually moved or needs re-claiming this frame.
     let mut prepared: Option<Vec<PreparedWmoPlacement<'_, '_, Entity>>> = None;
-    for (entity, transform, body, claim) in &mut units {
+    let mut process = |entity: Entity,
+                       transform: &GlobalTransform,
+                       body: &crate::world_unit::WorldUnit,
+                       claim: Option<Mut<'_, UnitWmoRoom>>| {
         // World position, not the local one: a mounted unit's `Transform` is seat-relative.
         let pos = transform.translation();
         // A settled unit keeps its room; the generation leg re-claims one a building streamed in
@@ -289,12 +311,11 @@ pub(super) fn track_unit_interiors(
             if claim.generation == generation
                 && pos.distance_squared(claim.at) < UNIT_ROOM_RESAMPLE_DIST_SQ
             {
-                continue;
+                return;
             }
         }
-        let placements = prepared.get_or_insert_with(|| {
-            prepare_wmo_placements(&wmos, instances.iter())
-        });
+        let placements =
+            prepared.get_or_insert_with(|| prepare_wmo_placements(&wmos, instances.iter()));
         // The under-floor fallback reaches the body's bound centre, at least the tolerance: a
         // point the body occupies, so it finds no floor the body does not straddle.
         let reach = body
@@ -318,6 +339,15 @@ pub(super) fn track_unit_interiors(
             None => {
                 commands.entity(entity).try_insert(next);
             }
+        }
+    };
+    if gen_changed {
+        for (entity, transform, body, claim) in units.p0().iter_mut() {
+            process(entity, transform, body, claim);
+        }
+    } else {
+        for (entity, transform, body, claim) in units.p1().iter_mut() {
+            process(entity, transform, body, claim);
         }
     }
 }
