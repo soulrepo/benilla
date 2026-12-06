@@ -115,6 +115,15 @@ impl AlphaAnim {
                 .any(|a| a.keys.iter().any(|&(_, v)| v <= 0.0))
         })
     }
+
+    /// True when every sequence slot is constant and produces the same bit-identical value at
+    /// `t = 0`, so even a hosted instance that switches sequences can freeze at spawn.
+    pub fn is_always_constant(&self) -> bool {
+        let base = self.sample(None, 0.0, 0.0).to_bits();
+        self.per_seq
+            .iter()
+            .all(|s| s.is_constant() && s.sample(0.0, 0.0).to_bits() == base)
+    }
 }
 
 /// Bake one scalar track, or `None` with no keys, a constant 1, or a constant ≤ 0 (the static cull

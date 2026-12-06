@@ -647,6 +647,7 @@ pub(crate) fn classify_water_side(
                 With<GlobalTransform>,
                 Changed<MeshMaterial3d<WowModelMaterial>>,
                 Without<crate::straddle::StraddleTwinOf>,
+                Without<WmoGeometryPart>,
             ),
         >,
         Query<
@@ -687,6 +688,8 @@ pub(crate) fn classify_water_side(
                 &GlobalTransform,
                 &WaterBlendPart,
                 Option<Ref<bevy::camera::visibility::RenderLayers>>,
+                Has<FarSideOfWater>,
+                Has<crate::straddle::StraddlesWater>,
             ),
             (
                 Without<crate::straddle::StraddleTwinOf>,
@@ -799,8 +802,8 @@ pub(crate) fn classify_water_side(
             );
         }
         if !added_blend.is_empty() {
-            for item in set.p1().iter_mut() {
-                if item.8.is_none() && added_blend.contains(&item.3.as_ref().0.id()) {
+            for item in set.p2().iter_mut() {
+                if added_blend.contains(&item.3.as_ref().0.id()) {
                     classify_part(
                         &interleave,
                         &clips,
@@ -839,7 +842,9 @@ pub(crate) fn classify_water_side(
             used.clear();
         }
         if !added_blend.is_empty() {
-            for item in set.p1().iter_mut() {
+            // Parked Blend materials were already tagged with `WaterBlendPart` at spawn via
+            // `lazy::with_material`, so we only need to check `set.p2()`, never all world parts.
+            for item in set.p2().iter_mut() {
                 if added_blend.contains(&item.3.as_ref().0.id()) {
                     classify_part(
                         &interleave,
@@ -855,45 +860,59 @@ pub(crate) fn classify_water_side(
         }
         dirty.clear();
         dirty.extend(set.p0().iter());
-        for (e, gt, blend, layers) in set.p3().iter() {
-            if layers.is_some_and(|l| l.is_changed())
-                || gt.translation().distance_squared(blend.last_pos) >= WATER_RESAMPLE_DIST_SQ
+        for (e, gt, blend, layers, marked, straddling) in set.p3().iter() {
+            let layers_changed = layers.is_some_and(|l| l.is_changed());
+            if !layers_changed
+                && gt.translation().distance_squared(blend.last_pos) < WATER_RESAMPLE_DIST_SQ
             {
-                dirty.push(e);
+                continue;
+            }
+            // Dry-land fast skip: when the eye is dry, the part is already near-side and not
+            // straddling, and no water box overlaps the new position, its verdict cannot change.
+            if !layers_changed && !eye && !marked && !straddling && interleave.is_dry_at(gt.translation())
+            {
+                continue;
+            }
+            dirty.push(e);
+        }
+        if !dirty.is_empty() {
+            let mut parts = set.p1();
+            for &e in dirty.iter() {
+                if let Ok(item) = parts.get_mut(e) {
+                    classify_part(
+                        &interleave,
+                        &clips,
+                        &mut twins,
+                        &mut materials,
+                        &mut commands,
+                        run_gc.then_some(&mut *used),
+                        item,
+                    );
+                }
             }
         }
-        let mut parts = set.p1();
-        for &e in dirty.iter() {
-            if let Ok(item) = parts.get_mut(e) {
-                classify_part(
-                    &interleave,
-                    &clips,
-                    &mut twins,
-                    &mut materials,
-                    &mut commands,
-                    run_gc.then_some(&mut *used),
-                    item,
-                );
-            }
-        }
-        // A changed room claim or straddle band re-classifies the holder's subtree: both live on
-        // the unit root, above its batches, and a claim can change with the unit standing still.
+        // A changed room claim or straddle band re-classifies the holder's blend-part subtree:
+        // both live on the unit root, above its batches, and a claim can change with the unit
+        // standing still.
         stack.clear();
         stack.extend(reclaimed.iter().chain(rebanded.iter()));
-        while let Some(e) = stack.pop() {
-            if let Ok(ch) = children.get(e) {
-                stack.extend(ch.iter());
-            }
-            if let Ok(item) = parts.get_mut(e) {
-                classify_part(
-                    &interleave,
-                    &clips,
-                    &mut twins,
-                    &mut materials,
-                    &mut commands,
-                    run_gc.then_some(&mut *used),
-                    item,
-                );
+        if !stack.is_empty() {
+            let mut blend_parts = set.p2();
+            while let Some(e) = stack.pop() {
+                if let Ok(ch) = children.get(e) {
+                    stack.extend(ch.iter());
+                }
+                if let Ok(item) = blend_parts.get_mut(e) {
+                    classify_part(
+                        &interleave,
+                        &clips,
+                        &mut twins,
+                        &mut materials,
+                        &mut commands,
+                        run_gc.then_some(&mut *used),
+                        item,
+                    );
+                }
             }
         }
         if run_gc {
@@ -991,7 +1010,10 @@ fn classify_part(
     let qualifies = materials
         .as_ref()
         .get(near_id)
-        .is_some_and(material_qualifies);
+        .map(material_qualifies)
+        .unwrap_or_else(|| {
+            lazy::with_material(materials.as_ref(), near_id, material_qualifies).unwrap_or(false)
+        });
     if !qualifies {
         // A part back on its opaque cutout has no side until it blends again.
         if blend.is_some() {
@@ -1086,7 +1108,11 @@ fn far_twin(
     if let Some(h) = twins.as_ref().to_far.get(&near.id()) {
         return h.clone();
     }
-    let twin = far_twin_of(materials.as_ref().get(near.id()).unwrap());
+    let twin = match materials.as_ref().get(near.id()) {
+        Some(m) => far_twin_of(m),
+        None => lazy::with_material(materials.as_ref(), near.id(), far_twin_of)
+            .expect("qualifying near material exists in store or lazy park"),
+    };
     let h = materials.as_mut().add(twin);
     let twins = twins.as_mut();
     twins.to_far.insert(near.id(), h.clone());
@@ -1215,8 +1241,26 @@ pub enum ModelKind {
     GameObject,
 }
 
+/// ZST marker attached automatically to `ModelKind::Wmo` parts via `ModelPart::on_add`, so
+/// M2-only systems like [`classify_water_side`] exclude WMO geometry at the archetype level.
+#[derive(Component)]
+pub(crate) struct WmoGeometryPart;
+
+fn mark_wmo_geometry_part(
+    mut world: bevy::ecs::world::DeferredWorld,
+    ctx: bevy::ecs::lifecycle::HookContext,
+) {
+    if world
+        .get::<ModelPart>(ctx.entity)
+        .is_some_and(|p| p.kind == ModelKind::Wmo)
+    {
+        world.commands().entity(ctx.entity).insert(WmoGeometryPart);
+    }
+}
+
 /// A spawned model submesh's subsystem and blend layer, which the panel toggles on.
 #[derive(Component, Clone, Copy)]
+#[component(on_add = mark_wmo_geometry_part)]
 pub struct ModelPart {
     pub kind: ModelKind,
     pub blend: ModelBlend,

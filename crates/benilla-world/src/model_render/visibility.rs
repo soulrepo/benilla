@@ -44,14 +44,14 @@ type PartItem<'w> = (
     Option<&'w crate::billboard::BillboardCard>,
 );
 
+// `WmoGroupVis` and `DoodadFade` are immutable after spawn, so `Added<ModelPart>` already covers
+// them; `FarSideOfWater` is a ZST marker inserted/removed (removals are drained via `unmarked`).
 type ReactivePartFilter = Or<(
     Added<ModelPart>,
     Added<Aabb>,
     Changed<GlobalTransform>,
-    Changed<WmoGroupVis>,
     Changed<crate::doodad_anim::MatAnim>,
-    Changed<super::FarSideOfWater>,
-    Changed<DoodadFade>,
+    Added<super::FarSideOfWater>,
     Changed<crate::billboard::BillboardCard>,
 )>;
 
@@ -302,9 +302,13 @@ pub(super) fn apply_model_visibility(
     if scene_still {
         unmarked_scratch.clear();
         unmarked_scratch.extend(unmarked.read());
-        for item in parts.p1().iter_mut() {
-            eval_part(&ctx, item);
-        }
+        parts
+            .p1()
+            .par_iter_mut()
+            .batching_strategy(bevy::ecs::batching::BatchingStrategy::fixed(512))
+            .for_each(|item| {
+                eval_part(&ctx, item);
+            });
         for item in parts.p2().iter_mut() {
             eval_part(&ctx, item);
         }

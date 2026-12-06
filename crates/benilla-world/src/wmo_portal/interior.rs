@@ -271,6 +271,7 @@ pub(super) fn track_unit_interiors(
     adt_tiles: Res<Assets<AdtTile>>,
     residency: Res<crate::interior::WmoResidency>,
     mut last_gen: Local<Option<u32>>,
+    mut wmo_cache: Local<PreparedWmoCache>,
     mut units: ParamSet<(
         Query<(
             Entity,
@@ -314,8 +315,9 @@ pub(super) fn track_unit_interiors(
                 return;
             }
         }
-        let placements =
-            prepared.get_or_insert_with(|| prepare_wmo_placements(&wmos, instances.iter()));
+        let placements = prepared.get_or_insert_with(|| {
+            prepare_wmo_placements_cached(&mut wmo_cache, generation, &wmos, instances.iter())
+        });
         // The under-floor fallback reaches the body's bound centre, at least the tolerance: a
         // point the body occupies, so it finds no floor the body does not straddle.
         let reach = body
@@ -498,6 +500,105 @@ pub(crate) struct PreparedWmoPlacement<'m, 'a, K> {
     /// True when the placement's local vertical (+Y in Bevy) aligns with world +Y (all yaw-only
     /// placements), allowing exact world-space AABB column rejection before transforming the probe.
     upright: bool,
+}
+
+/// Cached per-instance WMO inverse and world AABB metadata, rebuilt only when `WmoResidency`
+/// changes or a placement's transform moves (never on steady frames).
+#[derive(Default)]
+pub struct PreparedWmoCache {
+    generation: Option<u32>,
+    entries: bevy::platform::collections::HashMap<Entity, CachedWmoMeta>,
+}
+
+struct CachedWmoMeta {
+    world_from_local: Affine3A,
+    local_from_world: Affine3A,
+    world_min: Vec3,
+    world_max: Vec3,
+    upright: bool,
+}
+
+/// Build [`PreparedWmoPlacement`] slices while reusing cached inverses and world AABBs across
+/// frames; invalidates automatically on `residency_generation` change or transform mismatch.
+pub(crate) fn prepare_wmo_placements_cached<'m, 'a>(
+    cache: &mut PreparedWmoCache,
+    residency_generation: u32,
+    wmos: &'m Assets<WmoModel>,
+    instances: impl IntoIterator<Item = (Entity, &'a WmoPortalInstance)>,
+) -> Vec<PreparedWmoPlacement<'m, 'a, Entity>> {
+    if cache.generation != Some(residency_generation) {
+        cache.entries.clear();
+        cache.generation = Some(residency_generation);
+    }
+    let mut out = Vec::new();
+    for (key, inst) in instances {
+        let Some(model) = wmos.get(&inst.handle) else {
+            continue;
+        };
+        if let Some(meta) = cache
+            .entries
+            .get(&key)
+            .filter(|m| m.world_from_local == inst.world_from_local)
+        {
+            out.push(PreparedWmoPlacement {
+                key,
+                inst,
+                model,
+                local_from_world: meta.local_from_world,
+                world_min: meta.world_min,
+                world_max: meta.world_max,
+                upright: meta.upright,
+            });
+            continue;
+        }
+        let Some((min_wow, max_wow)) = model.collision_bounds else {
+            continue;
+        };
+        let local_from_world = inst.world_from_local.inverse();
+        let a = wow_to_bevy(min_wow);
+        let b = wow_to_bevy(max_wow);
+        let bmin = a.min(b);
+        let bmax = a.max(b);
+        let local_center = (bmin + bmax) * 0.5;
+        let local_half = (bmax - bmin) * 0.5;
+        let world_center = inst.world_from_local.transform_point3(local_center);
+        let m = inst.world_from_local.matrix3;
+        let world_half = Vec3::new(
+            m.x_axis.x.abs() * local_half.x
+                + m.y_axis.x.abs() * local_half.y
+                + m.z_axis.x.abs() * local_half.z,
+            m.x_axis.y.abs() * local_half.x
+                + m.y_axis.y.abs() * local_half.y
+                + m.z_axis.y.abs() * local_half.z,
+            m.x_axis.z.abs() * local_half.x
+                + m.y_axis.z.abs() * local_half.y
+                + m.z_axis.z.abs() * local_half.z,
+        );
+        let pad = Vec3::splat(1e-2);
+        let upright = m.y_axis.x.abs() <= 1e-4 && m.y_axis.z.abs() <= 1e-4 && m.y_axis.y > 0.0;
+        let world_min = world_center - world_half - pad;
+        let world_max = world_center + world_half + pad;
+        cache.entries.insert(
+            key,
+            CachedWmoMeta {
+                world_from_local: inst.world_from_local,
+                local_from_world,
+                world_min,
+                world_max,
+                upright,
+            },
+        );
+        out.push(PreparedWmoPlacement {
+            key,
+            inst,
+            model,
+            local_from_world,
+            world_min,
+            world_max,
+            upright,
+        });
+    }
+    out
 }
 
 /// Build the precomputed placement list once for a batch of queries, skipping unresolved models or

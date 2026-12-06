@@ -168,6 +168,9 @@ pub struct InteriorAnchor {
     generation: u32,
     /// Resolved from a bake-capable part; a bake part joining a matte-resolved anchor re-resolves.
     kind_bake: bool,
+    /// True once a settled `AppliedLaw::Bake` anchor's `GroundShade` ramps have finished chasing,
+    /// avoiding per-frame `nodes.get`/`bake_states.get` lookups on every settled indoor unit.
+    ramps_settled: bool,
 }
 
 impl InteriorAnchor {
@@ -365,6 +368,7 @@ pub fn classify_entity_interior(
             Option<&LitEmitters>,
             Option<&mut ParticleLight>,
             Option<&mut NodeAmbient>,
+            Has<crate::rig_anim::AnimParked>,
         ),
         Or<(With<LitParts>, With<LitEmitters>)>,
     >,
@@ -378,6 +382,7 @@ pub fn classify_entity_interior(
     // (`FadeMaterials::material_for`), so the two writers never fight.
     mut parts: PartWrite,
     mut scratch: Local<InteriorScratch>,
+    mut wmo_cache: Local<crate::wmo_portal::PreparedWmoCache>,
 ) {
     let InteriorWorld {
         residency,
@@ -409,42 +414,55 @@ pub fn classify_entity_interior(
         lit_emitters,
         particle_light,
         node_ambient,
+        parked,
     ) in &mut anchors
     {
         n_anchors += 1;
         let pos = anchor_t.translation();
         let had_state = state.is_some();
-        // A settled anchor skips the ray. Use `as_deref()` first so settled anchors do not trip
-        // `Changed<InteriorAnchor>` every frame. On the Bake law it refolds from the cached
-        // products while its ramps chase, so a unit that stops in a warm room does not freeze
-        // mid-ramp.
+        // A settled anchor skips the ray. Offscreen `AnimParked` anchors that already hold a
+        // verdict also skip re-raying (leaving `last_pos` stale so un-parking re-rays immediately).
+        // Use `as_deref()` first so settled anchors do not trip `Changed<InteriorAnchor>` every
+        // frame. On the Bake law it refolds from the cached products while its ramps chase, so a
+        // unit that stops in a warm room does not freeze mid-ramp.
         if let Some(state_ref) = state.as_deref() {
             let settled = state_ref.generation == residency.generation
-                && pos.distance_squared(state_ref.last_pos) < RESAMPLE_DIST_SQ;
+                && (parked || pos.distance_squared(state_ref.last_pos) < RESAMPLE_DIST_SQ);
             if settled {
-                if let AppliedLaw::Bake(slot) = state_ref.law {
-                    if let (Ok(node), Ok(bake)) = (nodes.get(anchor), bake_states.get(anchor)) {
-                        if !node.ramps_settled() {
-                            let words = (
-                                node.ambient.to_array(),
-                                (bake.word * node.intensity()).to_array(),
-                            );
-                            probes.update_owned(
-                                slot,
-                                fold_interior_probe(words.0, words.1, bake.ref_point, &bake.lobes),
-                            );
-                            // The emitters' constant, from the same words through its own curve.
-                            if let Some(mut light) = particle_light {
-                                light.set_if_neq(ParticleLight(interior_light_up(
-                                    words.0,
-                                    words.1,
-                                    bake.ref_point,
-                                    &bake.lobes,
-                                )));
-                            }
-                            // The ambient word alone, for normal-less draws ([`NodeAmbient`]).
-                            if let Some(mut amb) = node_ambient {
-                                amb.set_if_neq(NodeAmbient(words.0));
+                if !state_ref.ramps_settled {
+                    if let AppliedLaw::Bake(slot) = state_ref.law {
+                        if let (Ok(node), Ok(bake)) = (nodes.get(anchor), bake_states.get(anchor)) {
+                            if node.ramps_settled() {
+                                if let Some(state_mut) = state.as_deref_mut() {
+                                    state_mut.ramps_settled = true;
+                                }
+                            } else {
+                                let words = (
+                                    node.ambient.to_array(),
+                                    (bake.word * node.intensity()).to_array(),
+                                );
+                                probes.update_owned(
+                                    slot,
+                                    fold_interior_probe(
+                                        words.0,
+                                        words.1,
+                                        bake.ref_point,
+                                        &bake.lobes,
+                                    ),
+                                );
+                                // The emitters' constant, from the same words through its own curve.
+                                if let Some(mut light) = particle_light {
+                                    light.set_if_neq(ParticleLight(interior_light_up(
+                                        words.0,
+                                        words.1,
+                                        bake.ref_point,
+                                        &bake.lobes,
+                                    )));
+                                }
+                                // The ambient word alone, for normal-less draws ([`NodeAmbient`]).
+                                if let Some(mut amb) = node_ambient {
+                                    amb.set_if_neq(NodeAmbient(words.0));
+                                }
                             }
                         }
                     }
@@ -452,14 +470,18 @@ pub fn classify_entity_interior(
                 // The fog is not settled: its gate is the camera's chain, so a still unit leaves
                 // and rejoins its building's MFOG as the camera walks between rooms. Skip the
                 // lookup when no `WmoPortalInstance` changed or despawned this frame.
-                if portals_dirty && state_ref.room.is_some() {
-                    let fog = anchor_room_fogged(state_ref.room, &instances);
-                    if state_ref.fog != fog {
-                        let law = state_ref.law;
-                        if let Some(state_mut) = state.as_deref_mut() {
-                            state_mut.fog = fog;
+                if portals_dirty {
+                    if let Some(state_ref) = state.as_deref() {
+                        if state_ref.room.is_some() {
+                            let fog = anchor_room_fogged(state_ref.room, &instances);
+                            if state_ref.fog != fog {
+                                let law = state_ref.law;
+                                if let Some(state_mut) = state.as_deref_mut() {
+                                    state_mut.fog = fog;
+                                }
+                                n_written += write_anchor_parts(law, fog, lit_parts, &mut parts);
+                            }
                         }
-                        n_written += write_anchor_parts(law, fog, lit_parts, &mut parts);
                     }
                 }
                 continue;
@@ -506,10 +528,15 @@ pub fn classify_entity_interior(
     if !pending.is_empty() {
         n_resolved = pending.len();
         let t_resolve = cost_on.then(std::time::Instant::now);
-        // Precompute WMO asset lookups, inverses, and world AABBs once for the entire batch.
-        let placements = crate::wmo_portal::prepare_wmo_placements(&wmos, instances.iter());
+        // Reuse cached WMO inverses and world AABBs across frames; rebuild only when residency moves.
+        let placements = crate::wmo_portal::prepare_wmo_placements_cached(
+            &mut wmo_cache,
+            residency.generation,
+            &wmos,
+            instances.iter(),
+        );
         verdicts.clear();
-        if pending.len() >= 16 {
+        if pending.len() >= 4 {
             let pool = bevy::tasks::ComputeTaskPool::get();
             let chunks = pool.thread_num().max(1).min(pending.len());
             let chunk_size = pending.len().div_ceil(chunks);
@@ -565,6 +592,7 @@ pub fn classify_entity_interior(
                 lit_emitters,
                 particle_light,
                 node_ambient,
+                _,
             )) = anchors.get_mut(p.anchor)
             else {
                 continue;
@@ -596,6 +624,7 @@ pub fn classify_entity_interior(
                     state.last_pos = p.pos;
                     state.generation = residency.generation;
                     state.kind_bake = kind_bake;
+                    state.ramps_settled = false;
                     changed
                 }
                 None => {
@@ -607,6 +636,7 @@ pub fn classify_entity_interior(
                         last_pos: p.pos,
                         generation: residency.generation,
                         kind_bake,
+                        ramps_settled: false,
                     });
                     true
                 }
@@ -1094,6 +1124,7 @@ mod tests {
                     last_pos: Vec3::ZERO, // matches the transform: settled, no movement
                     generation,
                     kind_bake: true,
+                    ramps_settled: false,
                 },
             ))
             .id();
@@ -1199,6 +1230,7 @@ mod tests {
                     last_pos: Vec3::ZERO,
                     generation,
                     kind_bake: false,
+                    ramps_settled: false,
                 },
             ))
             .id();
@@ -1241,6 +1273,7 @@ mod tests {
                     last_pos: Vec3::ZERO, // settled: the walk never re-rays this anchor
                     generation,
                     kind_bake: false,
+                    ramps_settled: false,
                 },
             ))
             .id();
@@ -1303,6 +1336,7 @@ mod tests {
                     last_pos: Vec3::ZERO,
                     generation,
                     kind_bake: true,
+                    ramps_settled: false,
                 },
             ))
             .id();
@@ -1371,6 +1405,7 @@ mod tests {
                     last_pos: Vec3::ZERO,
                     generation,
                     kind_bake: false,
+                    ramps_settled: false,
                 },
             ))
             .id();
@@ -1452,6 +1487,7 @@ mod tests {
                     last_pos: Vec3::ZERO, // settled: no ray, the drain does the work
                     generation,
                     kind_bake: true,
+                    ramps_settled: false,
                 },
             ))
             .id();
