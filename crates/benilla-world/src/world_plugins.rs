@@ -201,5 +201,35 @@ impl Plugin for WorldFoundation {
         if std::env::var_os("WOW_INDIRECT").is_none() {
             app.register_required_components::<bevy::camera::Camera, bevy::render::view::NoIndirectDrawing>();
         }
+        // Benilla uses its own `SharedLightBuffer` rather than Bevy shadow-casting lights. Bevy's
+        // `check_dir_light_mesh_visibility` otherwise queues an exclusive `world.query::<&mut
+        // ViewVisibility>()` command every frame even with zero `DirectionalLight`s; gate the
+        // three shadow/frusta/visibility sets on any shadow-casting Bevy light (with one cleanup
+        // frame if toggled off).
+        app.configure_sets(
+            PostUpdate,
+            (
+                bevy::light::SimulationLightSystems::UpdateDirectionalLightCascades,
+                bevy::light::SimulationLightSystems::UpdateLightFrusta,
+                bevy::light::SimulationLightSystems::CheckLightVisibility,
+            )
+                .run_if(any_bevy_shadow_light),
+        );
     }
+}
+
+/// True while any Bevy light has shadows enabled (plus one trailing frame if disabled so
+/// visibility lists clear).
+fn any_bevy_shadow_light(
+    dir: Query<&bevy::light::DirectionalLight>,
+    point: Query<&bevy::light::PointLight>,
+    spot: Query<&bevy::light::SpotLight>,
+    mut was_active: Local<bool>,
+) -> bool {
+    let active = dir.iter().any(|l| l.shadows_enabled)
+        || point.iter().any(|l| l.shadows_enabled)
+        || spot.iter().any(|l| l.shadows_enabled);
+    let run = active || *was_active;
+    *was_active = active;
+    run
 }
