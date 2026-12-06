@@ -244,16 +244,32 @@ pub(super) fn expand_quads(
             (cy * inv_rows, (cy + 1.0) * inv_rows),
         )
     };
+    let needs_twinkle_gate = def.twinkle_percent < 1.0;
+    let needs_twinkle_scale = (def.twinkle_max - def.twinkle_min).abs() >= 1e-6;
+    let twinkle_lut = (needs_twinkle_gate || needs_twinkle_scale).then(|| &*TWINKLE_LUT);
+    let over_life = def.over_life.stepper(def.head_tail != 1, def.head_tail != 0);
     // A sorted emitter writes its particles back to front (`0x7b3a1b`), every other one in its
     // live-list order (`0x7b3bf2`); between clouds, each draw record's anchor sorts it.
     let mut emit_particle = |p: &Particle| {
-        let noise = twinkle_noise(def.twinkle_speed, p.age, p.phase);
-        // The twinklePercent gate (`0x7b2adc`): below 1, a sample above it draws no quad.
-        if def.twinkle_percent < 1.0 && noise > def.twinkle_percent {
-            return;
-        }
+        let twinkle_mul = if let Some(lut) = twinkle_lut {
+            let idx = ((def.twinkle_speed * p.age).clamp(0.0, 255.0) as u32)
+                .wrapping_add(p.phase) as usize
+                & 0x7f;
+            let noise = lut[idx];
+            // The twinklePercent gate (`0x7b2adc`): below 1, a sample above it draws no quad.
+            if needs_twinkle_gate && noise > def.twinkle_percent {
+                return;
+            }
+            if needs_twinkle_scale {
+                def.twinkle(noise)
+            } else {
+                1.0
+            }
+        } else {
+            1.0
+        };
         let u_age = (p.age / p.life).clamp(0.0, 1.0);
-        let ol = def.over_life.sample(u_age);
+        let ol = over_life.sample(u_age);
         let (mut rgba, size) = (ol.color, ol.size);
         // The model's render alpha scales alpha alone, never RGB (`0x7b9b10`, the `0x7b9b42` fmul).
         rgba[3] *= frame.alpha;
@@ -265,7 +281,7 @@ pub(super) fn expand_quads(
         };
         // `size` is the half-extent (corners ±1.0, `0x7b2d0c`), times the gated twinkle and the
         // flagged instance scale; a twinkle range with min == max burns steady.
-        let half = size * def.twinkle(noise) * scale;
+        let half = size * twinkle_mul * scale;
         let mut push_quad = |corners: [Vec3; 4], quv: [[f32; 2]; 4]| {
             out.extend_from_slice(&[
                 EffectVertex {

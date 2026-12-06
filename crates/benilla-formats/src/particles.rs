@@ -107,40 +107,75 @@ pub struct OverLifeSample {
     pub tail_cell: u16,
 }
 
-impl OverLife {
-    /// Sample every ramp at normalized age `u` (0..1).
+/// Precomputed reciprocals for sampling one [`OverLife`] across a particle pool without per-particle
+/// divisions or unused head/tail cell sampling.
+#[derive(Debug, Clone, Copy)]
+pub struct OverLifeStepper<'a> {
+    over_life: &'a OverLife,
+    mid: f32,
+    inv_mid: f32,
+    inv_rest: f32,
+    want_head: bool,
+    want_tail: bool,
+}
+
+impl<'a> OverLifeStepper<'a> {
+    #[inline]
     pub fn sample(&self, u: f32) -> OverLifeSample {
         let u = u.clamp(0.0, 1.0);
-        // Deviation: `mid` is clamped to [1e-3, 1] because a 0 divides by zero in the reference
-        // (`0x7b9cf0`, walking NaN into the sampler); no shipped emitter authors one.
-        let mid = self.mid.clamp(1e-3, 1.0);
-        let (k0, k1, t, seg) = if u <= mid {
-            (0, 1, u / mid, 0)
+        let (k0, k1, t, seg) = if u <= self.mid {
+            (0, 1, u * self.inv_mid, 0)
         } else {
-            (1, 2, (u - mid) / (1.0 - mid).max(1e-3), 1)
+            (1, 2, (u - self.mid) * self.inv_rest, 1)
         };
-        // The reference's only normalized time: `0x7b9b10` computes `t·0.99 + 0.005` once for every
-        // ramp. With the cell ramp's ±1 it gives `cell(0) == begin` and `cell(1) == end` either
-        // way (exact below 200 cells; the largest shipped atlas is 8×8).
         let t = t.clamp(0.0, 1.0) * 0.99 + 0.005;
-        let mut color = [0.0; 4];
-        for (c, slot) in color.iter_mut().enumerate() {
-            *slot = self.color[k0][c] + (self.color[k1][c] - self.color[k0][c]) * t;
-        }
-        let size = self.scale[k0] + (self.scale[k1] - self.scale[k0]) * t;
-        // The repeat cycles the cells only: colour and size are stored before the `rec+0x50 != 1.0`
-        // branch (`0x7b9bcc`).
-        let ct = if self.repeat[seg] != 1.0 {
-            (t * self.repeat[seg]).fract()
-        } else {
-            t
-        };
+        let c0 = self.over_life.color[k0];
+        let c1 = self.over_life.color[k1];
+        let color = [
+            c0[0] + (c1[0] - c0[0]) * t,
+            c0[1] + (c1[1] - c0[1]) * t,
+            c0[2] + (c1[2] - c0[2]) * t,
+            c0[3] + (c1[3] - c0[3]) * t,
+        ];
+        let size =
+            self.over_life.scale[k0] + (self.over_life.scale[k1] - self.over_life.scale[k0]) * t;
+        let rep = self.over_life.repeat[seg];
+        let ct = if rep != 1.0 { (t * rep).fract() } else { t };
         OverLifeSample {
             color,
             size,
-            head_cell: self.head_cells[seg].sample(ct),
-            tail_cell: self.tail_cells[seg].sample(ct),
+            head_cell: if self.want_head {
+                self.over_life.head_cells[seg].sample(ct)
+            } else {
+                0
+            },
+            tail_cell: if self.want_tail {
+                self.over_life.tail_cells[seg].sample(ct)
+            } else {
+                0
+            },
         }
+    }
+}
+
+impl OverLife {
+    /// Precompute segment reciprocals once per emitter before sampling its live pool.
+    #[inline]
+    pub fn stepper(&self, want_head: bool, want_tail: bool) -> OverLifeStepper<'_> {
+        let mid = self.mid.clamp(1e-3, 1.0);
+        OverLifeStepper {
+            over_life: self,
+            mid,
+            inv_mid: 1.0 / mid,
+            inv_rest: 1.0 / (1.0 - mid).max(1e-3),
+            want_head,
+            want_tail,
+        }
+    }
+
+    /// Sample every ramp at normalized age `u` (0..1).
+    pub fn sample(&self, u: f32) -> OverLifeSample {
+        self.stepper(true, true).sample(u)
     }
 }
 

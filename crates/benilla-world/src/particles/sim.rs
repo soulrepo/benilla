@@ -16,15 +16,54 @@ use super::{
     EmitterFade, OwnerLoss, Particle, ParticleEmitter, ParticleTuning, MAX_PARTICLES,
 };
 
-/// The emitter-constant inputs of one integrator step ([`integrate_particle`]).
+/// The emitter-constant inputs of one integrator step ([`integrate_particle`]), with per-step
+/// gravity, drag, and follow/tumble flags hoisted once per emitter.
 struct StepEnv {
     dt: f32,
-    gravity: f32,
-    drag: f32,
-    anchored: bool,
+    grav_pos: Vec3,
+    grav_vel: Vec3,
+    drag_f: f32,
     kill_origin: Option<Vec3>,
     /// The frame's shared follow-delta vector, stored frame (zero when unauthored).
     follow: Vec3,
+    has_follow: bool,
+    has_tumble: bool,
+}
+
+impl StepEnv {
+    #[inline]
+    fn new(
+        dt: f32,
+        gravity: f32,
+        drag: f32,
+        anchored: bool,
+        kill_origin: Option<Vec3>,
+        follow: Vec3,
+        has_tumble: bool,
+    ) -> Self {
+        let gp = -0.5 * gravity * dt * dt;
+        let gv = -gravity * dt;
+        let (grav_pos, grav_vel) = if anchored {
+            (Vec3::new(0.0, gp, 0.0), Vec3::new(0.0, gv, 0.0))
+        } else {
+            (Vec3::new(0.0, 0.0, gp), Vec3::new(0.0, 0.0, gv))
+        };
+        let drag_f = if drag != 0.0 {
+            (dt * drag).min(1.0)
+        } else {
+            0.0
+        };
+        Self {
+            dt,
+            grav_pos,
+            grav_vel,
+            drag_f,
+            kill_origin,
+            follow,
+            has_follow: follow != Vec3::ZERO,
+            has_tumble,
+        }
+    }
 }
 
 /// One step of the reference integrator (`0x7b2680`): age and kill; the follow-delta add, skipped
@@ -32,8 +71,9 @@ struct StepEnv {
 /// (`pos.up −= ½·g·dt²`, `v.up −= g·dt`); drag `v −= min(dt·drag, 1)·v`. A kill-outbound emitter
 /// (`rt 0x800`) kills once `dot(stepVelocity, pos − origin) > 0`, with the pre-gravity velocity
 /// and the emitter origin in the stored frame. False is dead.
+#[inline]
 fn integrate_particle(p: &mut Particle, env: &StepEnv) -> bool {
-    let (dt, g) = (env.dt, env.gravity);
+    let dt = env.dt;
     p.age += dt;
     // Its own birth-sampled lifetime: the reference feeds each spawn the current lifespan.
     if p.age >= p.life {
@@ -42,29 +82,22 @@ fn integrate_particle(p: &mut Particle, env: &StepEnv) -> bool {
     // Follow-delta (file 0x4000, `0x7b2744`), skipped on the first integrate (particle+0xd).
     if p.fresh {
         p.fresh = false;
-    } else {
+    } else if env.has_follow {
         p.pos += env.follow;
     }
     // Model-particle tumble (`0x7b28e0`): a body-frame Rodrigues step, skipped under 1e-4.
-    // Quad particles always have `angvel == Vec3::ZERO`; skip the `sqrt` for them.
-    if p.angvel != Vec3::ZERO {
+    // Quad particles always have `angvel == Vec3::ZERO`; skip the check & `sqrt` for them.
+    if env.has_tumble && p.angvel != Vec3::ZERO {
         let theta = p.angvel.length();
         if theta > 1e-4 {
             p.quat = (p.quat * Quat::from_axis_angle(p.angvel / theta, theta * dt)).normalize();
         }
     }
     let step_vel = p.vel;
-    p.pos += p.vel * dt;
-    if env.anchored {
-        p.pos.y -= 0.5 * g * dt * dt;
-        p.vel.y -= g * dt;
-    } else {
-        p.pos.z -= 0.5 * g * dt * dt;
-        p.vel.z -= g * dt;
-    }
-    if env.drag != 0.0 {
-        let f = (dt * env.drag).min(1.0);
-        p.vel -= f * p.vel;
+    p.pos += p.vel * dt + env.grav_pos;
+    p.vel += env.grav_vel;
+    if env.drag_f != 0.0 {
+        p.vel -= env.drag_f * p.vel;
     }
     if let Some(origin) = env.kill_origin {
         if step_vel.dot(p.pos - origin) > 0.0 {
@@ -175,9 +208,13 @@ fn birth_age(is_burst: bool, dt: f32, rng: &mut u32) -> f32 {
 /// rides. Never an emitter or child-draw entity, so disjoint from the emitters' transform writes.
 #[derive(bevy::ecs::system::SystemParam)]
 pub(crate) struct Owners<'w, 's> {
-    transforms:
-        Query<'w, 's, &'static GlobalTransform, (Without<ParticleEmitter>, Without<ChildDraw>)>,
-    visibility: Query<'w, 's, &'static InheritedVisibility>,
+    transforms: Query<
+        'w,
+        's,
+        Ref<'static, GlobalTransform>,
+        (Without<ParticleEmitter>, Without<ChildDraw>),
+    >,
+    visibility: Query<'w, 's, Ref<'static, InheritedVisibility>>,
     /// The transport the owner's model rides, if any: world-mode particles' stored frame.
     rides: crate::ride_frame::RideFrames<'w, 's>,
     /// Quick emptiness check: skips the `ParentModel` chain walk when nobody rides a transport.
@@ -185,14 +222,20 @@ pub(crate) struct Owners<'w, 's> {
 }
 
 impl Owners<'_, '_> {
-    /// The owner's live world position; a frozen emitter's stored anchor goes stale.
-    fn at(&self, owner: Entity) -> Option<Vec3> {
-        self.transforms.get(owner).ok().map(|gt| gt.translation())
+    /// The owner's live world position and whether its transform changed this frame.
+    fn at_with_changed(&self, owner: Entity) -> Option<(Vec3, bool)> {
+        self.transforms
+            .get(owner)
+            .ok()
+            .map(|gt| (gt.translation(), gt.is_changed()))
     }
 
-    /// Is the owner's model undrawn (last propagate's verdict)? An unreadable owner is not hidden.
-    fn hidden(&self, owner: Entity) -> bool {
-        matches!(self.visibility.get(owner), Ok(v) if !v.get())
+    /// Is the owner's model undrawn (last propagate's verdict) and did visibility change?
+    fn hidden_with_changed(&self, owner: Entity) -> (bool, bool) {
+        match self.visibility.get(owner) {
+            Ok(v) => (!v.get(), v.is_changed()),
+            Err(_) => (false, false),
+        }
     }
 }
 
@@ -693,13 +736,18 @@ fn step_emitter(
         // own camera), draining ones (a frozen pool never empties), a vanished owner (it
         // drains). The subject is the owner's live position.
         let subject = match emitter.owner {
-            Some(o) => ctx.owners.at(o),
-            None => Some(emitter.anchor_pos),
+            Some(o) => ctx.owners.at_with_changed(o),
+            None => Some((emitter.anchor_pos, false)),
         };
         // And the owner's own draw verdict: an emitter is a world root, so a hide on its
         // model's hierarchy never reaches it.
-        let owner_hidden = emitter.owner.is_some_and(|o| ctx.owners.hidden(o));
-        if let Some(at) = subject {
+        let (owner_hidden, vis_changed) = emitter
+            .owner
+            .map_or((false, false), |o| ctx.owners.hidden_with_changed(o));
+        if let Some((at, pos_changed)) = subject {
+            if emitter.gated && ctx.gate_inputs_still && !pos_changed && !vis_changed {
+                return;
+            }
             // Generous sphere radius (at least 12 yd) prevents pop-in on camera turns while
             // freezing off-screen / behind-camera character and creature emitters.
             let cull_radius = emitter.water_bound.1.max(12.0);
@@ -764,7 +812,6 @@ fn step_emitter(
     // The water test's model frame, before `anchor` is shadowed: the instance root. A joint
     // owner only seeds the room walk, as a joint's transform is not the instance matrix.
     let water_model = (*anchor).or(*owner);
-    let water_gt = (*anchor).and_then(|e| ctx.owners.transforms.get(e).ok().copied());
     let water_bound = *water_bound;
     *age += dt;
     let (clock_seq, elapsed_s) = match *host {
@@ -839,12 +886,16 @@ fn step_emitter(
     }
     // Dormant: nothing live, nothing draining, not emitting at this clock. Judged after the
     // owner-loss and drain blocks and the clock, which must run every frame.
+    let mut emitting_cached: Option<bool> = None;
     if particles.is_empty()
         && !*draining
         && children.iter().all(|c| c.particles.is_empty())
-        && !def.timing.emitting(clock_seq, elapsed_s, gseq_now)
     {
-        return;
+        let em = def.timing.emitting(clock_seq, elapsed_s, gseq_now);
+        if !em {
+            return;
+        }
+        emitting_cached = Some(true);
     }
     if let Some(gt) = owner_gt {
         if *last_owner_gt != Some(gt) {
@@ -858,16 +909,23 @@ fn step_emitter(
         * fade
             .as_ref()
             .map_or(1.0, |f| f.distance_alpha(ctx.cam_pos));
-    // The model's live translation, or the last known while the pool drains.
-    match *anchor {
-        Some(a) => {
-            if let Ok(gt) = ctx.owners.transforms.get(a) {
-                *anchor_pos = gt.translation();
+    // The model's live translation, or the last known while the pool drains (reused as `water_gt`).
+    let water_gt = match *anchor {
+        Some(a) => match ctx.owners.transforms.get(a) {
+            Ok(gt) => {
+                let g = *gt;
+                *anchor_pos = g.translation();
+                Some(g)
             }
+            Err(_) => None,
+        },
+        None => {
+            if owner.is_none() {
+                *anchor_pos = placement.translation;
+            }
+            None
         }
-        None if owner.is_none() => *anchor_pos = placement.translation,
-        None => {} // joint-owned, unanchored (placed doodads): the spawn placement stands
-    }
+    };
     // `$WOW_EMIT_DUMP`'s model, taken before `anchor` is shadowed below.
     let dump_owner = (*host).or(*anchor);
 
@@ -882,7 +940,7 @@ fn step_emitter(
                     .transforms
                     .get(t)
                     .ok()
-                    .map(|gt| (t, crate::ride_frame::ride_matrix(gt)))
+                    .map(|gt| (t, crate::ride_frame::ride_matrix(&gt)))
             })
     } else {
         None
@@ -919,12 +977,23 @@ fn step_emitter(
 
     // 0b. The emitter-motion terms feed off the origin's one-frame Δ in the stored frame
     //     (`rt+0x22c`, the translation row of `rt+0x1fc`), refreshed every frame (`rt+0x248`,
-    //     `0x7b5265`). Deviation: in model mode the reference adds the raw world vector to
-    //     local coordinates; we fold it into the local frame, because our world axes are
-    //     Bevy's, not WoW's.
-    let emitter_world = emit_place.transform_point(wow_to_bevy(def.position));
-    let emitter_delta = emitter_prev.map_or(Vec3::ZERO, |prev| emitter_world - prev);
-    *emitter_prev = Some(emitter_world);
+    //     `0x7b5265`). Skip the transform and length/sqrt when no feature consumes `emitter_world`.
+    let needs_emitter_world = def.follow_emitter()
+        || def.inherits_emitter_motion()
+        || (def.kill_outbound() && anchored)
+        || dump.is_some();
+    let emitter_world = if needs_emitter_world {
+        emit_place.transform_point(wow_to_bevy(def.position))
+    } else {
+        Vec3::ZERO
+    };
+    let emitter_delta = if def.follow_emitter() || def.inherits_emitter_motion() {
+        let d = emitter_prev.map_or(Vec3::ZERO, |prev| emitter_world - prev);
+        *emitter_prev = Some(emitter_world);
+        d
+    } else {
+        Vec3::ZERO
+    };
     // R(+Z, 90°) is applied at emission, so stored vectors are post-R and these folds R-free;
     // the reference folds it in its draw matrix, an equivalent composition.
     // World to the stored frame: the identity in world mode.
@@ -937,11 +1006,15 @@ fn step_emitter(
             ))
         }
     };
-    let fraction = follow_fraction(def, emitter_delta.length() / dt);
-    let follow = if fraction == 0.0 || emitter_delta == Vec3::ZERO {
-        Vec3::ZERO
+    let follow = if def.follow_emitter() && emitter_delta != Vec3::ZERO {
+        let fraction = follow_fraction(def, emitter_delta.length() / dt);
+        if fraction == 0.0 {
+            Vec3::ZERO
+        } else {
+            to_stored(fraction * emitter_delta, &emit_place)
+        }
     } else {
-        to_stored(fraction * emitter_delta, &emit_place)
+        Vec3::ZERO
     };
     // Velocity inherit (file 0x40): the 30 Hz trigger, zeroed with nothing live (rt+0x64).
     if def.inherits_emitter_motion() {
@@ -958,32 +1031,35 @@ fn step_emitter(
     // 1. Integrate the live pool ([`integrate_particle`]): up is WoW +Z in model mode and Bevy
     //    +Y in world mode; gravity is read live each frame, as the reference does. Sample only
     //    gravity here and defer the other eight birth-only channels until a birth (or emit dump).
-    let g = def.params.sample_gravity(clock_seq, elapsed_s, gseq_now);
-    let drag = def.drag;
-    // Kill-outbound: the emitter's live origin in the stored frame, composed like a birth.
-    let kill_origin = def.kill_outbound().then(|| {
-        if anchored {
-            emitter_world
-        } else {
-            Vec3::from(def.position)
-        }
-    });
-    let env = StepEnv {
-        dt,
-        gravity: g,
-        drag,
-        anchored,
-        kill_origin,
-        follow,
-    };
-    particles.retain_mut(|p| integrate_particle(p, &env));
+    if !particles.is_empty() {
+        let g = def.params.sample_gravity(clock_seq, elapsed_s, gseq_now);
+        // Kill-outbound: the emitter's live origin in the stored frame, composed like a birth.
+        let kill_origin = def.kill_outbound().then(|| {
+            if anchored {
+                emitter_world
+            } else {
+                Vec3::from(def.position)
+            }
+        });
+        let env = StepEnv::new(
+            dt,
+            g,
+            def.drag,
+            anchored,
+            kill_origin,
+            follow,
+            def.geometry_model.is_some(),
+        );
+        particles.retain_mut(|p| integrate_particle(p, &env));
+    }
 
     // 2. Emit: [`accumulate_emission`] owes births from a continuous pour or a burst's rising
     //    edge (`0x718ec8`), at the rate track step-sampled on the clip clock; the enabled track
     //    (file +0x1dc) gates new births only. The reference's one particle distance mechanism
     //    is this emission LOD (`0x7b5550`): × clamp(1 − (camDist − 50)·0.02, 0.25, 1), then
     //    × `particleDensity`.
-    let emitting = !*draining && def.timing.emitting(clock_seq, elapsed_s, gseq_now);
+    let emitting = !*draining
+        && emitting_cached.unwrap_or_else(|| def.timing.emitting(clock_seq, elapsed_s, gseq_now));
     let rate = def.timing.rate(clock_seq, elapsed_s, gseq_now);
     let dist_lod =
         (1.0 - (placement.translation.distance(e_cam_pos) - 50.0) * 0.02).clamp(0.25, 1.0);
@@ -1101,14 +1177,15 @@ fn step_emitter(
             anchored,
             &emit_place,
         );
-        let c_env = StepEnv {
+        let c_env = StepEnv::new(
             dt,
-            gravity: c_now.gravity,
-            drag: child.def.drag,
+            c_now.gravity,
+            child.def.drag,
             anchored,
-            kill_origin: None,
-            follow: Vec3::ZERO,
-        };
+            None,
+            Vec3::ZERO,
+            child.def.geometry_model.is_some(),
+        );
         child
             .particles
             .retain_mut(|p| integrate_particle(p, &c_env));
@@ -1121,13 +1198,15 @@ fn step_emitter(
     } else {
         placement.translation
     };
-    if entity_tf.as_ref().translation != anchor {
-        entity_tf.translation = anchor;
-    }
-    // Written directly for same-frame readers: we run after propagation, at the world root.
-    let next_global = GlobalTransform::from(*entity_tf.as_ref());
-    if *entity_global.as_ref() != next_global {
-        *entity_global = next_global;
+    if entity_tf.as_ref().translation != anchor || entity_global.as_ref().translation() != anchor {
+        if entity_tf.as_ref().translation != anchor {
+            entity_tf.translation = anchor;
+        }
+        // Written directly for same-frame readers: we run after propagation, at the world root.
+        let next_global = GlobalTransform::from(*entity_tf.as_ref());
+        if *entity_global.as_ref() != next_global {
+            *entity_global = next_global;
+        }
     }
     let frame = DrawFrame {
         anchored,
@@ -1507,14 +1586,7 @@ mod tests {
     }
 
     fn env(kill_origin: Option<Vec3>, follow: Vec3) -> StepEnv {
-        StepEnv {
-            dt: 0.1,
-            gravity: 0.0,
-            drag: 0.0,
-            anchored: true,
-            kill_origin,
-            follow,
-        }
+        StepEnv::new(0.1, 0.0, 0.0, true, kill_origin, follow, true)
     }
 
     /// `0x7b2680`: the pre-drag step velocity against the updated position.
