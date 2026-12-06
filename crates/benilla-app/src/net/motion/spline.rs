@@ -940,6 +940,8 @@ pub(in crate::net) fn ground_clamp_creatures(
             Has<crate::transport::TransportRider>,
             // A create or movement block posed it this frame.
             Has<FromBlock>,
+            // Outside the padded frustum or in a PVS-culled WMO room for >=0.5 s.
+            Has<benilla_world::rig_anim::AnimParked>,
         ),
         // A mount is a model of its unit with no movement of its own (`0x607a00`), and its
         // `Transform` is host-local: a world probe there would sink it under the rider.
@@ -974,6 +976,7 @@ pub(in crate::net) fn ground_clamp_creatures(
         mut motion,
         rider,
         from_block,
+        parked,
     ) in &mut q
     {
         visited += 1;
@@ -1048,6 +1051,32 @@ pub(in crate::net) fn ground_clamp_creatures(
             continue; // in-liquid: the wire Z is the creature's swim depth
         }
         let xz = [t.translation.x, t.translation.z];
+        // Fast path for settled idle creatures: skip `granted`/`move_word`/`water_walking` work
+        // when no spline is active, no create/movement block arrived, and the pose is unchanged.
+        if spline.is_none() && !from_block && !legacy {
+            if let Some(c) = clamped.as_deref() {
+                if !c.swam
+                    && !c.flew
+                    && c.path.is_none()
+                    && c.fall.is_none()
+                    && c.xz == xz
+                    && c.y_written == t.translation.y
+                {
+                    held += 1;
+                    continue;
+                }
+            }
+        }
+        // Off-screen / PVS-culled walking spline creatures keep the server's path Z instead of
+        // running multi-sweep Avian `walker_step` queries; clearing `path` ensures a single-ray
+        // settle runs as soon as they re-enter the padded frustum.
+        if spline.is_some() && parked {
+            if let Some(c) = clamped.as_deref_mut().filter(|c| c.path.is_some()) {
+                c.path = None;
+            }
+            skipped += 1;
+            continue;
+        }
         // The granted modes change the ray's answer, so they join the cache gate below.
         let granted = modes.copied().unwrap_or_default();
         // A Y other than the one our last clamp left was written by the unit's position owner and
@@ -1287,7 +1316,7 @@ pub(in crate::net) fn ground_clamp_creatures(
 
     let trace_clmp = benilla_assets::trace::enabled_for("clmp");
     for job in jobs.iter() {
-        let Ok((_, _, _, mut t, mut clamped, _, _, _, mut motion, _, _)) = q.get_mut(job.entity)
+        let Ok((_, _, _, mut t, mut clamped, _, _, _, mut motion, _, _, _)) = q.get_mut(job.entity)
         else {
             continue;
         };

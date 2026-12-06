@@ -581,6 +581,7 @@ pub(in crate::net) fn extrapolate_remote_units(
     // When each mover last wrote a `rem` line.
     mut sampled: Local<bevy::platform::collections::HashMap<Entity, f64>>,
     mut jobs: Local<Vec<ReckonJob>>,
+    mut dirty: Local<Vec<Entity>>,
     mut q: Query<
         (
             Entity,
@@ -609,13 +610,19 @@ pub(in crate::net) fn extrapolate_remote_units(
     let idle_off = idle_gate_disabled();
     let trace_enabled = benilla_assets::trace::enabled();
 
-    // Pass 1: collect integrating remote movers that require a world collision sweep.
+    // Pass 1: single read-only scan over all remote movers — settled stationary units skip Pass 3
+    // completely, translating/airborne movers queue for Pass 2 collision sweeps, and all other
+    // active units queue into `dirty` for Pass 3.
     jobs.clear();
-    if !flat {
-        for (e, _, rm, speeds, _, _, riding, _, granted, _, _) in q.iter() {
-            let afloat = rm.flags & move_flags::SWIMMING != 0;
-            let integrating = rm.flags & move_flags::INTEGRATED != 0 || idle_off;
-            if !integrating || afloat || riding {
+    dirty.clear();
+    for (e, t, rm, speeds, twist, latched, riding, _, granted, _, store) in q.iter_mut() {
+        let afloat = rm.flags & move_flags::SWIMMING != 0;
+        let integrating = rm.flags & move_flags::INTEGRATED != 0 || idle_off;
+        if !flat && integrating && !afloat && !riding {
+            let airborne = rm.flags & move_flags::FALLING != 0;
+            let translating = airborne || (rm.flags & move_flags::ANY_MOVE != 0);
+            if !idle_off && !translating {
+                dirty.push(e);
                 continue;
             }
             let step = match rm.fired_at_ms {
@@ -629,9 +636,9 @@ pub(in crate::net) fn extrapolate_remote_units(
             let s = speeds.map_or_else(MoveSpeeds::default, |u| u.0);
             let modes = rm.flags | granted.map_or(0, |m| m.0);
             let (pos, orientation, vertical_velocity, speed) = rm.advance(s, step.as_secs_f32());
-            let airborne = rm.flags & move_flags::FALLING != 0;
             // Pure turning-in-place with no translation or fall needs no world collision sweep.
             if !idle_off && !airborne && pos == rm.wow_pos {
+                dirty.push(e);
                 continue;
             }
             jobs.push(ReckonJob {
@@ -646,56 +653,14 @@ pub(in crate::net) fn extrapolate_remote_units(
                 modes,
                 step,
             });
+            continue;
         }
-        // Pass 2: resolve world sweeps in parallel when four or more movers are active.
-        if jobs.len() >= 4 {
-            let pool = bevy::tasks::ComputeTaskPool::get();
-            let threads = pool.thread_num().max(1);
-            let chunk_size = jobs.len().div_ceil(threads).max(1);
-            let world_ref = &world;
-            pool.scope(|s| {
-                for chunk in jobs.chunks_mut(chunk_size) {
-                    s.spawn(async move {
-                        for job in chunk {
-                            (job.pos, job.held) = reckon_world_step(
-                                job.entity,
-                                job.from_wow,
-                                job.pos,
-                                job.airborne,
-                                job.modes,
-                                job.step,
-                                world_ref,
-                            );
-                        }
-                    });
-                }
-            });
-        } else {
-            for job in jobs.iter_mut() {
-                (job.pos, job.held) = reckon_world_step(
-                    job.entity,
-                    job.from_wow,
-                    job.pos,
-                    job.airborne,
-                    job.modes,
-                    job.step,
-                    &world,
-                );
-            }
-        }
-    }
-
-    // Pass 3: apply reckoned poses, pre-fire reconcile, and transform/twist updates.
-    let mut job_idx = 0usize;
-    for (e, mut t, mut rm, speeds, twist, latched, riding, guid, granted, net, store) in &mut q {
-        let has_job = job_idx < jobs.len() && jobs[job_idx].entity == e;
-        // Fast path for settled stationary remote units: skip `reckon`, trig, and `DerefMut`
-        // change-detection churn when nothing can change this frame.
-        if !has_job
-            && !idle_off
+        // Fast path for settled stationary remote units (including stationary swimmers): skip
+        // Pass 3 entirely when nothing can change this frame.
+        if !idle_off
             && !trace_enabled
             && !latched
-            && rm.flags & (move_flags::INTEGRATED | move_flags::SWIMMING) == 0
+            && rm.flags & move_flags::INTEGRATED == 0
             && rm.fired_at_ms.is_none()
             && rm.pending.is_empty()
             && rm.vertical_velocity == 0.0
@@ -707,6 +672,58 @@ pub(in crate::net) fn extrapolate_remote_units(
         {
             continue;
         }
+        dirty.push(e);
+    }
+
+    // Pass 2: resolve world sweeps in parallel when two or more movers are active.
+    if jobs.len() >= 2 {
+        let pool = bevy::tasks::ComputeTaskPool::get();
+        let threads = pool.thread_num().max(1);
+        let chunk_size = jobs.len().div_ceil(threads).max(1);
+        let world_ref = &world;
+        pool.scope(|s| {
+            for chunk in jobs.chunks_mut(chunk_size) {
+                s.spawn(async move {
+                    for job in chunk {
+                        (job.pos, job.held) = reckon_world_step(
+                            job.entity,
+                            job.from_wow,
+                            job.pos,
+                            job.airborne,
+                            job.modes,
+                            job.step,
+                            world_ref,
+                        );
+                    }
+                });
+            }
+        });
+    } else {
+        for job in jobs.iter_mut() {
+            (job.pos, job.held) = reckon_world_step(
+                job.entity,
+                job.from_wow,
+                job.pos,
+                job.airborne,
+                job.modes,
+                job.step,
+                &world,
+            );
+        }
+    }
+
+    // Pass 3: apply reckoned poses, pre-fire reconcile, and transform/twist updates ONLY for
+    // movers with a Pass 2 job or flagged dirty in Pass 1.
+    for (target, job) in jobs
+        .iter()
+        .map(|j| (j.entity, Some(j)))
+        .chain(dirty.iter().map(|&e| (e, None)))
+    {
+        let Ok((e, mut t, mut rm, speeds, twist, latched, riding, guid, granted, net, store)) =
+            q.get_mut(target)
+        else {
+            continue;
+        };
         // The window this mover steps: the frame's, or its rest past a move the tick fired in it.
         // Check `is_some()` via `Deref` before `.take()` so an already-`None` unit does not trip
         // `Changed<RemoteMotion>` every frame.
@@ -741,9 +758,7 @@ pub(in crate::net) fn extrapolate_remote_units(
             vertical_velocity,
             speed,
             held,
-        } = if has_job {
-            let job = &jobs[job_idx];
-            job_idx += 1;
+        } = if let Some(job) = job {
             Reckoned {
                 pos: job.pos,
                 orientation: job.orientation,
@@ -924,6 +939,9 @@ impl RemoteMotion {
 
     /// One frame of dead-reckoning: `(position, facing, vertical speed, horizontal speed)`.
     pub(super) fn advance(&self, speeds: MoveSpeeds, dt: f32) -> ([f32; 3], f32, f32, f32) {
+        if self.flags & move_flags::INTEGRATED == 0 {
+            return (self.wow_pos, self.orientation, 0.0, 0.0);
+        }
         // Airborne, the direction and turn flags are ignored.
         if self.flags & move_flags::FALLING != 0 {
             let mut pos = self.wow_pos;
