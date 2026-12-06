@@ -1354,8 +1354,18 @@ impl UiScript {
         self.resolve_and_measure();
         event::fire_size_changes(&self.lua);
         // The EditBox's own `OnSizeChanged` (`0x77a8d0`) runs after the script fire and re-seats a
-        // resized box's text, which the reference's drain resolves in the same pass.
-        let reseated = editbox::reseat_resized(&mut self.model_mut());
+        // resized box's text, which the reference's drain resolves in the same pass. When no layout
+        // solve has run since the last check, no EditBox's rect can have resized.
+        let reseated = {
+            let mut model = self.model_mut();
+            let solves = model.layout_solves;
+            if model.last_editbox_reseat_solves == Some(solves) {
+                false
+            } else {
+                model.last_editbox_reseat_solves = Some(solves);
+                editbox::reseat_resized(&mut model)
+            }
+        };
         if reseated {
             self.resolve_and_measure();
         }

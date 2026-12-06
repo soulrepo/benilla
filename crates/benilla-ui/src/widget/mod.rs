@@ -183,6 +183,8 @@ pub struct Frame {
     pub alpha: u8,
     /// The frame's own Show/Hide bit (`+0xd0`, default true).
     pub shown: bool,
+    /// Whether this frame currently has a Lua `OnUpdate` handler registered (`SetScript`).
+    pub has_on_update: bool,
     /// `shown` and every ancestor effectively visible (`+0xd4`).
     pub effective_visible: bool,
     /// The frame's own load window (`+0x114`): set by the pre-load hook (`0x7697c2`), cleared as
@@ -375,6 +377,9 @@ pub struct WidgetArena {
     minimap_kinds: Vec<FrameHandle>,
     /// The live EditBoxes, kept the same way, for the resize re-seat (`reseat_resized`).
     editbox_kinds: Vec<FrameHandle>,
+    /// The live MessageFrames and ScrollingMessageFrames, kept the same way, so post-resolve and
+    /// line-measure sweeps skip the rest of the arena.
+    message_kinds: Vec<FrameHandle>,
 }
 
 impl Default for WidgetArena {
@@ -426,6 +431,7 @@ impl WidgetArena {
             tooltip_kinds: Vec::new(),
             minimap_kinds: Vec::new(),
             editbox_kinds: Vec::new(),
+            message_kinds: Vec::new(),
         }
     }
 
@@ -449,6 +455,10 @@ impl WidgetArena {
 
     pub fn editbox_kinds(&self) -> &[FrameHandle] {
         &self.editbox_kinds
+    }
+
+    pub fn message_kinds(&self) -> &[FrameHandle] {
+        &self.message_kinds
     }
 
     // ── Read access ────────────────────────────────────────────────────────────────────────────
@@ -672,6 +682,7 @@ impl WidgetArena {
             level: 0,
             alpha,
             shown,
+            has_on_update: false,
             effective_visible: shown && parent_visible,
             load_window: false,
             // The ctor zeroes the layout flags (`0x767680`); the load sets the bit.
@@ -779,6 +790,12 @@ impl WidgetArena {
         if matches!(kind, FrameKind::Minimap) {
             self.minimap_kinds.push(handle);
         }
+        if matches!(
+            kind,
+            FrameKind::MessageFrame | FrameKind::ScrollingMessageFrame
+        ) {
+            self.message_kinds.push(handle);
+        }
         self.bump_draw_order();
         self.bump_pick_order();
         handle
@@ -820,6 +837,7 @@ impl WidgetArena {
         self.tooltip_kinds.retain(|&t| t != h);
         self.minimap_kinds.retain(|&t| t != h);
         self.editbox_kinds.retain(|&t| t != h);
+        self.message_kinds.retain(|&t| t != h);
 
         for c in children {
             self.destroy(c);

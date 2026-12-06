@@ -1062,6 +1062,7 @@ impl UiScript {
             layout_touched,
             layout_verify_recheck,
             layout_solves,
+            mouse_rect_gen,
             layout_last_scope,
             layout_rounds,
             pending_size_changed,
@@ -1471,6 +1472,7 @@ impl UiScript {
                     Some(r) => {
                         if resolved.get(&h) != Some(&r) {
                             resolved.insert(h, r);
+                            *mouse_rect_gen = mouse_rect_gen.wrapping_add(1);
                             changed = true;
                             // The rect store's callback runs `0x764a20` (`0x76b648`).
                             if let Some(f) = arena.frame(h) {
@@ -1480,6 +1482,7 @@ impl UiScript {
                     }
                     None => {
                         if resolved.remove(&h).is_some() {
+                            *mouse_rect_gen = mouse_rect_gen.wrapping_add(1);
                             changed = true;
                         }
                     }
@@ -2047,6 +2050,9 @@ impl UiScript {
     /// [`UiScript::resolve`], answer with [`UiScript::set_measured_text`], and resolve again.
     pub fn fontstrings_needing_measure(&mut self) -> Vec<MeasureRequest> {
         let mut model = self.model_mut();
+        if matches!(&model.measure_dirty, Some(v) if v.is_empty()) && !layout_verify_enabled() {
+            return Vec::new();
+        }
         // Every FontString with text, sized or not: `GetStringWidth` answers the natural width.
         // The ledger (`Model::touch_measure`) re-arms empty, so a second ask this frame sees only
         // the writes since the first; `None` walks every region.

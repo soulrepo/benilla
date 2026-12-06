@@ -50,6 +50,23 @@ pub mod prelude {
 // The state
 // ─────────────────────────────────────────────────────────────────────────────────────────────
 
+/// Rooted interned keys cached per VM for [`Lua::call_frame_update`] so firing `OnUpdate`
+/// handlers avoids re-interning 6 strings on every widget every frame.
+struct UpdateKeys {
+    vm_id: u64,
+    scripts_name: std::string::String,
+    wrappers_name: std::string::String,
+    error_fn_name: std::string::String,
+    scripts_k: benilla_lua::Value,
+    on_update_k: benilla_lua::Value,
+    wrappers_k: benilla_lua::Value,
+    err_k: benilla_lua::Value,
+    this_k: benilla_lua::value::StrRef,
+    arg1_k: benilla_lua::value::StrRef,
+    /// Collector roots keeping the six interned strings live in `vm_id`.
+    _roots: [RefH; 6],
+}
+
 pub(crate) struct Inner {
     /// The VM, owned here (`Box::into_raw`, freed in `drop`) and reached through `cur`. A raw
     /// pointer, not a `Box`: a `Box` asserts unique access, which every reference `cur` makes
@@ -67,6 +84,8 @@ pub(crate) struct Inner {
     lent: Cell<bool>,
     /// Callbacks of this state running now, outermost first.
     depth: Cell<u32>,
+    /// Cached rooted strings for [`Lua::call_frame_update`].
+    update_keys: RefCell<Option<UpdateKeys>>,
 }
 
 const LENT: &str =
@@ -393,6 +412,7 @@ impl Lua {
             family,
             lent: Cell::new(false),
             depth: Cell::new(0),
+            update_keys: RefCell::new(None),
         }));
         let host: std::rc::Weak<dyn Any> = Rc::downgrade(&lua.0) as std::rc::Weak<dyn Any>;
         // Host code the VM runs from inside (a freed closure's destructors) runs as a callback
@@ -1121,34 +1141,88 @@ impl Lua {
         id: u32,
         elapsed: f64,
     ) -> Result<UpdateCall> {
+        let (scripts_k, on_update_k, wrappers_k, err_k, this_k, arg1_k) = {
+            let vm_id = self.vm().vm_id();
+            let mut slot = self.0.update_keys.borrow_mut();
+            let hit = slot.as_ref().is_some_and(|k| {
+                k.vm_id == vm_id
+                    && k.scripts_name == scripts_key
+                    && k.wrappers_name == wrappers_key
+                    && k.error_fn_name == error_fn_key
+            });
+            if !hit {
+                let (sk, ok, wk, ek, tk, ak) = {
+                    let vm = self.vm();
+                    (
+                        vm.str(scripts_key.as_bytes()),
+                        vm.str(b"OnUpdate"),
+                        vm.str(wrappers_key.as_bytes()),
+                        vm.str(error_fn_key.as_bytes()),
+                        vm.heap.intern(b"this"),
+                        vm.heap.intern(b"arg1"),
+                    )
+                };
+                let roots = [
+                    self.make_ref(sk),
+                    self.make_ref(ok),
+                    self.make_ref(wk),
+                    self.make_ref(ek),
+                    self.make_ref(benilla_lua::Value::Str(tk)),
+                    self.make_ref(benilla_lua::Value::Str(ak)),
+                ];
+                *slot = Some(UpdateKeys {
+                    vm_id,
+                    scripts_name: scripts_key.to_owned(),
+                    wrappers_name: wrappers_key.to_owned(),
+                    error_fn_name: error_fn_key.to_owned(),
+                    scripts_k: sk,
+                    on_update_k: ok,
+                    wrappers_k: wk,
+                    err_k: ek,
+                    this_k: tk,
+                    arg1_k: ak,
+                    _roots: roots,
+                });
+            }
+            let k = slot.as_ref().expect("populated");
+            (
+                k.scripts_k,
+                k.on_update_k,
+                k.wrappers_k,
+                k.err_k,
+                k.this_k,
+                k.arg1_k,
+            )
+        };
         let vm = self.vm();
         let reg = vm.registry;
-        let scripts_k = vm.str(scripts_key.as_bytes());
-        let Some(scripts_t) = vm.heap.table(reg).get(scripts_k).as_table() else {
+        let Some(scripts_t) = vm.heap.table(reg).get_str(scripts_k).as_table() else {
             return Ok(UpdateCall::NoHandler);
         };
-        let id_k = benilla_lua::Value::Num(f64::from(id));
-        let Some(per_t) = vm.heap.table(scripts_t).get(id_k).as_table() else {
+        let id_i = i32::try_from(id).ok();
+        let per_v = match id_i {
+            Some(k) => vm.heap.table(scripts_t).get_int(k),
+            None => vm.heap.table(scripts_t).get(benilla_lua::Value::Num(f64::from(id))),
+        };
+        let Some(per_t) = per_v.as_table() else {
             return Ok(UpdateCall::NoHandler);
         };
-        let on_update_k = vm.str(b"OnUpdate");
-        let func = vm.heap.table(per_t).get(on_update_k);
+        let func = vm.heap.table(per_t).get_str(on_update_k);
         if !matches!(func.unpack(), V::Func(_)) {
             return Ok(UpdateCall::NoHandler);
         }
-        let wrappers_k = vm.str(wrappers_key.as_bytes());
-        let wrapper = match vm.heap.table(reg).get(wrappers_k).as_table() {
-            Some(wt) => vm.heap.table(wt).get(id_k),
+        let wrapper = match vm.heap.table(reg).get_str(wrappers_k).as_table() {
+            Some(wt) => match id_i {
+                Some(k) => vm.heap.table(wt).get_int(k),
+                None => vm.heap.table(wt).get(benilla_lua::Value::Num(f64::from(id))),
+            },
             None => benilla_lua::Value::Nil,
         };
         if !matches!(wrapper.unpack(), V::Table(_)) {
             return Ok(UpdateCall::NoWrapper);
         }
-        let err_k = vm.str(error_fn_key.as_bytes());
-        let err_v = vm.heap.table(reg).get(err_k);
+        let err_v = vm.heap.table(reg).get_str(err_k);
         let handler = matches!(err_v.unpack(), V::Func(_)).then_some(err_v);
-        let this_k = vm.heap.intern(b"this");
-        let arg1_k = vm.heap.intern(b"arg1");
         let sets = [(this_k, wrapper), (arg1_k, benilla_lua::Value::Num(elapsed))];
         vm.call_with_globals(func, &sets, handler)
             .map(|()| UpdateCall::Called)

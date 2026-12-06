@@ -46,7 +46,6 @@ macro_rules! disjoint_set {
         $(#[$meta])*
         $vis struct $name<'w, 's> {
             states: &'s mut $state,
-            meta: bevy::ecs::system::SystemMeta,
             world: bevy::ecs::world::unsafe_world_cell::UnsafeWorldCell<'w>,
             change_tick: bevy::ecs::change_detection::Tick,
             /// The tick and member of the lend running now, while the census watches writes.
@@ -56,6 +55,7 @@ macro_rules! disjoint_set {
 
         #[doc(hidden)]
         $vis struct $state {
+            meta: Option<bevy::ecs::system::SystemMeta>,
             $($(#[cfg($cfg)])? $field: crate::script_calls::disjoint::Lent<<$ty as bevy::ecs::system::SystemParam>::State>,)*
         }
 
@@ -69,6 +69,7 @@ macro_rules! disjoint_set {
 
             fn init_state(world: &mut bevy::ecs::world::World) -> Self::State {
                 Box::new($state {
+                    meta: None,
                     $(
                         $(#[cfg($cfg)])?
                         $field: crate::script_calls::disjoint::Lent {
@@ -149,9 +150,15 @@ macro_rules! disjoint_set {
                 world: bevy::ecs::world::unsafe_world_cell::UnsafeWorldCell<'w>,
                 change_tick: bevy::ecs::change_detection::Tick,
             ) -> Self::Item<'w, 's> {
+                if state
+                    .meta
+                    .as_ref()
+                    .is_none_or(|m| m.get_last_run() != meta.get_last_run())
+                {
+                    state.meta = Some(meta.clone());
+                }
                 $name {
                     states: &mut **state,
-                    meta: meta.clone(),
                     world,
                     change_tick,
                     #[cfg(debug_assertions)]
@@ -195,12 +202,13 @@ macro_rules! disjoint_set {
                     #[cfg(not(debug_assertions))]
                     let change_tick = self.change_tick;
                     self.states.$field.lent = true;
+                    let meta = self.states.meta.as_ref().expect("set in get_param");
                     // SAFETY: the set registered this member's access, and `&mut self` keeps
                     // every other member of the set unlent while this one lives.
                     unsafe {
                         <$ty as bevy::ecs::system::SystemParam>::get_param(
                             &mut self.states.$field.state,
-                            &self.meta,
+                            meta,
                             self.world,
                             change_tick,
                         )

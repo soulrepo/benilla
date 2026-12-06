@@ -141,7 +141,7 @@ impl UiScript {
                 (None, Some(_)) => sc.dynamic.pop().map(|HeapEntry(p, h)| (p, h)),
                 (None, None) => None,
             } {
-                let (on_update, kind_update) = {
+                let (on_update, kind_update, fire_scroll_only) = {
                     let mut model = self.model_mut();
                     let Some(f) = model.arena.frame(h) else {
                         continue;
@@ -155,24 +155,88 @@ impl UiScript {
                     // Fixed before the `OnUpdate` runs: one virtual call does both, so a frame that
                     // hides itself in its `OnUpdate` still takes its kind's update.
                     let kind_update = f.kind.kind_update().filter(|_| here);
-                    let on_update = here
-                        && model
-                            .scripts
-                            .get(&h)
-                            .is_some_and(|s| s.contains("OnUpdate"));
+                    let on_update = here && f.has_on_update;
                     // The plate's override runs first and tail-calls the script (`0x7cb950`).
                     if here && !sc.plates.is_empty() {
                         super::nameplate::update(&mut model, h, elapsed);
                     }
-                    // Fast path: a StatusBar with no `OnUpdate` runs inline under this borrow and
-                    // cannot fire Lua or link/unlink frames, avoiding two extra `model_mut()` locks.
-                    if !on_update && kind_update == Some(KindUpdate::StatusBar) {
-                        statusbar::update(&mut model, h);
-                        continue;
+                    // Fast paths: when a frame has no `OnUpdate`, run pure-state updates or skip
+                    // no-op kind updates inline under this borrow, avoiding two extra `model_mut()`
+                    // locks and a link-log drain.
+                    let mut fire_scroll_only = false;
+                    if !on_update {
+                        match kind_update {
+                            Some(KindUpdate::StatusBar) => {
+                                statusbar::update(&mut model, h);
+                                continue;
+                            }
+                            Some(KindUpdate::Tooltip) => {
+                                if matches!(
+                                    model.arena.frame(h).map(|f| &f.kind_state),
+                                    Some(crate::widget::KindState::Tooltip(t))
+                                        if t.fade_left.is_none()
+                                ) {
+                                    continue;
+                                }
+                            }
+                            Some(KindUpdate::EditBox) => {
+                                if model.focused_editbox != Some(h)
+                                    && matches!(
+                                        model.arena.frame(h).map(|f| &f.kind_state),
+                                        Some(crate::widget::KindState::EditBox(eb))
+                                            if eb.dirty == 0 && !eb.relayout_owed
+                                    )
+                                {
+                                    continue;
+                                }
+                            }
+                            Some(KindUpdate::ScrollFrame) => {
+                                let rect = model.frame_rects.get(&h).copied();
+                                if let Some(crate::widget::KindState::Scroll(s)) =
+                                    model.arena.frame_mut(h).map(|f| &mut f.kind_state)
+                                {
+                                    if let Some(r) = rect {
+                                        let size = [r.width(), r.height()];
+                                        let eps = crate::layout::SIZE_EPS;
+                                        if (f64::from(size[0]) - f64::from(s.seen_size[0])).abs()
+                                            >= eps
+                                            || (f64::from(size[1]) - f64::from(s.seen_size[1]))
+                                                .abs()
+                                                >= eps
+                                        {
+                                            s.range_dirty = true;
+                                        }
+                                        s.seen_size = size;
+                                    }
+                                    if !s.range_dirty {
+                                        continue;
+                                    }
+                                }
+                            }
+                            Some(
+                                KindUpdate::MessageFrame | KindUpdate::ScrollingMessageFrame,
+                            ) => {
+                                messageframe::update(&mut model, h, elapsed);
+                                let pending_scroll = matches!(
+                                    model.arena.frame(h).map(|f| &f.kind_state),
+                                    Some(crate::widget::KindState::ScrollingMessage(smf))
+                                        if smf.scroll_changes != 0
+                                );
+                                if !pending_scroll {
+                                    continue;
+                                }
+                                fire_scroll_only = true;
+                            }
+                            _ => {}
+                        }
                     }
-                    (on_update.then(|| model.frame_id(h)), kind_update)
+                    (
+                        on_update.then(|| model.frame_id(h)),
+                        (!fire_scroll_only).then_some(kind_update).flatten(),
+                        fire_scroll_only,
+                    )
                 };
-                if on_update.is_none() && kind_update.is_none() {
+                if on_update.is_none() && kind_update.is_none() && !fire_scroll_only {
                     continue;
                 }
                 if let Some(id) = on_update {
@@ -180,7 +244,9 @@ impl UiScript {
                         self.push_error(e);
                     }
                 }
-                if let Some(k) = kind_update {
+                if fire_scroll_only {
+                    messageframe::fire_scroll_changes(&self.lua, h);
+                } else if let Some(k) = kind_update {
                     self.kind_update(k, h, elapsed);
                 }
                 let mut model = self.model_mut();

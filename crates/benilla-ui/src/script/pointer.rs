@@ -222,10 +222,12 @@ impl UiScript {
                     .mouseover
                     .and_then(|h| model.frame_to_id.get(&h).copied());
             }
+            let screen_bits = (u64::from(model.screen.width().to_bits()) << 32)
+                | u64::from(model.screen.height().to_bits());
             let key = (
                 (x.to_bits(), y.to_bits()),
-                model.layout_epoch,
-                model.layout_solves,
+                model.mouse_rect_gen,
+                screen_bits,
                 model.arena.pick_order_mutations(),
                 model.nameplates.is_vetoed(),
                 model.mouseover,

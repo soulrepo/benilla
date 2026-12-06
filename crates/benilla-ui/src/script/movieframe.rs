@@ -509,6 +509,9 @@ impl UiScript {
     /// movie frame that plays steps its clock, in the strata, level and creation order the frames
     /// draw in.
     pub(super) fn paint_movies(&mut self) {
+        if self.model_ref().movies.frames.is_empty() {
+            return;
+        }
         let frames: Vec<FrameHandle> = {
             let model = self.model_ref();
             let mut frames: Vec<(u8, u16, u32, FrameHandle)> = model

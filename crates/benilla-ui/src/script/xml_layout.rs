@@ -164,6 +164,7 @@ pub(crate) fn hit_rect_insets(lua: &Lua, wrapper: &Table, v: [Len; 4]) {
                 *cell = l;
             }
         }
+        model.mouse_rect_gen = model.mouse_rect_gen.wrapping_add(1);
     }
 }
 

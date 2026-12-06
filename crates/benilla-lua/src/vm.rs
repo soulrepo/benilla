@@ -755,11 +755,11 @@ impl Vm {
             // Fast path: `_G` has no metatable, so reading and setting string keys on it cannot
             // raise or invoke metamethods — skip both `self.protected` (`catch_unwind`) wrappers.
             for &(k, _) in globals {
-                let old = self.heap.table(self.globals).get(Value::Str(k));
+                let old = self.heap.table(self.globals).get_str(Value::Str(k));
                 self.push(old);
             }
             for &(k, v) in globals {
-                let _ = self.heap.table_mut(self.globals).set(Value::Str(k), v);
+                let _ = self.heap.table_mut(self.globals).set_str(Value::Str(k), v);
             }
             Ok(())
         } else {
@@ -795,14 +795,20 @@ impl Vm {
         if raw_restore {
             for (i, &(k, _)) in globals.iter().enumerate() {
                 let old = self.stack[base + n + i];
-                let _ = self.heap.table_mut(self.globals).set(Value::Str(k), old);
+                let _ = self
+                    .heap
+                    .table_mut(self.globals)
+                    .set_str(Value::Str(k), old);
             }
         } else {
             for (i, &(k, _)) in globals.iter().enumerate() {
                 let old = self.stack[base + n + i];
                 if self.abort.is_some() {
                     // An abort raises again in any Lua `__newindex`: put the value back raw.
-                    let _ = self.heap.table_mut(self.globals).set(Value::Str(k), old);
+                    let _ = self
+                        .heap
+                        .table_mut(self.globals)
+                        .set_str(Value::Str(k), old);
                     continue;
                 }
                 let r = self.protected(|vm| vm.setindex(g, Value::Str(k), old, None));
@@ -1167,17 +1173,24 @@ impl Vm {
             let Some(m) = self.heap.table(tr).meta else {
                 return Some(Value::Nil);
             };
-            match (self.heap.table(m).get_ref(&Value::Str(self.names.index))).unpack() {
-                V::Nil => return Some(Value::Nil),
-                V::Table(next) => {
-                    let v = self.heap.table(next).get_ref(key);
-                    if !v.is_nil() {
-                        return Some(v);
+            let mt = self.heap.table(m);
+            let next = if let Some(next) = mt.cached_index_table() {
+                next
+            } else {
+                match mt.get_str(Value::Str(self.names.index)).unpack() {
+                    V::Nil => return Some(Value::Nil),
+                    V::Table(next) => {
+                        mt.set_cached_index_table(next);
+                        next
                     }
-                    tr = next;
+                    _ => return None,
                 }
-                _ => return None,
+            };
+            let v = self.heap.table(next).get_ref(key);
+            if !v.is_nil() {
+                return Some(v);
             }
+            tr = next;
         }
         None
     }
@@ -2814,9 +2827,22 @@ impl Vm {
                     match self.heap.table(tr).meta {
                         None => Some(Value::Nil),
                         Some(m) => {
-                            let idx = self.heap.table(m).get_str(Value::Str(self.names.index));
-                            match idx.as_table() {
-                                Some(t2) => {
+                            let mt = self.heap.table(m);
+                            let idx_tab = if let Some(t2) = mt.cached_index_table() {
+                                Some(Some(t2))
+                            } else {
+                                let idx = mt.get_str(Value::Str(self.names.index));
+                                match idx.as_table() {
+                                    Some(t2) => {
+                                        mt.set_cached_index_table(t2);
+                                        Some(Some(t2))
+                                    }
+                                    None if idx.is_nil() => Some(None),
+                                    None => None,
+                                }
+                            };
+                            match idx_tab {
+                                Some(Some(t2)) => {
                                     let v = self.heap.table(t2).get_str(key);
                                     if !v.is_nil() {
                                         Some(v)
@@ -2824,7 +2850,7 @@ impl Vm {
                                         self.index_meta_fast(tr, &key)
                                     }
                                 }
-                                None if idx.is_nil() => Some(Value::Nil),
+                                Some(None) => Some(Value::Nil),
                                 None => None,
                             }
                         }
@@ -2886,7 +2912,7 @@ impl Vm {
                         let env = env!();
                         let key = kv!(kx);
                         let tab = self.heap.table(env);
-                        let v = tab.get(key);
+                        let v = tab.get_str(key);
                         if !v.is_nil() || tab.meta.is_none() {
                             r!(a) = v;
                         } else {
@@ -2899,7 +2925,7 @@ impl Vm {
                         let v = r!(a);
                         let key = kv!(kx);
                         let tab = self.heap.table_mut(env);
-                        if tab.meta.is_none() && tab.set(key, v).is_ok() {
+                        if tab.meta.is_none() && tab.set_str(key, v).is_ok() {
                             continue;
                         }
                         slow!(self.setindex(Value::Table(env), key, v, None))?;
@@ -2964,13 +2990,13 @@ impl Vm {
                         if let Some(tr) = r!(a).as_table() {
                             let tab = self.heap.table_mut(tr);
                             if tab.meta.is_none() {
-                                if tab.set(key, v).is_ok() {
+                                if tab.set_str(key, v).is_ok() {
                                     continue;
                                 }
-                            } else if let Some(s) = tab.find(key) {
+                            } else if let Some(idx) = tab.find_str(key) {
                                 // As `SetTable`: an existing value is overwritten raw.
-                                if !tab.slot(s).is_nil() {
-                                    *tab.slot_mut(s) = v;
+                                if !tab.node[idx].val.is_nil() {
+                                    *tab.slot_mut(crate::table::Slot::Node(idx)) = v;
                                     continue;
                                 }
                             }

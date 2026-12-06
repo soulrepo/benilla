@@ -70,15 +70,17 @@ fn size_moved(old: Rect, new: Rect, eps: f64) -> bool {
 pub(super) fn after_resolve(model: &mut Model) {
     let eps = f64::from(f32::from_bits(0x3727_c5ac));
     let frames: Vec<(FrameHandle, Rect)> = model
-        .frame_rects
+        .arena
+        .message_kinds()
         .iter()
-        .filter(|(fh, _)| {
+        .copied()
+        .filter(|&fh| {
             matches!(
-                model.arena.frame(**fh).map(|f| &f.kind_state),
+                model.arena.frame(fh).map(|f| &f.kind_state),
                 Some(KindState::ScrollingMessage(_))
             )
         })
-        .map(|(&fh, &r)| (fh, r))
+        .filter_map(|fh| Some((fh, *model.frame_rects.get(&fh)?)))
         .collect();
     for (fh, rect) in frames {
         let viewport = UiScript::message_viewport(model, fh);
@@ -504,15 +506,19 @@ impl UiScript {
         let mut out = Vec::new();
         let european = model.european_numbers;
         let frames: Vec<(FrameHandle, Rect)> = model
-            .frame_rects
+            .arena
+            .message_kinds()
             .iter()
-            .filter(|(&fh, _)| {
-                model
-                    .arena
-                    .frame(fh)
-                    .is_some_and(|f| f.kind_state.message_lines().is_some() && f.effective_visible)
+            .copied()
+            .filter(|&fh| {
+                model.arena.frame(fh).is_some_and(|f| {
+                    f.kind_state.message_lines().is_some() && f.effective_visible
+                })
             })
-            .filter_map(|(&fh, _)| Some((fh, message_rect(model, fh)?)))
+            .filter_map(|fh| {
+                model.frame_rects.contains_key(&fh).then_some(())?;
+                Some((fh, message_rect(model, fh)?))
+            })
             .collect();
         for (fh, fr) in frames {
             let wrap_width = fr.right - fr.left;
