@@ -19,11 +19,22 @@ impl PluginGroup for WorldPlugins {
             .add(MaterialPlugin::<TerrainMaterial>::default())
             .add(MaterialPlugin::<WowModelMaterial>::default())
             // Physics (avian3d): colliders, their BVH and the shape-casts of controller and picker.
-            .add_group(PhysicsPlugins::default())
+            // With all dynamics/solver/contact plugins disabled below, running on `PostUpdate`
+            // keeps `FixedMain` empty (avoiding 64 Hz fixed-schedule overhead) and delivers
+            // streamed colliders to the spatial trees on the same frame. `WOW_PHYS_HZ` restores
+            // the `FixedPostUpdate` schedule as a measurement lever.
+            .add_group(if std::env::var_os("WOW_PHYS_HZ").is_some() {
+                PhysicsPlugins::default()
+            } else {
+                PhysicsPlugins::new(PostUpdate)
+            })
             // No contact pipeline: nothing reads a contact (the player is a shape-cast controller,
             // units carry no colliders), and trimesh pairs against terrain tiles cost whole ticks.
             // The collider BVH the shape-casts ride is `ColliderTreePlugin`'s, kept.
             .disable::<BvhBroadPhasePlugin>()
+            // `SpatialQuery` reads `ColliderTrees` directly; nothing uses `RayCaster`/`ShapeCaster`
+            // components.
+            .disable::<SpatialQueryPlugin>()
             // No dynamics either: the world has no dynamic bodies, joints or force consumers, only
             // static colliders and kinematic transports that write `Position` directly, and no
             // `TransformInterpolation` user. Re-enable when a dynamic body enters the world.
@@ -150,14 +161,30 @@ impl Plugin for WorldFoundation {
             .init_resource::<crate::collision::ColliderEpoch>()
             .init_resource::<crate::collision::MoverTraceExclusions>()
             .add_systems(First, crate::collision::track_collider_removals);
-        // No pre-step transform propagation: movers write `Position`/`Rotation` directly, so a
-        // second whole-world sweep buys nothing; an opening door's hull reaches physics a frame
-        // late. `WOW_PHYS_PREPROP=1` restores avian's default.
+        // No pre-step transform propagation and reactive `GlobalTransform -> Position/Rotation`
+        // sync: avian's built-in `transform_to_position` scans every static terrain/WMO/doodad
+        // collider every tick calling `compute_transform()`. With `transform_to_position: false`,
+        // `sync_changed_collider_transforms` visits only newly added or moved colliders.
+        // `WOW_PHYS_PREPROP=1` restores avian's defaults.
         if std::env::var_os("WOW_PHYS_PREPROP").is_none() {
             app.insert_resource(avian3d::physics_transform::PhysicsTransformConfig {
                 propagate_before_physics: false,
+                transform_to_position: false,
                 ..Default::default()
             });
+            if std::env::var_os("WOW_PHYS_HZ").is_some() {
+                app.add_systems(
+                    FixedPostUpdate,
+                    sync_changed_collider_transforms
+                        .in_set(avian3d::physics_transform::PhysicsTransformSystems::TransformToPosition),
+                );
+            } else {
+                app.add_systems(
+                    PostUpdate,
+                    sync_changed_collider_transforms
+                        .in_set(avian3d::physics_transform::PhysicsTransformSystems::TransformToPosition),
+                );
+            }
         }
         // Narrow phase and solver are disabled, so no spatial queries run during the physics step:
         // optimize the collider tree in place on the main thread without cloning subtrees or
@@ -215,6 +242,54 @@ impl Plugin for WorldFoundation {
             )
                 .run_if(any_bevy_shadow_light),
         );
+    }
+}
+
+/// Reactive replacement for avian's unfiltered `transform_to_position`: copies [`GlobalTransform`]
+/// into [`Position`] and [`Rotation`] only when `GlobalTransform` changed or physics pose
+/// components were just added, skipping thousands of static terrain/WMO/doodad colliders.
+#[allow(clippy::type_complexity)]
+fn sync_changed_collider_transforms(
+    mut query: Query<
+        (&GlobalTransform, &mut Position, &mut Rotation),
+        Or<(Changed<GlobalTransform>, Added<Position>, Added<Rotation>)>,
+    >,
+    length_unit: Res<PhysicsLengthUnit>,
+    last_physics_tick: Res<avian3d::schedule::LastPhysicsTick>,
+    system_tick: bevy::ecs::system::SystemChangeTick,
+) {
+    let this_run = if last_physics_tick.0.get() == 0 {
+        bevy::ecs::change_detection::Tick::new(1)
+    } else {
+        system_tick.this_run()
+    };
+    let distance_tolerance = length_unit.0 * 1e-5;
+    let rotation_tolerance = 0.1_f32.to_radians();
+
+    for (global_transform, mut position, mut rotation) in &mut query {
+        let tf = global_transform.compute_transform();
+        let transform_translation = tf.translation;
+        let transform_rotation = Rotation::from(tf.rotation);
+
+        let position_changed = !position.is_added()
+            && position
+                .last_changed()
+                .is_newer_than(last_physics_tick.0, this_run);
+        if !position_changed
+            && (position.0 - transform_translation).abs().max_element() > distance_tolerance
+        {
+            position.0 = transform_translation;
+        }
+
+        let rotation_changed = !rotation.is_added()
+            && rotation
+                .last_changed()
+                .is_newer_than(last_physics_tick.0, this_run);
+        if !rotation_changed
+            && rotation.angle_between(transform_rotation).abs() > rotation_tolerance
+        {
+            *rotation = transform_rotation;
+        }
     }
 }
 
