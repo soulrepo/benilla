@@ -447,7 +447,7 @@ impl UiScript {
             let mut model = self.model_mut();
             let model = &mut *model;
             let Some(crate::widget::KindState::Model(m)) =
-                model.arena.frame_mut(h).map(|f| &mut f.kind_state)
+                model.arena.frame_mut_untracked(h).map(|f| &mut f.kind_state)
             else {
                 return;
             };
@@ -571,7 +571,7 @@ impl UiScript {
                 };
                 let facts = path.and_then(|p| model.model_facts_for(&p));
                 if let Some(crate::widget::KindState::Model(m)) =
-                    model.arena.frame_mut(h).map(|f| &mut f.kind_state)
+                    model.arena.frame_mut_untracked(h).map(|f| &mut f.kind_state)
                 {
                     m.turn_paint(now_ms, facts.as_deref());
                 }

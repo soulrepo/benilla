@@ -961,8 +961,15 @@ pub(super) fn paint_script(
                         }
                     }
                 }
-                extracted.clear();
-                extracted.extend(entries.iter().cloned());
+                let common = extracted.len().min(entries.len());
+                for (dst, src) in extracted[..common].iter_mut().zip(&entries[..common]) {
+                    dst.clone_from(src);
+                }
+                if entries.len() > common {
+                    extracted.extend(entries[common..].iter().cloned());
+                } else {
+                    extracted.truncate(entries.len());
+                }
                 CacheStep::Fallback
             })
         };

@@ -84,23 +84,25 @@ pub(super) fn after_resolve(model: &mut Model) {
         .message_kinds()
         .iter()
         .copied()
-        .filter(|&fh| {
-            matches!(
-                model.arena.frame(fh).map(|f| &f.kind_state),
-                Some(KindState::ScrollingMessage(_))
-            )
+        .filter_map(|fh| {
+            let rect = *model.frame_rects.get(&fh)?;
+            let Some(KindState::ScrollingMessage(smf)) =
+                model.arena.frame(fh).map(|f| &f.kind_state)
+            else {
+                return None;
+            };
+            smf.laid_rect
+                .is_none_or(|was| size_moved(was, rect, eps))
+                .then_some((fh, rect))
         })
-        .filter_map(|fh| Some((fh, *model.frame_rects.get(&fh)?)))
         .collect();
     for (fh, rect) in frames {
         let viewport = UiScript::message_viewport(model, fh);
         if let Some(KindState::ScrollingMessage(smf)) =
             model.arena.frame_mut(fh).map(|f| &mut f.kind_state)
         {
-            if smf.laid_rect.is_none_or(|was| size_moved(was, rect, eps)) {
-                smf.laid_rect = Some(rect);
-                smf.relayout(viewport);
-            }
+            smf.laid_rect = Some(rect);
+            smf.relayout(viewport);
         }
     }
 }

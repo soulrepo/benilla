@@ -16,9 +16,29 @@ use crate::widget::{KindState, RegionHandle, StatusBarState};
 /// Registry key of the StatusBar method table.
 pub(super) const REG_STATUSBAR_METHODS: &str = "__benilla_statusbar_methods";
 
-/// Run `f` over a frame's StatusBar state; errors on any other receiver, since the method table
-/// is a plain Lua value a caller can misapply.
-fn with_bar<T>(
+/// Run `f` over a frame's StatusBar state under a read borrow, leaving paint dirty tracking
+/// untouched.
+fn with_bar_ref<T>(
+    lua: &Lua,
+    this: &Table,
+    f: impl FnOnce(&StatusBarState) -> T,
+) -> mlua::Result<T> {
+    let h = frame_handle_of(lua, this)?;
+    let model = lua.app_data_ref::<Model>().expect("model app_data");
+    let frame = model
+        .arena
+        .frame(h)
+        .ok_or_else(|| mlua::Error::runtime("stale frame handle"))?;
+    match &frame.kind_state {
+        KindState::StatusBar(sb) => Ok(f(sb)),
+        _ => Err(mlua::Error::runtime(crate::script::object::ERR_WRONG_TYPE)),
+    }
+}
+
+/// Run `f` over a frame's StatusBar state without marking the frame itself paint-dirty: range,
+/// value and orientation changes reach paint exclusively through [`update`] writing the bar
+/// texture's `tex_coords`.
+fn with_bar_untracked<T>(
     lua: &Lua,
     this: &Table,
     f: impl FnOnce(&mut StatusBarState) -> T,
@@ -27,7 +47,7 @@ fn with_bar<T>(
     let mut model = lua.app_data_mut::<Model>().expect("model app_data");
     let frame = model
         .arena
-        .frame_mut(h)
+        .frame_mut_untracked(h)
         .ok_or_else(|| mlua::Error::runtime("stale frame handle"))?;
     match &mut frame.kind_state {
         KindState::StatusBar(sb) => Ok(f(sb)),
@@ -153,7 +173,10 @@ pub(super) fn update(model: &mut Model, h: crate::widget::FrameHandle) {
     let (Some(bar), Some(edges)) = (sb.bar, sb.take_fill()) else {
         return;
     };
-    model.region_data.entry(bar).or_default().tex_coords = Some(super::TexCoords::Rect(edges));
+    let next = Some(super::TexCoords::Rect(edges));
+    if model.region_data.get(&bar).and_then(|d| d.tex_coords) != next {
+        model.region_data.entry(bar).or_default().tex_coords = next;
+    }
 }
 
 pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
@@ -164,45 +187,45 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         lua.create_function(|lua, (this, min, max): (Table, Value, Value)| {
             // Both `lua_isnumber` (`0x78f542`, `0x78f553`) else
             // `Usage: %s:SetMinMaxValues(min, max)` (`0x87b160`).
-            with_bar(lua, &this, |_| ())?;
+            with_bar_ref(lua, &this, |_| ())?;
             let line = "SetMinMaxValues(min, max)";
             let min = binding_abi::method_number(lua, &this, min, line)? as f32;
             let max = binding_abi::method_number(lua, &this, max, line)? as f32;
             // Straight to `0x783270` (`0x78f584`).
-            let changed = with_bar(lua, &this, |sb| sb.set_min_max(min, max))?;
+            let changed = with_bar_untracked(lua, &this, |sb| sb.set_min_max(min, max))?;
             fire_value_changed(lua, &this, changed)
         })?,
     )?;
     m.set(
         "GetMinMaxValues",
-        lua.create_function(|lua, this: Table| with_bar(lua, &this, |sb| sb.min_max()))?,
+        lua.create_function(|lua, this: Table| with_bar_ref(lua, &this, |sb| sb.min_max()))?,
     )?;
     m.set(
         "SetValue",
         lua.create_function(|lua, (this, v): (Table, Value)| {
             // `lua_isnumber` (`0x78f720`) else `Usage: %s:SetValue(value)` (`0x87b184`).
-            with_bar(lua, &this, |_| ())?;
+            with_bar_ref(lua, &this, |_| ())?;
             let v = binding_abi::method_number(lua, &this, v, "SetValue(value)")? as f32;
-            let changed = with_bar(lua, &this, |sb| sb.set_value(v))?;
+            let changed = with_bar_untracked(lua, &this, |sb| sb.set_value(v))?;
             fire_value_changed(lua, &this, changed)
         })?,
     )?;
     m.set(
         "GetValue",
-        lua.create_function(|lua, this: Table| with_bar(lua, &this, |sb| sb.value()))?,
+        lua.create_function(|lua, this: Table| with_bar_ref(lua, &this, |sb| sb.value()))?,
     )?;
     m.set(
         "SetOrientation",
         lua.create_function(|lua, (this, o): (Table, Value)| {
-            with_bar(lua, &this, |_| ())?;
+            with_bar_ref(lua, &this, |_| ())?;
             let vertical = binding_abi::orientation_arg(lua, &this, &o)?;
-            with_bar(lua, &this, |sb| sb.set_orientation(vertical))
+            with_bar_untracked(lua, &this, |sb| sb.set_orientation(vertical))
         })?,
     )?;
     m.set(
         "GetOrientation",
         lua.create_function(|lua, this: Table| {
-            let v = with_bar(lua, &this, |sb| sb.vertical())?;
+            let v = with_bar_ref(lua, &this, |sb| sb.vertical())?;
             Ok(if v { "VERTICAL" } else { "HORIZONTAL" }.to_string())
         })?,
     )?;
@@ -241,7 +264,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     m.set(
         "GetStatusBarTexture",
         lua.create_function(|lua, this: Table| {
-            let bar = with_bar(lua, &this, |sb| sb.bar)?;
+            let bar = with_bar_ref(lua, &this, |sb| sb.bar)?;
             let id = {
                 let mut model = lua.app_data_mut::<Model>().expect("model app_data");
                 bar.map(|rh| model.region_id(rh))
@@ -263,10 +286,17 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
                 // `0x78fc20` hands the colour to the bar (`0x782dd0`), which sets its vertex colour
                 // (`0x77f750`, collapsing a gradient) only if a bar exists and keeps nothing
                 // otherwise.
-                let Some(rh) = with_bar(lua, &this, |sb| sb.bar)? else {
+                let Some(rh) = with_bar_ref(lua, &this, |sb| sb.bar)? else {
                     return Ok(());
                 };
                 let mut model = lua.app_data_mut::<Model>().expect("model app_data");
+                if model
+                    .region_data
+                    .get(&rh)
+                    .is_some_and(|d| d.gradient.is_none() && d.vertex_color == Some(c))
+                {
+                    return Ok(());
+                }
                 model
                     .region_data
                     .entry(rh)
@@ -279,7 +309,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     m.set(
         "GetStatusBarColor",
         lua.create_function(|lua, this: Table| {
-            let bar = with_bar(lua, &this, |sb| sb.bar)?;
+            let bar = with_bar_ref(lua, &this, |sb| sb.bar)?;
             let model = lua.app_data_ref::<Model>().expect("model app_data");
             // Each byte times the float at `0x81c6b4` (`0x78fab0`), pushed r, g, b, a with g, b
             // and a stored through `f32` first (`0x78fbb6`, `0x78fbc7`, `0x78fb90`).

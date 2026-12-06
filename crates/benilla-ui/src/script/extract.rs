@@ -809,6 +809,19 @@ impl UiScript {
             .append(&mut model.paint_dirty_regions);
         let model_full = std::mem::take(&mut model.paint_full_dirty);
 
+        if cache.dirty_frames_scratch.len() > 1 {
+            cache
+                .dirty_frames_scratch
+                .sort_unstable_by_key(|h| h.fingerprint_bits());
+            cache.dirty_frames_scratch.dedup();
+        }
+        if cache.dirty_regions_scratch.len() > 1 {
+            cache
+                .dirty_regions_scratch
+                .sort_unstable_by_key(|h| h.fingerprint_bits());
+            cache.dirty_regions_scratch.dedup();
+        }
+
         let can_incremental = cache.valid
             && cache.key == Some(key)
             && !arena_full

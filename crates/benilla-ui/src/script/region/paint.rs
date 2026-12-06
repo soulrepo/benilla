@@ -24,9 +24,16 @@ pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
             let Some(alpha) = lua.coerce_number(alpha)? else {
                 return Err(usage(lua, &this, "SetAlpha(alpha)"));
             };
+            let byte = crate::color::wrap_alpha_byte(alpha);
             let mut model = lua.app_data_mut::<Model>().expect("model");
-            model.region_data.entry(rh).or_default().alpha =
-                Some(crate::color::wrap_alpha_byte(alpha));
+            if model
+                .region_data
+                .get(&rh)
+                .is_some_and(|d| d.alpha == Some(byte))
+            {
+                return Ok(());
+            }
+            model.region_data.entry(rh).or_default().alpha = Some(byte);
             Ok(())
         })?,
     )?;
@@ -58,6 +65,19 @@ pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
                 let c = crate::script::object::colour_args(lua, &r, &g, &b, &a);
                 let rh = region_handle_of(lua, &this)?;
                 let mut model = lua.app_data_mut::<Model>().expect("model");
+                if let Some(d) = model.region_data.get(&rh) {
+                    let target = if given {
+                        c
+                    } else {
+                        c.with_alpha(d.vertex_color_or_white().a)
+                    };
+                    if d.gradient.is_none()
+                        && d.vertex_color == Some(target)
+                        && !d.font_mask.has(super::super::FontMask::COLOR)
+                    {
+                        return Ok(());
+                    }
+                }
                 let d = model.region_data.entry(rh).or_default();
                 let kept = d.vertex_color_or_white().a;
                 d.set_vertex_color(Some(if given { c } else { c.with_alpha(kept) }));

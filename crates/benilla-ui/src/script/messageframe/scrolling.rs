@@ -15,6 +15,25 @@ use crate::widget::{KindState, ScrollingMessageState, Viewport};
 pub(crate) const REG_SCROLLINGMESSAGEFRAME_METHODS: &str =
     "__benilla_scrollingmessageframe_methods";
 
+/// Run `f` over a ScrollingMessageFrame's state under one short read borrow, leaving paint
+/// dirty tracking untouched.
+fn with_smf_ref<T>(
+    lua: &Lua,
+    this: &Table,
+    f: impl FnOnce(&ScrollingMessageState) -> T,
+) -> mlua::Result<T> {
+    let h = frame_handle_of(lua, this)?;
+    let model = lua.app_data_ref::<Model>().expect("model app_data");
+    let frame = model
+        .arena
+        .frame(h)
+        .ok_or_else(|| mlua::Error::runtime("stale frame handle"))?;
+    match &frame.kind_state {
+        KindState::ScrollingMessage(smf) => Ok(f(smf)),
+        _ => Err(mlua::Error::runtime(crate::script::object::ERR_WRONG_TYPE)),
+    }
+}
+
 /// Run `f` over a ScrollingMessageFrame's state under one short borrow; any other frame, reachable
 /// only through a misapplied method table, is an error.
 fn with_smf<T>(
@@ -61,7 +80,7 @@ fn with_viewport<T>(
 /// `PageUp` (`up`) or `PageDown` as [`ScrollingMessageState::page_up`] runs it, one step per
 /// call, so an `OnMessageScrollChanged` fires after each step that moved the anchor.
 fn page(lua: &Lua, this: &Table, up: bool) -> mlua::Result<()> {
-    let n = with_smf(lua, this, |smf| smf.lines_shown)?;
+    let n = with_smf_ref(lua, this, |smf| smf.lines_shown)?;
     let step = |smf: &mut ScrollingMessageState, v: Viewport, toward_top: bool| {
         if toward_top {
             smf.step_up(v)
@@ -201,7 +220,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     m.set(
         "AtTop",
         lua.create_function(|lua, this: Table| {
-            with_smf(lua, &this, |smf| {
+            with_smf_ref(lua, &this, |smf| {
                 crate::script::binding_abi::flag(smf.at_top)
             })
         })?,
@@ -209,7 +228,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     m.set(
         "AtBottom",
         lua.create_function(|lua, this: Table| {
-            with_smf(lua, &this, |smf| {
+            with_smf_ref(lua, &this, |smf| {
                 crate::script::binding_abi::flag(smf.at_bottom)
             })
         })?,
@@ -220,18 +239,20 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     m.set(
         "GetCurrentLine",
         lua.create_function(|lua, this: Table| {
-            with_smf(lua, &this, |smf| f64::from(smf.write_pos))
+            with_smf_ref(lua, &this, |smf| f64::from(smf.write_pos))
         })?,
     )?;
     m.set(
         "GetCurrentScroll",
         lua.create_function(|lua, this: Table| {
-            with_smf(lua, &this, |smf| f64::from(smf.current_scroll()))
+            with_smf_ref(lua, &this, |smf| f64::from(smf.current_scroll()))
         })?,
     )?;
     m.set(
         "GetNumLinesDisplayed",
-        lua.create_function(|lua, this: Table| with_smf(lua, &this, |smf| smf.lines_shown as f64))?,
+        lua.create_function(|lua, this: Table| {
+            with_smf_ref(lua, &this, |smf| smf.lines_shown as f64)
+        })?,
     )?;
     // SetScrollFromBottom(n) (`0x793070`) tests `lua_isnumber(2)` before the receiver check and
     // returns silently without one (`0x79307f`); then the member prologue runs late, its type
@@ -276,11 +297,15 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     )?;
     m.set(
         "GetMaxLines",
-        lua.create_function(|lua, this: Table| with_smf(lua, &this, |smf| smf.max_lines as i64))?,
+        lua.create_function(|lua, this: Table| {
+            with_smf_ref(lua, &this, |smf| smf.max_lines as i64)
+        })?,
     )?;
     m.set(
         "GetNumMessages",
-        lua.create_function(|lua, this: Table| with_smf(lua, &this, |smf| smf.lines.len() as i64))?,
+        lua.create_function(|lua, this: Table| {
+            with_smf_ref(lua, &this, |smf| smf.lines.len() as i64)
+        })?,
     )?;
 
     m.set(
@@ -288,14 +313,31 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         lua.create_function(|lua, (this, args): (Table, MultiValue)| {
             // `GetBoolOrDefault` (`0x6f1c10`, `0x7939a0`) with default 1: a bare call enables.
             let on = crate::script::binding_abi::bool_or_default(args.front(), true);
-            with_smf(lua, &this, |smf| smf.fading_enabled = on)
+            let h = frame_handle_of(lua, &this)?;
+            let mut model = lua.app_data_mut::<Model>().expect("model app_data");
+            let frame = model
+                .arena
+                .frame_mut_untracked(h)
+                .ok_or_else(|| mlua::Error::runtime("stale frame handle"))?;
+            let changed = match &mut frame.kind_state {
+                KindState::ScrollingMessage(smf) => {
+                    let changed = smf.fading_enabled != on;
+                    smf.fading_enabled = on;
+                    changed
+                }
+                _ => return Err(mlua::Error::runtime(crate::script::object::ERR_WRONG_TYPE)),
+            };
+            if changed {
+                model.paint_dirty_frames.push(h);
+            }
+            Ok(())
         })?,
     )?;
     // 1 or nil, the 1.12 predicate shape (`0x793a40`).
     m.set(
         "GetFading",
         lua.create_function(|lua, this: Table| {
-            with_smf(lua, &this, |smf| {
+            with_smf_ref(lua, &this, |smf| {
                 crate::script::binding_abi::flag(smf.fading_enabled)
             })
         })?,
@@ -314,7 +356,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     )?;
     m.set(
         "GetTimeVisible",
-        lua.create_function(|lua, this: Table| with_smf(lua, &this, |smf| smf.time_visible))?,
+        lua.create_function(|lua, this: Table| with_smf_ref(lua, &this, |smf| smf.time_visible))?,
     )?;
     m.set(
         "SetFadeDuration",
@@ -327,7 +369,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     )?;
     m.set(
         "GetFadeDuration",
-        lua.create_function(|lua, this: Table| with_smf(lua, &this, |smf| smf.fade_duration))?,
+        lua.create_function(|lua, this: Table| with_smf_ref(lua, &this, |smf| smf.fade_duration))?,
     )?;
 
     // ── the shared font block ───────────────────────────────────────────────────────────────
