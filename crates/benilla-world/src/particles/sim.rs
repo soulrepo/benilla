@@ -27,7 +27,6 @@ struct StepEnv {
     /// The frame's shared follow-delta vector, stored frame (zero when unauthored).
     follow: Vec3,
     has_follow: bool,
-    has_tumble: bool,
 }
 
 impl StepEnv {
@@ -39,7 +38,6 @@ impl StepEnv {
         anchored: bool,
         kill_origin: Option<Vec3>,
         follow: Vec3,
-        has_tumble: bool,
     ) -> Self {
         let gp = -0.5 * gravity * dt * dt;
         let gv = -gravity * dt;
@@ -61,7 +59,6 @@ impl StepEnv {
             kill_origin,
             follow,
             has_follow: follow != Vec3::ZERO,
-            has_tumble,
         }
     }
 }
@@ -84,14 +81,6 @@ fn integrate_particle(p: &mut Particle, env: &StepEnv) -> bool {
         p.fresh = false;
     } else if env.has_follow {
         p.pos += env.follow;
-    }
-    // Model-particle tumble (`0x7b28e0`): a body-frame Rodrigues step, skipped under 1e-4.
-    // Quad particles always have `angvel == Vec3::ZERO`; skip the check & `sqrt` for them.
-    if env.has_tumble && p.angvel != Vec3::ZERO {
-        let theta = p.angvel.length();
-        if theta > 1e-4 {
-            p.quat = (p.quat * Quat::from_axis_angle(p.angvel / theta, theta * dt)).normalize();
-        }
     }
     let step_vel = p.vel;
     p.pos += p.vel * dt + env.grav_pos;
@@ -186,8 +175,6 @@ fn drive_child(
                 life: now.lifespan,
                 phase,
                 fresh: true,
-                quat: Quat::IDENTITY,
-                angvel: Vec3::ZERO,
             });
         }
     }
@@ -290,6 +277,7 @@ pub(crate) struct WaterInterleave<'w, 's> {
     index: Res<'w, crate::liquid::WaterIndex>,
     underwater: Res<'w, crate::liquid::Underwater>,
     rooms: Query<'w, 's, &'static crate::wmo_portal::UnitWmoRoom>,
+    changed_rooms: Query<'w, 's, (), Changed<crate::wmo_portal::UnitWmoRoom>>,
     placements: crate::liquid::RoomPlacements<'w, 's>,
     parents: Query<'w, 's, &'static ChildOf>,
 }
@@ -303,6 +291,11 @@ impl WaterInterleave<'_, '_> {
     /// The loaded surfaces changed since this system last ran, so any verdict may have moved.
     pub(crate) fn surfaces_changed(&self) -> bool {
         self.index.is_changed()
+    }
+
+    /// Any entity's WMO room verdict changed this frame.
+    pub(crate) fn rooms_changed(&self) -> bool {
+        !self.changed_rooms.is_empty()
     }
 }
 
@@ -439,6 +432,9 @@ struct SimCtx<'a, 'w, 's> {
     camera_instance: Option<Entity>,
     gates: &'a SceneGates<'w, 's>,
     interleave: &'a WaterInterleave<'w, 's>,
+    eye_submerged: bool,
+    water_surfaces_changed: bool,
+    water_rooms_changed: bool,
     owners: &'a Owners<'w, 's>,
     has_ride_frames: bool,
     images: &'a Assets<Image>,
@@ -592,6 +588,9 @@ pub(super) fn simulate_particles(
         camera_instance,
         gates: &gates,
         interleave: &interleave,
+        eye_submerged: interleave.eye_submerged(),
+        water_surfaces_changed: interleave.surfaces_changed(),
+        water_rooms_changed: interleave.rooms_changed(),
         owners: &owners,
         has_ride_frames: !owners.ride_holders.is_empty(),
         images: &images,
@@ -610,12 +609,15 @@ pub(super) fn simulate_particles(
     }
 
     if dump_frame.is_none() && !emit_dump {
-        emitters.par_iter_mut().for_each_init(
-            || workers.borrow_local_mut(),
-            |worker, item| {
-                step_emitter(&ctx, worker, item, None);
-            },
-        );
+        emitters
+            .par_iter_mut()
+            .batching_strategy(bevy::ecs::batching::BatchingStrategy::fixed(32))
+            .for_each_init(
+                || workers.borrow_local_mut(),
+                |worker, item| {
+                    step_emitter(&ctx, worker, item, None);
+                },
+            );
     } else {
         let mut worker = workers.borrow_local_mut();
         for item in &mut emitters {
@@ -694,41 +696,47 @@ fn step_emitter(
     // resume with one frame's dt. The far-clip term is needed: our projection's far plane is
     // past `farclip`, and owners over `NEVER_FADE_RADIUS` never fade.
     if let Some(f) = fade.as_ref() {
-        if emitter.gated && ctx.gate_inputs_still && !f.is_changed() {
-            return;
-        }
-        let in_set = f.in_draw_set_lazy(
-            ctx.cam_pos,
-            ctx.cam_fwd,
-            ctx.farclip,
-            // Lateral planes only: the depth bound is the farclip term.
-            || {
-                ctx.frustum.intersects_sphere(
-                    &CullSphere {
-                        center: f.center.into(),
-                        radius: f.radius,
-                    },
-                    false,
-                )
-            },
-            // From inside a WMO, a doodad outside is not in the worklist.
-            || f.exterior_admitted(&ctx.exterior_gate, ctx.camera_instance),
-            // The window admits a whole building, not the sealed room the prop stands in.
-            || ctx.gates.room_admits(f),
-        );
-        if !in_set {
-            // Frozen: nothing pushed is nothing drawn; model instances hide once.
-            if !emitter.gated {
-                emitter.gated = true;
-                for slot in &emitter.model_instances {
-                    for &(e, _) in &slot.meshes {
-                        worker.hide_children.push(e);
+        let fade_changed = f.is_changed();
+        if emitter.gate_evaluated && ctx.gate_inputs_still && !fade_changed {
+            if emitter.gated {
+                return;
+            }
+        } else {
+            let in_set = f.in_draw_set_lazy(
+                ctx.cam_pos,
+                ctx.cam_fwd,
+                ctx.farclip,
+                // Lateral planes only: the depth bound is the farclip term.
+                || {
+                    ctx.frustum.intersects_sphere(
+                        &CullSphere {
+                            center: f.center.into(),
+                            radius: f.radius,
+                        },
+                        false,
+                    )
+                },
+                // From inside a WMO, a doodad outside is not in the worklist.
+                || f.exterior_admitted(&ctx.exterior_gate, ctx.camera_instance),
+                // The window admits a whole building, not the sealed room the prop stands in.
+                || ctx.gates.room_admits(f),
+            );
+            emitter.gate_evaluated = true;
+            if !in_set {
+                // Frozen: nothing pushed is nothing drawn; model instances hide once.
+                if !emitter.gated {
+                    emitter.gated = true;
+                    for slot in &emitter.model_instances {
+                        for &(e, _) in &slot.meshes {
+                            worker.hide_children.push(e);
+                        }
                     }
                 }
+                return;
             }
-            return;
+            emitter.gated = false;
+            emitter.cached_fade_alpha = f.distance_alpha(ctx.cam_pos);
         }
-        emitter.gated = false;
     } else if !is_booth && !emitter.draining {
         // Entity-owned emitters carry no `EmitterFade`, and vmangos streams transports
         // map-wide, so the far-clip wall applies to them too: the reference ticks particles
@@ -745,39 +753,51 @@ fn step_emitter(
             .owner
             .map_or((false, false), |o| ctx.owners.hidden_with_changed(o));
         if let Some((at, pos_changed)) = subject {
-            if emitter.gated && ctx.gate_inputs_still && !pos_changed && !vis_changed {
-                return;
-            }
-            // Generous sphere radius (at least 12 yd) prevents pop-in on camera turns while
-            // freezing off-screen / behind-camera character and creature emitters.
-            let cull_radius = emitter.water_bound.1.max(12.0);
-            if owner_hidden
-                || !crate::view::within_farclip(ctx.farclip, ctx.cam_pos, ctx.cam_fwd, at, cull_radius)
-                || !ctx.frustum.intersects_sphere(
-                    &CullSphere {
-                        center: at.into(),
-                        radius: cull_radius,
-                    },
-                    false,
-                )
-            {
-                if !emitter.gated {
-                    emitter.gated = true;
-                    for slot in &emitter.model_instances {
-                        for &(e, _) in &slot.meshes {
-                            worker.hide_children.push(e);
+            if emitter.gate_evaluated && ctx.gate_inputs_still && !pos_changed && !vis_changed {
+                if emitter.gated {
+                    return;
+                }
+            } else {
+                // Generous sphere radius (at least 12 yd) prevents pop-in on camera turns while
+                // freezing off-screen / behind-camera character and creature emitters.
+                let cull_radius = emitter.water_bound.1.max(12.0);
+                let out = owner_hidden
+                    || !crate::view::within_farclip(
+                        ctx.farclip,
+                        ctx.cam_pos,
+                        ctx.cam_fwd,
+                        at,
+                        cull_radius,
+                    )
+                    || !ctx.frustum.intersects_sphere(
+                        &CullSphere {
+                            center: at.into(),
+                            radius: cull_radius,
+                        },
+                        false,
+                    );
+                emitter.gate_evaluated = true;
+                if out {
+                    if !emitter.gated {
+                        emitter.gated = true;
+                        for slot in &emitter.model_instances {
+                            for &(e, _) in &slot.meshes {
+                                worker.hide_children.push(e);
+                            }
                         }
                     }
+                    return;
                 }
-                return;
+                emitter.gated = false;
             }
-            emitter.gated = false;
         }
     }
     let ParticleEmitter {
         def,
         ride,
         placement,
+        placement_affine,
+        placement_dirty,
         last_owner_gt,
         owner,
         on_owner_loss,
@@ -804,9 +824,13 @@ fn step_emitter(
         light_node: _,
         children,
         geometry: _,
+        model_orientations,
         model_instances,
         gated: _,
         frozen: _,
+        gate_evaluated: _,
+        cached_fade_alpha,
+        water_side_cache,
         clip,
     } = &mut *emitter;
     // The water test's model frame, before `anchor` is shadowed: the instance root. A joint
@@ -899,16 +923,20 @@ fn step_emitter(
     }
     if let Some(gt) = owner_gt {
         if *last_owner_gt != Some(gt) {
-            *placement = gt.compute_transform();
+            *placement_affine = gt.affine();
+            *placement_dirty = true;
             *last_owner_gt = Some(gt);
         }
     }
+    let placement_pos = Vec3::from(placement_affine.translation);
     // The model's render alpha (`emitter+0x1a8 = Model+0x19c`, `0x718960` at `0x719073`): an
     // entity cloud's composed model alpha, or a placed doodad's distance fade.
-    *alpha = alpha_src.map_or(1.0, |e| ctx.owner_mul.alpha(e))
-        * fade
-            .as_ref()
-            .map_or(1.0, |f| f.distance_alpha(ctx.cam_pos));
+    let fade_alpha = if fade.is_some() {
+        *cached_fade_alpha
+    } else {
+        1.0
+    };
+    *alpha = alpha_src.map_or(1.0, |e| ctx.owner_mul.alpha(e)) * fade_alpha;
     // The model's live translation, or the last known while the pool drains (reused as `water_gt`).
     let water_gt = match *anchor {
         Some(a) => match ctx.owners.transforms.get(a) {
@@ -921,7 +949,7 @@ fn step_emitter(
         },
         None => {
             if owner.is_none() {
-                *anchor_pos = placement.translation;
+                *anchor_pos = placement_pos;
             }
             None
         }
@@ -961,9 +989,25 @@ fn step_emitter(
         *emitter_prev = emitter_prev.map(|prev| fold.transform_point3(prev));
         *inherit_vel = rot * *inherit_vel;
     }
-    // Births bake through `rt+0x1fc = srcMx · A⁻¹` (`0x7b51b0`), so the stored-frame terms
-    // below are deck-relative; `placement` stays world for the LOD, water side and model draw.
-    let emit_place = match ride.matrix() {
+    // Lazily decompose `placement_affine -> placement` only when a feature actually needs
+    // quaternion rotation/scale (ride fold, follow/inherit, births, xy_quad, geometry models,
+    // child emitters, or dump). Steady bone-mounted quad clouds skip `compute_transform()` entirely.
+    let needs_emitter_world = def.follow_emitter()
+        || def.inherits_emitter_motion()
+        || (def.kill_outbound() && anchored)
+        || dump.is_some();
+    let needs_decomposed_now = ride.matrix().is_some()
+        || needs_emitter_world
+        || def.xy_quad()
+        || def.geometry_model.is_some()
+        || !children.is_empty();
+    if *placement_dirty && needs_decomposed_now {
+        *placement = GlobalTransform::from(*placement_affine).compute_transform();
+        *placement_dirty = false;
+    }
+    let make_emit_place = |ride: &crate::ride_frame::StoredFrame, placement: &Transform| match ride
+        .matrix()
+    {
         Some(a) => {
             let inv = a.inverse();
             Transform {
@@ -974,14 +1018,15 @@ fn step_emitter(
         }
         None => *placement,
     };
+    let mut emit_place = if needs_decomposed_now {
+        make_emit_place(ride, placement)
+    } else {
+        Transform::IDENTITY
+    };
 
     // 0b. The emitter-motion terms feed off the origin's one-frame Δ in the stored frame
     //     (`rt+0x22c`, the translation row of `rt+0x1fc`), refreshed every frame (`rt+0x248`,
     //     `0x7b5265`). Skip the transform and length/sqrt when no feature consumes `emitter_world`.
-    let needs_emitter_world = def.follow_emitter()
-        || def.inherits_emitter_motion()
-        || (def.kill_outbound() && anchored)
-        || dump.is_some();
     let emitter_world = if needs_emitter_world {
         emit_place.transform_point(wow_to_bevy(def.position))
     } else {
@@ -1048,9 +1093,36 @@ fn step_emitter(
             anchored,
             kill_origin,
             follow,
-            def.geometry_model.is_some(),
         );
-        particles.retain_mut(|p| integrate_particle(p, &env));
+        if def.geometry_model.is_none() {
+            particles.retain_mut(|p| integrate_particle(p, &env));
+        } else {
+            let mut write = 0usize;
+            for read in 0..particles.len() {
+                if !integrate_particle(&mut particles[read], &env) {
+                    continue;
+                }
+                if let Some(orient) = model_orientations.get_mut(read) {
+                    if orient.1 != Vec3::ZERO {
+                        let theta = orient.1.length();
+                        if theta > 1e-4 {
+                            orient.0 = (orient.0
+                                * Quat::from_axis_angle(orient.1 / theta, theta * dt))
+                            .normalize();
+                        }
+                    }
+                    if write != read {
+                        model_orientations[write] = *orient;
+                    }
+                }
+                if write != read {
+                    particles.swap(write, read);
+                }
+                write += 1;
+            }
+            particles.truncate(write);
+            model_orientations.truncate(write);
+        }
     }
 
     // 2. Emit: [`accumulate_emission`] owes births from a continuous pour or a burst's rising
@@ -1062,7 +1134,7 @@ fn step_emitter(
         && emitting_cached.unwrap_or_else(|| def.timing.emitting(clock_seq, elapsed_s, gseq_now));
     let rate = def.timing.rate(clock_seq, elapsed_s, gseq_now);
     let dist_lod =
-        (1.0 - (placement.translation.distance(e_cam_pos) - 50.0) * 0.02).clamp(0.25, 1.0);
+        (1.0 - (placement_pos.distance(e_cam_pos) - 50.0) * 0.02).clamp(0.25, 1.0);
     let burst = accumulate_emission(
         def.burst(),
         rate,
@@ -1077,6 +1149,13 @@ fn step_emitter(
     }
     let mut now_sampled: Option<benilla_formats::ParamsNow> = None;
     if *accumulator >= 1.0 && particles.len() < MAX_PARTICLES {
+        if !needs_decomposed_now {
+            if *placement_dirty {
+                *placement = GlobalTransform::from(*placement_affine).compute_transform();
+                *placement_dirty = false;
+            }
+            emit_place = make_emit_place(ride, placement);
+        }
         let now = now_sampled.get_or_insert_with(|| def.params.sample(clock_seq, elapsed_s, gseq_now));
         while *accumulator >= 1.0 && particles.len() < MAX_PARTICLES {
             *accumulator -= 1.0;
@@ -1119,7 +1198,7 @@ fn step_emitter(
             // Model particles (`0x7b2420`): orientation from the birth basis; the tumble's X is
             // `min + u·range`, but Y and Z are a [1, 2) mantissa times the range, their min
             // unused, as the reference rolls them.
-            let (quat, angvel) = if def.geometry_model.is_some() {
+            if def.geometry_model.is_some() {
                 let amin = def.angular_velocity_min;
                 let amax = def.angular_velocity_max;
                 let mut w = [
@@ -1141,10 +1220,8 @@ fn step_emitter(
                 } else {
                     r90
                 };
-                (quat, wow_to_bevy(w))
-            } else {
-                (Quat::IDENTITY, Vec3::ZERO)
-            };
+                model_orientations.push((quat, wow_to_bevy(w)));
+            }
             let phase = next_u32(rng);
             particles.push(Particle {
                 pos,
@@ -1153,8 +1230,6 @@ fn step_emitter(
                 life: now.lifespan,
                 phase,
                 fresh: true,
-                quat,
-                angvel,
             });
         }
     }
@@ -1184,7 +1259,6 @@ fn step_emitter(
             anchored,
             None,
             Vec3::ZERO,
-            child.def.geometry_model.is_some(),
         );
         child
             .particles
@@ -1196,7 +1270,7 @@ fn step_emitter(
     let anchor = if anchored {
         *anchor_pos
     } else {
-        placement.translation
+        placement_pos
     };
     if entity_tf.as_ref().translation != anchor || entity_global.as_ref().translation() != anchor {
         if entity_tf.as_ref().translation != anchor {
@@ -1229,29 +1303,75 @@ fn step_emitter(
     // far side sorts under the water pass, classified once per model (`0x7084a0`).
     let far = if !any_quads || is_booth {
         false
-    } else if let (Some(anchor_e), Some(_)) = (water_model, water_gt) {
-        let key = (anchor_e, water_bound.1.to_bits());
-        if let Some(&cached) = worker.water_cache.get(&key) {
-            cached
+    } else {
+        let test_pos = match water_gt.as_ref() {
+            Some(gt) => gt.transform_point(water_bound.0),
+            None => placement_pos,
+        };
+        let rooms_dirty = water_model.is_some() && ctx.water_rooms_changed;
+        if let Some((cached_pos, cached_eye, cached_far)) = *water_side_cache {
+            if !ctx.water_surfaces_changed
+                && !rooms_dirty
+                && cached_eye == ctx.eye_submerged
+                && cached_pos.distance_squared(test_pos) < 1e-4
+            {
+                cached_far
+            } else {
+                let v = if let (Some(anchor_e), Some(_)) = (water_model, water_gt) {
+                    let key = (anchor_e, water_bound.1.to_bits());
+                    if let Some(&c) = worker.water_cache.get(&key) {
+                        c
+                    } else {
+                        let v = model_far_side(
+                            ctx.interleave,
+                            water_model,
+                            water_gt.as_ref(),
+                            water_bound,
+                            placement_pos,
+                        );
+                        worker.water_cache.insert(key, v);
+                        v
+                    }
+                } else {
+                    model_far_side(
+                        ctx.interleave,
+                        water_model,
+                        water_gt.as_ref(),
+                        water_bound,
+                        placement_pos,
+                    )
+                };
+                *water_side_cache = Some((test_pos, ctx.eye_submerged, v));
+                v
+            }
         } else {
-            let v = model_far_side(
-                ctx.interleave,
-                water_model,
-                water_gt.as_ref(),
-                water_bound,
-                placement.translation,
-            );
-            worker.water_cache.insert(key, v);
+            let v = if let (Some(anchor_e), Some(_)) = (water_model, water_gt) {
+                let key = (anchor_e, water_bound.1.to_bits());
+                if let Some(&c) = worker.water_cache.get(&key) {
+                    c
+                } else {
+                    let v = model_far_side(
+                        ctx.interleave,
+                        water_model,
+                        water_gt.as_ref(),
+                        water_bound,
+                        placement_pos,
+                    );
+                    worker.water_cache.insert(key, v);
+                    v
+                }
+            } else {
+                model_far_side(
+                    ctx.interleave,
+                    water_model,
+                    water_gt.as_ref(),
+                    water_bound,
+                    placement_pos,
+                )
+            };
+            *water_side_cache = Some((test_pos, ctx.eye_submerged, v));
             v
         }
-    } else {
-        model_far_side(
-            ctx.interleave,
-            water_model,
-            water_gt.as_ref(),
-            water_bound,
-            placement.translation,
-        )
     };
     // Trace tag `fx`: which clouds sorted under the water pass this frame.
     if far && !particles.is_empty() && benilla_assets::trace::enabled() {
@@ -1259,9 +1379,9 @@ fn step_emitter(
             "fx",
             &format!(
                 "far-side cloud at=[{:.1},{:.1},{:.1}] n={}",
-                placement.translation.x,
-                placement.translation.y,
-                placement.translation.z,
+                placement_pos.x,
+                placement_pos.y,
+                placement_pos.z,
                 particles.len()
             ),
         );
@@ -1274,7 +1394,15 @@ fn step_emitter(
         };
     let start = worker.verts.len() as u32;
     if want_quads && !particles.is_empty() {
-        expand_quads(def, particles, &frame, placement, &cam, &mut worker.verts);
+        expand_quads(
+            def,
+            particles,
+            &frame,
+            placement_affine,
+            placement,
+            &cam,
+            &mut worker.verts,
+        );
     }
     if let Some((dumps, dump_frame, emit_dump)) = dump {
         // `$WOW_PARTICLE_DEPTHDUMP` over the quads just written; booths draw to their own target.
@@ -1357,6 +1485,7 @@ fn step_emitter(
             &child.def,
             &child.particles,
             &frame,
+            placement_affine,
             placement,
             &cam,
             &mut worker.verts,
@@ -1580,13 +1709,11 @@ mod tests {
             life: 10.0,
             phase: 0,
             fresh: false,
-            quat: Quat::IDENTITY,
-            angvel: Vec3::ZERO,
         }
     }
 
     fn env(kill_origin: Option<Vec3>, follow: Vec3) -> StepEnv {
-        StepEnv::new(0.1, 0.0, 0.0, true, kill_origin, follow, true)
+        StepEnv::new(0.1, 0.0, 0.0, true, kill_origin, follow)
     }
 
     /// `0x7b2680`: the pre-drag step velocity against the updated position.

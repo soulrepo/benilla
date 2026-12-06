@@ -189,6 +189,7 @@ pub(super) fn expand_quads(
     def: &ParticleEmitterDef,
     particles: &[Particle],
     frame: &DrawFrame,
+    placement_affine: &bevy::math::Affine3A,
     placement: &Transform,
     cam: &CamBasis,
     out: &mut Vec<EffectVertex>,
@@ -200,21 +201,20 @@ pub(super) fn expand_quads(
     out.reserve(particles.len() * quads_per_particle * 4);
     // Size takes the instance scale only when flagged (`0x7b2a50`), else the lane's size unit.
     let scale = if def.scale_size_by_instance() {
-        placement.scale.x.max(1e-4)
+        placement_affine.matrix3.x_axis.length().max(1e-4)
     } else {
         frame.size_scale
     };
     // Model-mode transform with `wow_to_bevy([x, y, z]) = (-y, z, -x)` folded into the basis
-    // columns once per emitter, avoiding per-particle quaternion multiplies.
+    // columns once per emitter, avoiding per-particle quaternion multiplies and `compute_affine`.
     let model_to_world = (!anchored).then(|| {
-        let a = placement.compute_affine();
         bevy::math::Affine3A::from_mat3_translation(
             Mat3::from_cols(
-                (-a.matrix3.z_axis).into(),
-                (-a.matrix3.x_axis).into(),
-                a.matrix3.y_axis.into(),
+                (-placement_affine.matrix3.z_axis).into(),
+                (-placement_affine.matrix3.x_axis).into(),
+                placement_affine.matrix3.y_axis.into(),
             ),
-            a.translation.into(),
+            placement_affine.translation.into(),
         )
     });
     // XY quads (file flag 0x1000, `0x7b41a3`) lie flat in the emitter's XY plane under the live
@@ -405,7 +405,7 @@ pub(super) fn expand_quads(
 #[cfg(test)]
 mod tests {
     use super::{depth_order, expand_quads, spin_angle, CamBasis, DrawFrame, Particle};
-    use bevy::prelude::{Quat, Transform, Vec3};
+    use bevy::prelude::{Transform, Vec3};
 
     /// The `0x7b2dda` negate: only a negative angle on a bit-5 particle flips.
     #[test]
@@ -442,8 +442,6 @@ mod tests {
             life: 1.0,
             phase: 0,
             fresh: false,
-            quat: Quat::IDENTITY,
-            angvel: Vec3::ZERO,
         };
         // The camera looks down -Z: -5 is the farthest.
         let pool = [at(-1.0), at(-5.0), at(-3.0)];
@@ -462,7 +460,15 @@ mod tests {
             let mut def = crate::particles::tests::plain_def();
             def.flags = flags;
             let mut out = Vec::new();
-            expand_quads(&def, &pool, &frame, &Transform::IDENTITY, &cam, &mut out);
+            expand_quads(
+                &def,
+                &pool,
+                &frame,
+                &bevy::math::Affine3A::IDENTITY,
+                &Transform::IDENTITY,
+                &cam,
+                &mut out,
+            );
             out.chunks(4).map(|q| q[0].pos[2]).collect::<Vec<_>>()
         };
         assert_eq!(depths(0x2), [-5.0, -3.0, -1.0], "back to front");
@@ -481,8 +487,6 @@ mod tests {
             life: 1.0,
             phase: 0,
             fresh: false,
-            quat: Quat::IDENTITY,
-            angvel: Vec3::ZERO,
         };
         let pool = [at(0.5), at(0.500_000_06)];
         let cam = CamBasis {
@@ -499,7 +503,15 @@ mod tests {
         let mut def = crate::particles::tests::plain_def();
         def.flags = 0x2;
         let mut out = Vec::new();
-        expand_quads(&def, &pool, &frame, &Transform::IDENTITY, &cam, &mut out);
+        expand_quads(
+                &def,
+                &pool,
+                &frame,
+                &bevy::math::Affine3A::IDENTITY,
+                &Transform::IDENTITY,
+                &cam,
+                &mut out,
+            );
         let z: Vec<f32> = out.chunks(4).map(|q| q[0].pos[2]).collect();
         assert_eq!(z, [0.500_000_06, 0.5]);
     }
@@ -517,8 +529,6 @@ mod tests {
             life: 1.0,
             phase: 0,
             fresh: false,
-            quat: Quat::IDENTITY,
-            angvel: Vec3::ZERO,
         }];
         let cam = CamBasis {
             right: Vec3::X,
@@ -533,7 +543,15 @@ mod tests {
                 size_scale: 1.0,
             };
             let mut out = Vec::new();
-            expand_quads(&def, &pool, &frame, &Transform::IDENTITY, &cam, &mut out);
+            expand_quads(
+                &def,
+                &pool,
+                &frame,
+                &bevy::math::Affine3A::IDENTITY,
+                &Transform::IDENTITY,
+                &cam,
+                &mut out,
+            );
             out[0].color
         };
 
