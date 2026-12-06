@@ -244,6 +244,15 @@ impl WorldPoint<'_, '_> {
         self.surface.indoors_at(feet_world)
     }
 
+    /// Whether `entity` stands indoors: uses its cached [`UnitWmoRoom`] in O(1) when tracked,
+    /// falling back to [`Self::indoors_at`] for untracked entities (e.g. GameObjects or tests).
+    pub fn unit_indoors(&self, entity: Entity, feet_world: Vec3) -> bool {
+        match self.unit_rooms.get(entity) {
+            Ok(room) => room.room().is_some(),
+            Err(_) => self.surface.indoors_at(feet_world),
+        }
+    }
+
     /// The player's render interior claim: the `WMOAreaTable` join keys of the group the down-ray
     /// under the character finds (under the camera when there is no body), or `None` in the open
     /// world. The interior audio reads it.

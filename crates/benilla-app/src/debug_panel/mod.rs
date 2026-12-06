@@ -170,6 +170,12 @@ impl Plugin for DebugPanelPlugin {
             )
             // No ordering against `UiInput`: a dev chord cannot be typed text.
             .add_systems(Update, (toggle_panel, gate_egui_lane).chain())
+            // Skip bevy_egui's `run_egui_context_pass_loop_system` when all dev overlays are
+            // closed; `feed_gated_egui_output` still supplies the cached empty output below.
+            .configure_sets(
+                PostUpdate,
+                EguiPostUpdateSet::EndPass.run_if(egui_lane_open),
+            )
             // A gated frame still owes bevy_egui a prepared empty output, between the end pass it
             // skipped and the output consumer that still runs.
             .add_systems(
@@ -238,6 +244,15 @@ fn spawn_egui_camera(mut commands: Commands) {
             ..default()
         },
     ));
+}
+
+/// Run condition for `EguiPostUpdateSet::EndPass`: true only when any dev overlay is open.
+fn egui_lane_open(
+    debug: Res<DebugState>,
+    inspect: Res<crate::ui_script::InspectMode>,
+    demand: Res<EguiDemand>,
+) -> bool {
+    debug.open || inspect.enabled || demand.profiler || demand.inspector
 }
 
 /// Demand-gate the egui lane: with the panel closed and inspect off, the primary context goes

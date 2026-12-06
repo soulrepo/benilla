@@ -701,7 +701,7 @@ fn emit_minimap(
                 assets.forms.as_ref(),
                 icons,
                 player_indoors,
-                |feet| world.indoors_at(feet),
+                |entity, feet| world.unit_indoors(entity, feet),
                 &mut quads,
                 &mut hover,
             );
@@ -712,8 +712,8 @@ fn emit_minimap(
                 self_guid,
                 icons,
                 player_indoors,
-                // A dot NPC's own containment, the faces-only down-ray the entity lights use.
-                |feet| world.indoors_at(feet),
+                // A dot NPC's own containment, reading its cached `UnitWmoRoom` in O(1).
+                |entity, feet| world.unit_indoors(entity, feet),
                 &mut quads,
                 &mut hover,
             );
@@ -744,7 +744,9 @@ fn feed_minimap_inside(
 ) {
     hosted_vm.run(|script| {
         let inside = minimap_interior(&player, &instances, &wmos, &world, &asset_server).is_some();
-        inside_res.0 = inside;
+        if inside_res.0 != inside {
+            inside_res.0 = inside;
+        }
         let Some(script) = script else { return };
         if *was_inside.get(script) != Some(inside) {
             script.set_minimap_inside(inside);

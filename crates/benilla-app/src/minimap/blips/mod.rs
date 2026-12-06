@@ -208,6 +208,7 @@ pub(super) type TrackedCandidates<'w, 's> = Query<
     'w,
     's,
     (
+        Entity,
         &'static Guid,
         &'static NetEntity,
         &'static GlobalTransform,

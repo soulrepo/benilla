@@ -14,7 +14,7 @@ use benilla_ui::script::UiScript;
 use bevy::prelude::*;
 
 /// How often each file is checked, and the VM's list of loaded files read again.
-const POLL_SECS: f32 = 0.5;
+const POLL_SECS: f32 = 1.0;
 /// Reloads the profiler panel lists.
 pub(super) const LOG_LINES: usize = 6;
 
@@ -52,50 +52,69 @@ pub(super) fn poll(
     mut hosted_vm: crate::script_calls::HostedVm,
     mut hr: ResMut<HotReload>,
 ) {
-    hosted_vm.run(|script| {
-        let (Some(root), Some(script)) = (crate::ui_script::addons::root(), script) else {
-            return;
-        };
-        let hr = &mut *hr;
-        if hr.session != script.session() {
-            hr.session = script.session();
-            hr.files.clear();
-            hr.epoch = u64::MAX;
-            hr.watch.clear();
-            hr.mtimes.clear();
-            hr.ran.clear();
-            hr.xml.clear();
-            hr.walked.clear();
-            hr.next_poll = 0.0;
-        }
-        let now = time.elapsed_secs();
-        if now >= hr.next_poll {
-            hr.next_poll = now + POLL_SECS;
-            refresh(hr, script, &root);
-        }
-        let n = hr.watch.len();
-        if n == 0 {
-            return;
-        }
-        let mut changed = Vec::new();
-        for _ in 0..slice_len(n, time.delta_secs()) {
-            hr.cursor = (hr.cursor + 1) % n;
-            let (id, path) = &hr.watch[hr.cursor];
-            let Ok(t) = std::fs::metadata(path).and_then(|m| m.modified()) else {
-                continue;
+    let Some(root) = crate::ui_script::addons::root() else {
+        return;
+    };
+    let hr = &mut *hr;
+    let now = time.elapsed_secs();
+    // Refresh the watch list only at `POLL_SECS` cadence (or on first frame), keeping steady
+    // frames from borrowing `HostedVm` at all unless a file's mtime actually moved.
+    if hr.watch.is_empty() || now >= hr.next_poll {
+        hosted_vm.run(|script| {
+            let Some(script) = script else {
+                return;
             };
-            match hr.mtimes.insert(path.clone(), t) {
-                // A file first seen is recorded, not reloaded.
-                None if id.is_some() => {
-                    if let Ok(bytes) = std::fs::read(path) {
-                        let text = benilla_ui::source::chunk(&bytes).to_vec();
-                        hr.ran.insert(path.clone(), text);
-                    }
+            if hr.session != script.session() {
+                hr.session = script.session();
+                hr.files.clear();
+                hr.epoch = u64::MAX;
+                hr.watch.clear();
+                hr.mtimes.clear();
+                hr.ran.clear();
+                hr.xml.clear();
+                hr.walked.clear();
+                hr.next_poll = 0.0;
+            }
+            if now >= hr.next_poll {
+                hr.next_poll = now + POLL_SECS;
+                refresh(hr, script, &root);
+            }
+        });
+    }
+    let n = hr.watch.len();
+    if n == 0 {
+        return;
+    }
+    let mut changed = Vec::new();
+    for _ in 0..slice_len(n, time.delta_secs()) {
+        hr.cursor = (hr.cursor + 1) % n;
+        let (id, path) = &hr.watch[hr.cursor];
+        let Ok(t) = std::fs::metadata(path).and_then(|m| m.modified()) else {
+            continue;
+        };
+        if let Some(slot) = hr.mtimes.get_mut(path.as_path()) {
+            if *slot != t {
+                *slot = t;
+                changed.push((*id, path.clone()));
+            }
+        } else {
+            // A file first seen is recorded, not reloaded.
+            hr.mtimes.insert(path.clone(), t);
+            if id.is_some() {
+                if let Ok(bytes) = std::fs::read(path) {
+                    let text = benilla_ui::source::chunk(&bytes).to_vec();
+                    hr.ran.insert(path.clone(), text);
                 }
-                Some(old) if old != t => changed.push((*id, path.clone())),
-                _ => {}
             }
         }
+    }
+    if changed.is_empty() {
+        return;
+    }
+    hosted_vm.run(|script| {
+        let Some(script) = script else {
+            return;
+        };
         for (id, path) in changed {
             let (line, ok) = match id {
                 Some(id) => reload(script, &root, id, &path, hr.ran.get(&path)),
@@ -108,7 +127,7 @@ pub(super) fn poll(
                 hr.log.pop_front();
             }
         }
-    })
+    });
 }
 
 /// How many of `n` watched files a frame `dt` long checks, so that each is checked about every

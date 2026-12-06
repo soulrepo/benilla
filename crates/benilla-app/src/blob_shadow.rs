@@ -235,8 +235,8 @@ fn update_shadows(
     unit_alpha: benilla_world::model_fade::UnitRenderAlpha,
     owners: Query<
         (
-            &Transform,
-            &ModelAnimations,
+            Ref<Transform>,
+            Ref<ModelAnimations>,
             Has<Embodied>,
             Option<&crate::entities::mount::MountChild>,
             // The exterior-scene election's verdict on the root, after propagation.
@@ -276,10 +276,24 @@ fn update_shadows(
             n_undrawn += 1;
             continue;
         }
+        // Fast path for already-shown stationary unmounted units: skip clip lookup and AABB
+        // clamping when neither the transform, model animations, nor receiving surfaces changed.
+        if key.as_ref().shown
+            && key.as_ref().surfaces == surface_count
+            && !unit.is_changed()
+            && !anims.is_changed()
+            && mount_child.is_none()
+        {
+            let alpha = unit_alpha.get(shadow.owner);
+            if alpha > 0.0 && (key.as_ref().alpha - alpha).abs() <= 1.0 / 255.0 {
+                n_shown += 1;
+                continue;
+            }
+        }
         // Until the mount's model lands, the rider's own box stands in.
         let (anims, extra_scale) = match mount_child.and_then(|mc| mount_anims.get(mc.0).ok()) {
             Some((mnet, manims)) => (manims, mnet.scale),
-            None => (anims, 1.0),
+            None => (&*anims, 1.0),
         };
         // The box is `playableAnimationLookup[0]`'s sequence, Stand, fixed per model; `resolve(0)`
         // walks the same table, so a Stand-less model gets the reference's substitute.
@@ -502,10 +516,15 @@ fn push_shadows(
     }
 }
 
-/// Clear the record so the next eligible frame rebuilds.
-fn hide(key: &mut ShadowKey, verts: &mut ShadowVerts) {
-    key.shown = false;
-    verts.0.clear();
+/// Clear the record so the next eligible frame rebuilds, avoiding redundant mutation marks when
+/// already hidden.
+fn hide(key: &mut Mut<'_, ShadowKey>, verts: &mut Mut<'_, ShadowVerts>) {
+    if key.as_ref().shown {
+        key.shown = false;
+    }
+    if !verts.as_ref().0.is_empty() {
+        verts.0.clear();
+    }
 }
 
 /// Whether an input moved beyond noise: a millimetre, ~0.05°, under one colour step.
