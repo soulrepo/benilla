@@ -298,10 +298,10 @@ impl WidgetArena {
     /// ancestor's next. A frame whose byte is already `alpha` ends the walk there, its subtree
     /// untouched (`0x76a69a`), at every level.
     pub fn set_alpha(&mut self, h: FrameHandle, alpha: u8) {
-        let Some(f) = self.frame_mut(h) else { return };
-        if f.alpha == alpha {
+        if self.frame(h).is_none_or(|f| f.alpha == alpha) {
             return;
         }
+        let Some(f) = self.frame_mut(h) else { return };
         f.alpha = alpha;
         let children = self.frame(h).expect("just wrote it").children.clone();
         for c in children {

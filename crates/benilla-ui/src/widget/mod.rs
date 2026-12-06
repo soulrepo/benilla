@@ -380,6 +380,10 @@ pub struct WidgetArena {
     /// The live MessageFrames and ScrollingMessageFrames, kept the same way, so post-resolve and
     /// line-measure sweeps skip the rest of the arena.
     message_kinds: Vec<FrameHandle>,
+    /// Frames mutably borrowed since the last incremental paint extract.
+    paint_dirty_frames: Vec<FrameHandle>,
+    /// Set when an untracked bulk mutation (`iter_frames_mut`) requires a full paint extract.
+    paint_full_dirty: bool,
 }
 
 impl Default for WidgetArena {
@@ -432,6 +436,8 @@ impl WidgetArena {
             minimap_kinds: Vec::new(),
             editbox_kinds: Vec::new(),
             message_kinds: Vec::new(),
+            paint_dirty_frames: Vec::new(),
+            paint_full_dirty: true,
         }
     }
 
@@ -470,7 +476,22 @@ impl WidgetArena {
     /// Direct edits skip propagation: shown, strata, level, scale, alpha and parent go through
     /// the mutators.
     pub fn frame_mut(&mut self, h: FrameHandle) -> Option<&mut Frame> {
+        let f = self.frames.get_mut(h.index, h.generation)?;
+        self.paint_dirty_frames.push(h);
+        Some(f)
+    }
+
+    /// Mutable borrow for internal non-paint book-keeping (e.g. `layout_deferred`, `has_on_update`,
+    /// scroll `seen_size`) that cannot alter extracted paint quads.
+    pub(crate) fn frame_mut_untracked(&mut self, h: FrameHandle) -> Option<&mut Frame> {
         self.frames.get_mut(h.index, h.generation)
+    }
+
+    /// Drain frames marked dirty since the last paint extract; returns whether a full extract is
+    /// required.
+    pub(crate) fn take_paint_dirty(&mut self, out: &mut Vec<FrameHandle>) -> bool {
+        out.append(&mut self.paint_dirty_frames);
+        std::mem::take(&mut self.paint_full_dirty)
     }
 
     pub fn region(&self, h: RegionHandle) -> Option<&Region> {
@@ -542,6 +563,7 @@ impl WidgetArena {
 
     /// Every live frame, mutably, for [`Frame::kind_state`].
     pub fn iter_frames_mut(&mut self) -> impl Iterator<Item = (FrameHandle, &mut Frame)> + '_ {
+        self.paint_full_dirty = true;
         self.frames
             .iter_mut()
             .map(|(index, generation, f)| (FrameHandle { index, generation }, f))

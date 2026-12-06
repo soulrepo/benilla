@@ -533,7 +533,7 @@ fn run_texcoords(model: &mut Model, fh: FrameHandle, rect: Rect) {
 /// corners' left as created, then both colours re-applied (`0x77f410`, `0x77f440`).
 fn rerun(
     inst: &mut Installed,
-    region_data: &mut crate::fast_map::FastHashMap<RegionHandle, RegionData>,
+    region_data: &mut super::model::DirtyRegionMap,
     rect: Rect,
 ) {
     inst.ran_for = Some(rect);
@@ -553,10 +553,7 @@ fn rerun(
 
 /// Each piece's single vertex colour (`0x77f750`): the backdrop colour on the background only
 /// (`0x77f410`), the border colour on the eight edges only (`0x77f440`).
-fn paint(
-    inst: &Installed,
-    region_data: &mut crate::fast_map::FastHashMap<RegionHandle, RegionData>,
-) {
+fn paint(inst: &Installed, region_data: &mut super::model::DirtyRegionMap) {
     if let Some(d) = inst.bg().and_then(|rh| region_data.get_mut(&rh)) {
         d.set_vertex_color(Some(inst.spec.bg_color));
     }

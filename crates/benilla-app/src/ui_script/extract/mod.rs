@@ -250,6 +250,9 @@ pub(super) struct GateInputs {
     splice_scratch: Vec<UiQuad>,
     splice_ranges: Vec<std::ops::Range<usize>>,
     spans_scratch: Vec<u32>,
+    /// True once `extracted`, `spans`, and `quads.quads` are synced with `UiScript`'s incremental
+    /// `PaintCache`, enabling the zero-copy dirty-index splice fast path.
+    cache_synced: bool,
 }
 
 /// How this frame's entry list lines up with last frame's.
@@ -827,23 +830,245 @@ pub(super) fn paint_script(
         // and the blink phase (0.5 s, `0x77a790`).
         let text_ui = script.focused_editbox_text_ui();
         let _ = lap(); // re-arm: the editbox seam above is not the walk's cost
-        let mut extracted = std::mem::take(&mut prev.extracted_scratch);
-        if ui_pick_point().is_some() {
-            script.extract_into(&mut extracted);
-        } else {
-            script.extract_paint_into(&mut extracted);
-        }
-        let us_exm = lap();
-        let n_extracted = extracted.len();
-        // ── The extract gate ──────────────────────────────────────────────────────
-        // Equal inputs skip the conversion; the quads, minimap slot and link spans stay as they
-        // are.
         let dims = (w.to_bits(), h.to_bits(), s.to_bits(), dpi.to_bits());
         let meta_eq = capture.is_none()
             && prev.dims == Some(dims)
             && prev.generation == generation
             && text_ui == prev.text_ui
             && booths.images.0 == prev.portraits;
+        let mut extracted = std::mem::take(&mut prev.extracted_scratch);
+        enum CacheStep {
+            Settled(usize),
+            Spliced {
+                n_extracted: usize,
+                dirtied: bool,
+                n_spliced: usize,
+            },
+            Fallback,
+        }
+        let cache_step = if ui_pick_point().is_some() {
+            prev.cache_synced = false;
+            script.extract_into(&mut extracted);
+            CacheStep::Fallback
+        } else {
+            script.with_paint_cache(|entries, dirty| {
+                if prev.cache_synced
+                    && meta_eq
+                    && prev.extracted.len() == entries.len()
+                    && dirty == Some(&[])
+                {
+                    return CacheStep::Settled(entries.len());
+                }
+                if let Some(dirty) = dirty {
+                    const SPLICE_MAX: usize = 64;
+                    if prev.cache_synced
+                        && meta_eq
+                        && !ui_diff_enabled()
+                        && !dirty.is_empty()
+                        && dirty.len() <= SPLICE_MAX
+                        && prev.extracted.len() == entries.len()
+                        && prev.spans.len() == entries.len()
+                        && prev.spans.last().copied().unwrap_or(0) as usize == quads.quads.len()
+                        && dirty.iter().all(|&j| splice_simple(&entries[j]))
+                    {
+                        prev.splice_scratch.clear();
+                        prev.splice_ranges.clear();
+                        let mut scratch_links = Vec::new();
+                        let mut scratch_slot = None;
+                        for &j in dirty {
+                            let at = prev.splice_scratch.len();
+                            convert_entry(
+                                entries[j].clone(),
+                                s,
+                                w,
+                                h,
+                                dpi,
+                                &mut assets,
+                                &mut images,
+                                &mut font_atlas,
+                                &mut booths,
+                                text_ui.as_ref(),
+                                capture.is_some(),
+                                &mut prev.splice_scratch,
+                                &mut scratch_links,
+                                &mut scratch_slot,
+                                movies,
+                            );
+                            prev.splice_ranges.push(at..prev.splice_scratch.len());
+                        }
+                        if scratch_links.is_empty() && scratch_slot.is_none() {
+                            let counts_stable = dirty
+                                .iter()
+                                .zip(&prev.splice_ranges)
+                                .all(|(&j, r)| {
+                                    let (a, b) = span_bounds(&prev.spans, j);
+                                    b - a == r.len()
+                                });
+                            let mut dirtied = false;
+                            if counts_stable {
+                                for (&j, r) in dirty.iter().zip(&prev.splice_ranges) {
+                                    let (a, b) = span_bounds(&prev.spans, j);
+                                    if quads.quads[a..b] != prev.splice_scratch[r.clone()] {
+                                        quads.quads[a..b]
+                                            .clone_from_slice(&prev.splice_scratch[r.clone()]);
+                                        dirtied = true;
+                                    }
+                                }
+                            } else {
+                                let mut old = std::mem::take(&mut prev.held);
+                                std::mem::swap(&mut old, &mut quads.quads);
+                                quads.quads.clear();
+                                quads
+                                    .quads
+                                    .reserve(old.len() + prev.splice_scratch.len());
+                                let mut new_spans = std::mem::take(&mut prev.spans_scratch);
+                                new_spans.clear();
+                                new_spans.reserve(entries.len().saturating_sub(new_spans.capacity()));
+                                {
+                                    let mut src = old.drain(..);
+                                    let mut cursor = 0usize;
+                                    let mut di = 0usize;
+                                    for j in 0..entries.len() {
+                                        if dirty.get(di) == Some(&j) {
+                                            quads.quads.extend_from_slice(
+                                                &prev.splice_scratch[prev.splice_ranges[di].clone()],
+                                            );
+                                            di += 1;
+                                        } else {
+                                            let (a, b) = span_bounds(&prev.spans, j);
+                                            if a > cursor {
+                                                src.by_ref().nth(a - cursor - 1);
+                                            }
+                                            quads.quads.extend(src.by_ref().take(b - a));
+                                            cursor = b;
+                                        }
+                                        new_spans.push(quads.quads.len() as u32);
+                                    }
+                                }
+                                prev.held = old;
+                                std::mem::swap(&mut prev.spans, &mut new_spans);
+                                prev.spans_scratch = new_spans;
+                                dirtied = true;
+                            }
+                            for &j in dirty {
+                                prev.extracted[j].clone_from(&entries[j]);
+                            }
+                            return CacheStep::Spliced {
+                                n_extracted: entries.len(),
+                                dirtied,
+                                n_spliced: dirty.len(),
+                            };
+                        }
+                    }
+                }
+                extracted.clear();
+                extracted.extend(entries.iter().cloned());
+                CacheStep::Fallback
+            })
+        };
+        let us_exm = lap();
+        match cache_step {
+            CacheStep::Settled(n_extracted) => {
+                prev.extracted_scratch = extracted;
+                drop(extract_span);
+                let us_cmp = lap();
+                if cost_on {
+                    let solves = script.layout_solves() - solves_before.unwrap_or(0);
+                    *ui_cost = super::UiFrameCost {
+                        measured: ui_cost.measured,
+                        measured_texts: std::mem::take(&mut ui_cost.measured_texts),
+                        tick: us_tick,
+                        resolve: us_resolve,
+                        measure: us_measure,
+                        extract: us_exm,
+                        convert: us_cmp,
+                        diff: 0,
+                        quads: quads.quads.len(),
+                        solves,
+                        derives: script.layout_derivations() - derives_before.unwrap_or(0),
+                        skipped: true,
+                        spliced: 0,
+                        dropped: 0,
+                    };
+                }
+                if printing {
+                    let solves = script.layout_solves() - solves_before.unwrap_or(0);
+                    eprintln!(
+                        "[ui-cost] tick={us_tick} resolve={us_resolve} measure={us_measure} \
+                         exm={us_exm} exa={us_cmp} diff=0 eq={n_extracted} quads={} \
+                         solves={solves} changed=0 skip=1",
+                        quads.quads.len()
+                    );
+                }
+                return;
+            }
+            CacheStep::Spliced {
+                n_extracted,
+                dirtied,
+                n_spliced,
+            } => {
+                prev.extracted_scratch = extracted;
+                if dirtied {
+                    quads.dirty = true;
+                }
+                if splice_verify_enabled() {
+                    verify_splice(
+                        prev,
+                        &quads,
+                        s,
+                        w,
+                        h,
+                        dpi,
+                        &mut assets,
+                        &mut images,
+                        &mut font_atlas,
+                        &mut booths,
+                        text_ui.as_ref(),
+                        capture.is_some(),
+                        script,
+                        movies,
+                    );
+                }
+                drop(extract_span);
+                let us_spl = lap();
+                if cost_on {
+                    let solves = script.layout_solves() - solves_before.unwrap_or(0);
+                    *ui_cost = super::UiFrameCost {
+                        measured: ui_cost.measured,
+                        measured_texts: std::mem::take(&mut ui_cost.measured_texts),
+                        tick: us_tick,
+                        resolve: us_resolve,
+                        measure: us_measure,
+                        extract: us_exm,
+                        convert: us_spl,
+                        diff: 0,
+                        quads: quads.quads.len(),
+                        solves,
+                        derives: script.layout_derivations() - derives_before.unwrap_or(0),
+                        skipped: false,
+                        spliced: n_spliced,
+                        dropped: 0,
+                    };
+                }
+                if printing {
+                    let solves = script.layout_solves() - solves_before.unwrap_or(0);
+                    eprintln!(
+                        "[ui-cost] tick={us_tick} resolve={us_resolve} measure={us_measure} \
+                         exm={us_exm} exa={us_spl} diff=0 eq={n_extracted} quads={} \
+                         solves={solves} changed={} skip=0 spliced={} dropped=0",
+                        quads.quads.len(),
+                        u8::from(dirtied),
+                        n_spliced,
+                    );
+                }
+                return;
+            }
+            CacheStep::Fallback => {}
+        }
+        let n_extracted = extracted.len();
+        // ── The extract gate ──────────────────────────────────────────────────────
+        // Equal inputs skip the conversion; the quads, minimap slot and link spans stay as they
+        // are.
         // Single-pass common prefix scan: reused directly by the splice alignment below so dirty
         // frames never compare the unchanged prefix twice.
         let common_prefix = if meta_eq {
@@ -1075,6 +1300,7 @@ pub(super) fn paint_script(
             }
             std::mem::swap(&mut prev.extracted, &mut extracted);
             prev.extracted_scratch = extracted;
+            prev.cache_synced = ui_pick_point().is_none();
             let n_spliced = prev.align_changed.len();
             let n_dropped = prev.align_dropped.len();
             if splice_verify_enabled() {
@@ -1163,6 +1389,7 @@ pub(super) fn paint_script(
         }
         prev.extracted_scratch = extracted;
         prev.spans = spans;
+        prev.cache_synced = ui_pick_point().is_none();
         // Capture mode only: the held payload's icon at the mouse, for the hardware cursor a
         // capture cannot show; every payload kind, as `crate::cursor`'s `payload_icon`.
         if capture.is_some() {

@@ -232,12 +232,17 @@ pub(crate) struct NamePlates {
     /// Bit `0x4` of `[0xc4da34]` (`0x605550`): the next sync refreshes the level and skull of each
     /// plate it keeps (`0x60875f` → `0x7cbb40`), then the latch clears (`0x48362e`).
     levels_due: bool,
+    /// Bumped whenever `pending_paint` membership changes, invalidating [`super::extract::PaintCache`].
+    pub(super) paint_gen: u64,
 }
 
 impl NamePlates {
     /// The next UI update precedes the next batch build (`0x764340`, `0x764347`).
     pub(super) fn begin_update(&mut self) {
-        self.pending_paint.clear();
+        if !self.pending_paint.is_empty() {
+            self.pending_paint.clear();
+            self.paint_gen = self.paint_gen.wrapping_add(1);
+        }
     }
 
     /// Whether `frame` is a plate, whose leave publishes the empty mouseover (`0x7cb8b0`).
@@ -946,8 +951,10 @@ fn sync(
             // the world callback's allocations (`0x765896`, `0x7658e2`).
             None => {
                 let frame = model.nameplates.plates[slot].frame;
-                if !model.nameplates.retired_in_batch.contains(&frame) {
-                    model.nameplates.pending_paint.insert(frame);
+                if !model.nameplates.retired_in_batch.contains(&frame)
+                    && model.nameplates.pending_paint.insert(frame)
+                {
+                    model.nameplates.paint_gen = model.nameplates.paint_gen.wrapping_add(1);
                 }
                 Plate::bind(
                     model,
@@ -1224,7 +1231,9 @@ impl Plate {
 
         // The lit boost is the frame's to set again ([`Self::frame`]).
         if let Some(fill) = fill {
-            model.nameplates.lit_fills.remove(&fill);
+            if model.nameplates.lit_fills.remove(&fill) {
+                model.paint_dirty_regions.push(fill);
+            }
         }
         Plate::colour(model, i, unit.bar_colour);
         Plate::level(model, i, unit);
@@ -1262,10 +1271,13 @@ impl Plate {
         // ([`lit_fill_boost`]), as it can pass 1, which the packed colour cannot hold.
         if shown.lit != Some(state.lit) {
             if let Some(fill) = fill {
-                if state.lit {
-                    model.nameplates.lit_fills.insert(fill);
+                let changed = if state.lit {
+                    model.nameplates.lit_fills.insert(fill)
                 } else {
-                    model.nameplates.lit_fills.remove(&fill);
+                    model.nameplates.lit_fills.remove(&fill)
+                };
+                if changed {
+                    model.paint_dirty_regions.push(fill);
                 }
             }
         }
@@ -1357,7 +1369,9 @@ impl Plate {
             return;
         }
         let frame = model.nameplates.plates[i].frame;
-        if !model.nameplates.pending_paint.remove(&frame) {
+        if model.nameplates.pending_paint.remove(&frame) {
+            model.nameplates.paint_gen = model.nameplates.paint_gen.wrapping_add(1);
+        } else {
             model.nameplates.retired_in_batch.insert(frame);
         }
         effects.shown(frame, false);

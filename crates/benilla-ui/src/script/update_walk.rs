@@ -192,8 +192,10 @@ impl UiScript {
                             }
                             Some(KindUpdate::ScrollFrame) => {
                                 let rect = model.frame_rects.get(&h).copied();
-                                if let Some(crate::widget::KindState::Scroll(s)) =
-                                    model.arena.frame_mut(h).map(|f| &mut f.kind_state)
+                                if let Some(crate::widget::KindState::Scroll(s)) = model
+                                    .arena
+                                    .frame_mut_untracked(h)
+                                    .map(|f| &mut f.kind_state)
                                 {
                                     if let Some(r) = rect {
                                         let size = [r.width(), r.height()];

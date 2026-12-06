@@ -1,12 +1,426 @@
 //! [`UiScript::extract`], the render list: the visible-tree [`crate::order::traversal`] zipped
 //! with the resolved rects and region visuals, in the client's painter order.
 
+use crate::fast_map::{FastHashMap, FastHashSet};
 use crate::layout::Rect;
 use crate::order::{self, ZTarget};
-use crate::widget::FrameHandle;
+use crate::widget::{FrameHandle, RegionHandle};
 
 use super::clip::DrawClips;
-use super::{colorselect, layer_batch, slider, ExtractedQuad, QuadContent, TexCoords, UiScript};
+use super::{
+    colorselect, layer_batch, slider, ExtractedQuad, Model, QuadContent, RegionData, TexCoords,
+    UiScript,
+};
+
+/// `WOW_EXTRACT_VERIFY=1`: verify every incremental [`PaintCache`] update against a fresh full
+/// `extract_paint_into` pass and panic on any divergence.
+fn extract_verify_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("WOW_EXTRACT_VERIFY").is_some())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PaintStructuralKey {
+    draw_order_mutations: u64,
+    texels_clock: u64,
+    mouseover: Option<FrameHandle>,
+    minimap_zoom: u32,
+    minimap_inside_zoom: u32,
+    has_movies: bool,
+    simple_html_empty: bool,
+    european_numbers: bool,
+    screen_bits: [u32; 4],
+    nameplates_paint_gen: u64,
+}
+
+impl PaintStructuralKey {
+    fn of(model: &Model) -> Self {
+        Self {
+            draw_order_mutations: model.arena.draw_order_mutations(),
+            texels_clock: model.texels.clock(),
+            mouseover: model.mouseover,
+            minimap_zoom: model.minimap.zoom,
+            minimap_inside_zoom: model.minimap.inside_zoom,
+            has_movies: model.has_movies(),
+            simple_html_empty: model.simple_html.is_empty(),
+            european_numbers: model.european_numbers,
+            screen_bits: [
+                model.screen.bottom.to_bits(),
+                model.screen.left.to_bits(),
+                model.screen.top.to_bits(),
+                model.screen.right.to_bits(),
+            ],
+            nameplates_paint_gen: model.nameplates.paint_gen,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CachedTarget {
+    idx: usize,
+    zkey: order::ZKey,
+    clip: Option<Rect>,
+    batch_rank: Option<u64>,
+}
+
+/// Incremental paint-only extract cache kept on [`Model`] so steady or lightly-dirty frames avoid
+/// walking all ~4,000 visible UI entries and copying their strings every frame.
+#[derive(Clone, Default)]
+pub(crate) struct PaintCache {
+    valid: bool,
+    key: Option<PaintStructuralKey>,
+    pub(crate) entries: Vec<ExtractedQuad>,
+    target_meta: FastHashMap<ZTarget, CachedTarget>,
+    pub(crate) dirty_indices: Vec<usize>,
+    dirty_frames_scratch: Vec<FrameHandle>,
+    dirty_regions_scratch: Vec<RegionHandle>,
+    dirty_targets_scratch: FastHashSet<ZTarget>,
+}
+
+enum SingleTarget {
+    Omitted,
+    NeedsFull,
+    One {
+        quad: ExtractedQuad,
+        batch_rank: Option<u64>,
+    },
+}
+
+/// Evaluate a single target for `paint_only` mode (used by incremental [`PaintCache`] updates).
+/// When `zkey` is `None`, only checks whether the target is omitted (for dirty targets absent from
+/// `target_meta`).
+#[allow(clippy::too_many_arguments)]
+fn eval_paint_target(
+    model: &Model,
+    target: ZTarget,
+    zkey: Option<order::ZKey>,
+    clip: Option<Rect>,
+    has_movies: bool,
+    no_simple_html: bool,
+    default_data: &RegionData,
+) -> SingleTarget {
+    match target {
+        ZTarget::Frame(fh) => {
+            let frame = model.arena.frame(fh);
+            let has_message_lines = match frame.map(|f| &f.kind_state) {
+                Some(crate::widget::KindState::ScrollingMessage(smf)) => !smf.lines.is_empty(),
+                Some(crate::widget::KindState::Message(mf)) => !mf.lines.is_empty(),
+                _ => false,
+            };
+            let content = match frame.map(|f| &f.kind_state) {
+                Some(crate::widget::KindState::Minimap(_)) => QuadContent::Minimap {
+                    zoom: model.minimap.zoom,
+                    inside_zoom: model.minimap.inside_zoom,
+                },
+                Some(crate::widget::KindState::Model(m)) => QuadContent::ModelPane {
+                    handle: fh,
+                    name: frame.and_then(|f| f.name.clone()),
+                    character: m.character.is_some(),
+                    model: m.path.clone(),
+                    depth_fill: m.depth_fill,
+                    facing: m.facing,
+                    model_scale: m.scale,
+                    position: m.position,
+                    own_alpha: frame.map_or(1.0, |f| crate::color::alpha_f32(f.alpha)),
+                    icon: m.icon.clone(),
+                    camera: m.camera.clone(),
+                    light: m.light,
+                    fog: m.scene_fog(),
+                    ffx: m.ffx,
+                },
+                _ if has_movies && model.movie_drawn(fh) => QuadContent::Movie { handle: fh },
+                _ => QuadContent::Frame,
+            };
+            if has_message_lines {
+                return SingleTarget::NeedsFull;
+            }
+            if matches!(content, QuadContent::Frame) {
+                return SingleTarget::Omitted;
+            }
+            let Some(zkey) = zkey else {
+                return SingleTarget::NeedsFull;
+            };
+            let alpha = frame.map_or(1.0, |f| crate::color::alpha_f32(f.alpha));
+            let scale = frame.map(|f| f.effective_scale).unwrap_or(1.0);
+            let rect = model.frame_rect(fh);
+            let z = match &content {
+                QuadContent::ModelPane { .. } | QuadContent::Movie { .. } => {
+                    zkey.callback(order::DrawLayer::Artwork).raw()
+                }
+                _ => zkey.raw(),
+            };
+            SingleTarget::One {
+                quad: ExtractedQuad {
+                    target,
+                    z,
+                    rect,
+                    alpha,
+                    content,
+                    clip,
+                    scale,
+                },
+                batch_rank: None,
+            }
+        }
+        ZTarget::Region(rh) => {
+            let data_ref = model.region_data.get(&rh);
+            if data_ref.is_some_and(|d| d.hidden) {
+                return SingleTarget::Omitted;
+            }
+            let region = model.arena.region(rh);
+            if region.map(|r| r.kind) == Some(crate::widget::RegionKind::Title) {
+                return SingleTarget::Omitted;
+            }
+            let is_text = matches!(
+                region.map(|r| r.kind),
+                Some(crate::widget::RegionKind::FontString)
+            );
+            if is_text && data_ref.is_none_or(|d| d.text.is_none()) {
+                return SingleTarget::Omitted;
+            }
+            if !is_text && data_ref.is_some_and(super::nameplate::is_unpainted_glow) {
+                return SingleTarget::Omitted;
+            }
+            let owner = region.map(|r| r.owner);
+            let owner_frame = owner.and_then(|o| model.arena.frame(o));
+            if let (Some(r), Some(f)) = (region, owner_frame) {
+                if f.disabled_layers & (1 << r.draw_layer.index()) != 0 {
+                    return SingleTarget::Omitted;
+                }
+            }
+            let data = data_ref.unwrap_or(default_data);
+            if is_text
+                && data.font_path.is_none()
+                && !super::font_block::has_font(model, rh)
+            {
+                return SingleTarget::Omitted;
+            }
+            let mut rect: Option<Rect> = None;
+            let mut custom_rect = false;
+            let mut color_art: Option<QuadContent> = None;
+            let mut label_offset = [0.0f32; 2];
+            let mut edit_box_flags = (false, false);
+            if let Some(f) = owner_frame {
+                match &f.kind_state {
+                    crate::widget::KindState::StatusBar(sb) => {
+                        if sb.bar == Some(rh) {
+                            rect = owner.and_then(|o| model.frame_rect(o));
+                            custom_rect = true;
+                        }
+                    }
+                    crate::widget::KindState::Slider(sl) => {
+                        if sl.thumb == Some(rh) {
+                            let tsize = super::region::screen_span(model, rh);
+                            rect = owner.and_then(|o| model.frame_rect(o)).map(|r| {
+                                slider::thumb_rect(r, tsize, sl.vertical, sl.fraction())
+                            });
+                            custom_rect = true;
+                        }
+                    }
+                    crate::widget::KindState::ColorSelect(cs) => {
+                        if cs.wheel_thumb == Some(rh) {
+                            let scale = f.effective_scale;
+                            let tsize = data_ref
+                                .and_then(|d| d.size_script(model.layout_units()))
+                                .map(|(w, h)| (w * scale, h * scale));
+                            rect = cs
+                                .wheel
+                                .and_then(|w| model.region_rect(w))
+                                .map(|w| colorselect::wheel_thumb_rect(w, tsize, cs.hsv));
+                            custom_rect = true;
+                        } else if cs.value_thumb == Some(rh) {
+                            let scale = f.effective_scale;
+                            let tsize = data_ref
+                                .and_then(|d| d.size_script(model.layout_units()))
+                                .map(|(w, h)| (w * scale, h * scale));
+                            let wheel = cs.wheel.and_then(|w| model.region_rect(w));
+                            rect = cs.value_strip.and_then(|v| model.region_rect(v)).map(|v| {
+                                colorselect::value_thumb_rect(v, wheel, tsize, cs.hsv)
+                            });
+                            custom_rect = true;
+                        } else if cs.wheel == Some(rh) {
+                            color_art = Some(QuadContent::ColorWheel);
+                        } else if cs.value_strip == Some(rh) {
+                            color_art = Some(QuadContent::ColorValue {
+                                hue: cs.hsv[0],
+                                sat: cs.hsv[1],
+                            });
+                        }
+                    }
+                    crate::widget::KindState::Button(bs) => {
+                        let hovered = owner.is_some() && model.mouseover == owner;
+                        if !bs.highlight_draws(rh, hovered) {
+                            return SingleTarget::Omitted;
+                        }
+                        if bs.text == Some(rh) {
+                            label_offset = bs.label_offset(model.layout_units());
+                        }
+                    }
+                    crate::widget::KindState::EditBox(eb)
+                        if is_text && eb.text_region == Some(rh) =>
+                    {
+                        edit_box_flags = (!eb.multi_line, eb.multi_line);
+                    }
+                    _ => {}
+                }
+            }
+            if !is_text
+                && color_art.is_none()
+                && data.tex.path().is_none()
+                && data.tex.fill().is_none()
+                && data.portrait_unit.is_none()
+                && data.tex.id().is_none()
+            {
+                return SingleTarget::Omitted;
+            }
+            if !custom_rect {
+                rect = model
+                    .region_rect(rh)
+                    .or_else(|| (!is_text).then(|| model.region_kept_rect(rh)).flatten());
+            }
+            if is_text && rect.is_none() {
+                return SingleTarget::Omitted;
+            }
+            let Some(zkey) = zkey else {
+                return SingleTarget::NeedsFull;
+            };
+            let region_tex = data.tex.id();
+            let alpha = owner_frame.map_or(1.0, |f| crate::color::alpha_f32(f.alpha))
+                * data.alpha.map_or(1.0, crate::color::alpha_f32);
+            if !is_text && data.tex_coord_modifies_rect {
+                rect = rect.map(|r| modified_rect(r, data.tex_coords));
+            }
+            if label_offset != [0.0, 0.0] {
+                let k = model.layout_unit() * owner_frame.map_or(1.0, |f| f.effective_scale);
+                let (dx, dy) = (label_offset[0] * k, label_offset[1] * k);
+                rect = rect.map(|r| {
+                    crate::layout::Rect::new(
+                        r.bottom + dy,
+                        r.left + dx,
+                        r.top + dy,
+                        r.right + dx,
+                    )
+                });
+            }
+            let scale = owner_frame.map(|f| f.effective_scale).unwrap_or(1.0);
+            let z = zkey.raw();
+            if let Some(art) = color_art
+                .filter(|_| data.tex.path().is_none() && data.tex.fill().is_none())
+            {
+                let batch_rank = order::quad_batch(z).map(|_| 0u64);
+                SingleTarget::One {
+                    quad: ExtractedQuad {
+                        target,
+                        z,
+                        rect,
+                        alpha,
+                        content: art,
+                        clip,
+                        scale,
+                    },
+                    batch_rank,
+                }
+            } else if is_text {
+                let spacing = data.line_gap();
+                let text_height = data.text_height(model.layout_units());
+                let font_height = data.font_height_script(model.layout_units());
+                let text_color = data.vertex_color_or_white();
+                let (edit_line, edit_multi_wrap) = edit_box_flags;
+                SingleTarget::One {
+                    quad: ExtractedQuad {
+                        target,
+                        z,
+                        rect,
+                        alpha,
+                        clip,
+                        scale,
+                        content: QuadContent::Text {
+                            text: data.text.clone(),
+                            color: Some(text_color.to_f32()),
+                            justify_h: data.justify.paint_h(),
+                            justify_v: data.justify.paint_v(),
+                            font: data.font_path.clone(),
+                            font_height,
+                            text_height,
+                            shadow: data.font_shadow.map(|s| s.drawn(model.layout_units())),
+                            outline: data.outline,
+                            monochrome: data.monochrome,
+                            spacing,
+                            alpha_gradient: data.alpha_gradient,
+                            world_seat: owner
+                                .is_some_and(|o| super::nameplate::is_world_seated(model, o)),
+                            edit_line,
+                            non_space_wrap: data.non_space_wrap || edit_multi_wrap,
+                            max_lines: data.max_lines,
+                            link_owner: if no_simple_html {
+                                None
+                            } else {
+                                owner.filter(|o| {
+                                    model
+                                        .simple_html
+                                        .get(o)
+                                        .is_some_and(|st| st.blocks.contains(&rh))
+                                })
+                            },
+                        },
+                    },
+                    batch_rank: None,
+                }
+            } else {
+                let fill = data.tex.fill();
+                let has_path = data.tex.path().is_some();
+                let has_texture = has_path || fill.is_some();
+                let wrap = data.tex.wrap();
+                let batch_rank = order::quad_batch(z)
+                    .and_then(|_| region_tex.map(|id| model.texels.stamp(id)));
+                SingleTarget::One {
+                    quad: ExtractedQuad {
+                        target,
+                        z,
+                        rect,
+                        alpha,
+                        clip,
+                        scale,
+                        content: QuadContent::Texture {
+                            path: data.tex.path().clone(),
+                            color: has_texture
+                                .then(|| {
+                                    let mut tint =
+                                        data.vertex_color.map(crate::color::Rgba8::to_f32);
+                                    if let (Some(t), Some(k)) = (
+                                        tint.as_mut(),
+                                        super::nameplate::lit_fill_boost(model, rh),
+                                    ) {
+                                        t[..3].iter_mut().for_each(|c| *c *= k);
+                                    }
+                                    texture_color(fill.map(crate::color::Rgba8::to_f32), tint)
+                                })
+                                .flatten(),
+                            gradient: data
+                                .gradient
+                                .filter(|_| has_texture)
+                                .map(|g| g.vertex_colors()),
+                            blend: drawn_blend(
+                                data.blend,
+                                owner_frame.map_or(1.0, |f| crate::color::alpha_f32(f.alpha)),
+                                data.alpha.map_or(1.0, crate::color::alpha_f32),
+                                data.vertex_color.map(crate::color::Rgba8::to_f32),
+                                data.gradient.map(|g| g.vertex_colors()),
+                            ),
+                            tex_coords: data.tex_coords,
+                            wrap,
+                            circular: data.circular,
+                            portrait_unit: data.portrait_unit.clone(),
+                            rotation: data.rotation,
+                            desaturated: data.desaturated && has_path,
+                        },
+                    },
+                    batch_rank,
+                }
+            }
+        }
+    }
+}
 
 /// Copy `src` into `dst`, reusing `dst`'s heap allocation (and skipping the copy when equal).
 #[inline]
@@ -359,10 +773,222 @@ impl UiScript {
         self.extract_inner(out, true);
     }
 
+    /// Update the incremental paint-only cache in place and borrow its entries alongside the
+    /// sorted list of entry indices that changed since the previous call (`None` when a full
+    /// rebuild occurred). Avoids walking or copying all ~4,000 UI entries on steady or
+    /// lightly-dirty frames.
+    pub fn with_paint_cache<R>(
+        &self,
+        f: impl FnOnce(&[ExtractedQuad], Option<&[usize]>) -> R,
+    ) -> R {
+        let incremental = self.update_paint_cache();
+        let model = self.model_ref();
+        let dirty = incremental.then_some(model.paint_cache.dirty_indices.as_slice());
+        f(&model.paint_cache.entries, dirty)
+    }
+
+    /// Refresh [`Model::paint_cache`] incrementally when possible; returns `true` if updated in
+    /// place (`paint_cache.dirty_indices` lists every modified slot) or `false` if rebuilt in full.
+    fn update_paint_cache(&self) -> bool {
+        let mut model = self.model_mut();
+        model.texels.flush();
+        let key = PaintStructuralKey::of(&model);
+        let mut cache = std::mem::take(&mut model.paint_cache);
+        cache.dirty_indices.clear();
+        cache.dirty_frames_scratch.clear();
+        cache.dirty_regions_scratch.clear();
+        let arena_full = model.arena.take_paint_dirty(&mut cache.dirty_frames_scratch);
+        cache
+            .dirty_frames_scratch
+            .append(&mut model.paint_dirty_frames);
+        let region_full = model
+            .region_data
+            .take_dirty(&mut cache.dirty_regions_scratch);
+        cache
+            .dirty_regions_scratch
+            .append(&mut model.paint_dirty_regions);
+        let model_full = std::mem::take(&mut model.paint_full_dirty);
+
+        let can_incremental = cache.valid
+            && cache.key == Some(key)
+            && !arena_full
+            && !region_full
+            && !model_full
+            && !key.has_movies
+            && cache.dirty_frames_scratch.len() + cache.dirty_regions_scratch.len() <= 128;
+
+        if can_incremental {
+            if cache.dirty_frames_scratch.is_empty() && cache.dirty_regions_scratch.is_empty() {
+                model.paint_cache = cache;
+                drop(model);
+                if extract_verify_enabled() {
+                    self.verify_paint_cache();
+                }
+                return true;
+            }
+            cache.dirty_targets_scratch.clear();
+            let mut need_full = false;
+            for &fh in &cache.dirty_frames_scratch {
+                if let Some(f) = model.arena.frame(fh) {
+                    if matches!(
+                        f.kind_state,
+                        crate::widget::KindState::Message(_)
+                            | crate::widget::KindState::ScrollingMessage(_)
+                            | crate::widget::KindState::Scroll(_)
+                    ) {
+                        need_full = true;
+                        break;
+                    }
+                    cache.dirty_targets_scratch.insert(ZTarget::Frame(fh));
+                    for &rh in &f.regions {
+                        cache.dirty_targets_scratch.insert(ZTarget::Region(rh));
+                    }
+                } else if cache.target_meta.contains_key(&ZTarget::Frame(fh)) {
+                    need_full = true;
+                    break;
+                }
+            }
+            if !need_full {
+                for &rh in &cache.dirty_regions_scratch {
+                    cache.dirty_targets_scratch.insert(ZTarget::Region(rh));
+                    // ColorSelect thumbs derive their rect from sibling `wheel`/`value_strip`.
+                    if let Some(owner) = model.arena.region(rh).map(|r| r.owner) {
+                        if let Some(f) = model.arena.frame(owner) {
+                            if matches!(f.kind_state, crate::widget::KindState::ColorSelect(_)) {
+                                for &sib in &f.regions {
+                                    cache.dirty_targets_scratch.insert(ZTarget::Region(sib));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if !need_full && cache.dirty_targets_scratch.len() <= 128 {
+                let default_data = RegionData::default();
+                let no_simple_html = model.simple_html.is_empty();
+                let has_movies = key.has_movies;
+                for &target in &cache.dirty_targets_scratch {
+                    if let Some(&meta) = cache.target_meta.get(&target) {
+                        match eval_paint_target(
+                            &model,
+                            target,
+                            Some(meta.zkey),
+                            meta.clip,
+                            has_movies,
+                            no_simple_html,
+                            &default_data,
+                        ) {
+                            SingleTarget::One {
+                                mut quad,
+                                batch_rank,
+                            } if batch_rank == meta.batch_rank => {
+                                // Preserve post-`sort_batches` z key.
+                                quad.z = cache.entries[meta.idx].z;
+                                if cache.entries[meta.idx] != quad {
+                                    cache.entries[meta.idx] = quad;
+                                    cache.dirty_indices.push(meta.idx);
+                                }
+                            }
+                            _ => {
+                                need_full = true;
+                                break;
+                            }
+                        }
+                    } else {
+                        let visible = match target {
+                            ZTarget::Frame(fh) => {
+                                model.arena.frame(fh).is_some_and(|f| f.effective_visible)
+                            }
+                            ZTarget::Region(rh) => model
+                                .arena
+                                .region(rh)
+                                .and_then(|r| model.arena.frame(r.owner))
+                                .is_some_and(|f| f.effective_visible),
+                        };
+                        if !visible {
+                            continue;
+                        }
+                        if !matches!(
+                            eval_paint_target(
+                                &model,
+                                target,
+                                None,
+                                None,
+                                has_movies,
+                                no_simple_html,
+                                &default_data,
+                            ),
+                            SingleTarget::Omitted
+                        ) {
+                            need_full = true;
+                            break;
+                        }
+                    }
+                }
+                if !need_full {
+                    cache.dirty_indices.sort_unstable();
+                    cache.dirty_indices.dedup();
+                    model.paint_cache = cache;
+                    drop(model);
+                    if extract_verify_enabled() {
+                        self.verify_paint_cache();
+                    }
+                    return true;
+                }
+            }
+        }
+
+        // Full rebuild into `cache.entries` and `cache.target_meta`.
+        drop(model);
+        let mut entries = std::mem::take(&mut cache.entries);
+        let mut target_meta = std::mem::take(&mut cache.target_meta);
+        self.extract_inner_with_meta(&mut entries, true, Some(&mut target_meta));
+        cache.entries = entries;
+        cache.target_meta = target_meta;
+        cache.valid = true;
+        cache.key = Some(key);
+        self.model_mut().paint_cache = cache;
+        false
+    }
+
+    fn verify_paint_cache(&self) {
+        let mut check = Vec::new();
+        self.extract_inner(&mut check, true);
+        let model = self.model_ref();
+        let cached = &model.paint_cache.entries;
+        if cached != &check {
+            let diff = cached
+                .iter()
+                .zip(&check)
+                .position(|(a, b)| a != b)
+                .unwrap_or(cached.len().min(check.len()));
+            panic!(
+                "WOW_EXTRACT_VERIFY: incremental PaintCache diverged from full extract at entry \
+                 {diff} (cached len {}, full len {}):\n  cached={:?}\n  full  ={:?}",
+                cached.len(),
+                check.len(),
+                cached.get(diff),
+                check.get(diff),
+            );
+        }
+    }
+
     fn extract_inner(&self, out: &mut Vec<ExtractedQuad>, paint_only: bool) {
+        self.extract_inner_with_meta(out, paint_only, None);
+    }
+
+    fn extract_inner_with_meta(
+        &self,
+        out: &mut Vec<ExtractedQuad>,
+        paint_only: bool,
+        mut target_meta: Option<&mut FastHashMap<ZTarget, CachedTarget>>,
+    ) {
         // The files set since the last draw take their stamps: this draw forces them.
         self.model_mut().texels.flush();
         let model = self.model_ref();
+        if let Some(meta) = target_meta.as_deref_mut() {
+            meta.clear();
+        }
         let (list, scopes) = if paint_only {
             order::paint_traversal_with_scopes(&model.arena)
         } else {
@@ -475,6 +1101,19 @@ impl UiScript {
                             }
                             _ => zkey.raw(),
                         };
+                        if !has_message_lines {
+                            if let Some(meta) = target_meta.as_deref_mut() {
+                                meta.insert(
+                                    target,
+                                    CachedTarget {
+                                        idx: sink.len(),
+                                        zkey,
+                                        clip,
+                                        batch_rank: None,
+                                    },
+                                );
+                            }
+                        }
                         sink.push_other(ExtractedQuad {
                             target,
                             z,
@@ -705,12 +1344,24 @@ impl UiScript {
                         if let Some(art) = color_art
                             .filter(|_| data.tex.path().is_none() && data.tex.fill().is_none())
                         {
-                            if let Some(batch) = order::quad_batch(z) {
+                            let batch_rank = order::quad_batch(z).map(|batch| {
                                 sc.batch_quads.push(layer_batch::BatchQuad {
                                     index: sink.len(),
                                     batch,
                                     rank: 0,
                                 });
+                                0u64
+                            });
+                            if let Some(meta) = target_meta.as_deref_mut() {
+                                meta.insert(
+                                    target,
+                                    CachedTarget {
+                                        idx: sink.len(),
+                                        zkey,
+                                        clip,
+                                        batch_rank,
+                                    },
+                                );
                             }
                             sink.push_other(ExtractedQuad {
                                 target,
@@ -727,6 +1378,17 @@ impl UiScript {
                             let font_height = data.font_height_script(model.layout_units());
                             let text_color = data.vertex_color_or_white();
                             let (edit_line, edit_multi_wrap) = edit_box_flags;
+                            if let Some(meta) = target_meta.as_deref_mut() {
+                                meta.insert(
+                                    target,
+                                    CachedTarget {
+                                        idx: sink.len(),
+                                        zkey,
+                                        clip,
+                                        batch_rank: None,
+                                    },
+                                );
+                            }
                             sink.push_text(
                                 target,
                                 z,
@@ -777,7 +1439,7 @@ impl UiScript {
                             let has_path = data.tex.path().is_some();
                             let has_texture = has_path || fill.is_some();
                             let wrap = data.tex.wrap();
-                            if let (Some(rank), Some(batch)) = (
+                            let batch_rank = if let (Some(rank), Some(batch)) = (
                                 region_tex.map(|id| model.texels.stamp(id)),
                                 order::quad_batch(z),
                             ) {
@@ -786,6 +1448,20 @@ impl UiScript {
                                     batch,
                                     rank,
                                 });
+                                Some(rank)
+                            } else {
+                                None
+                            };
+                            if let Some(meta) = target_meta.as_deref_mut() {
+                                meta.insert(
+                                    target,
+                                    CachedTarget {
+                                        idx: sink.len(),
+                                        zkey,
+                                        clip,
+                                        batch_rank,
+                                    },
+                                );
                             }
                             sink.push_texture(
                                 target,
@@ -837,6 +1513,14 @@ impl UiScript {
             let out = sink.finish();
             // Each layer batch's End sorts its quads by texture (`0x7731a0`).
             layer_batch::sort_batches(out, &sc.batch_quads, &mut sc.sort);
+            // Update post-sort indices in `target_meta` for any entry that participated in a batch.
+            if let Some(meta) = target_meta.as_deref_mut() {
+                for bq in &sc.batch_quads {
+                    if let Some(entry_meta) = meta.get_mut(&out[bq.index].target) {
+                        entry_meta.idx = bq.index;
+                    }
+                }
+            }
         });
     }
 }

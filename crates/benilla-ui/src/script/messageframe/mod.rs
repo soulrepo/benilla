@@ -35,19 +35,29 @@ pub(super) fn update(model: &mut Model, h: FrameHandle, elapsed: f32) {
     let rows = UiScript::message_viewport_rows(model, h);
     let viewport = UiScript::message_viewport(model, h);
     let font_key = UiScript::message_font_key(model, h);
-    match model.arena.frame_mut(h).map(|f| &mut f.kind_state) {
+    let visual_changed = match model
+        .arena
+        .frame_mut_untracked(h)
+        .map(|f| &mut f.kind_state)
+    {
         Some(KindState::Message(mf)) => {
-            mf.trim_to_viewport(rows);
-            mf.tick(elapsed);
+            let trimmed = mf.trim_to_viewport(rows);
+            let ticked = mf.tick(elapsed);
+            trimmed || ticked
         }
         Some(KindState::ScrollingMessage(smf)) => {
             // A font change relayouts at the anchor (`0x788086`); the resize is the resolve's.
-            if smf.laid_font.replace(font_key) != Some(font_key) {
+            let relaid = smf.laid_font.replace(font_key) != Some(font_key);
+            if relaid {
                 smf.relayout(viewport);
             }
-            smf.tick(elapsed)
+            let ticked = smf.tick(elapsed);
+            relaid || ticked
         }
-        _ => {}
+        _ => false,
+    };
+    if visual_changed {
+        model.paint_dirty_frames.push(h);
     }
 }
 

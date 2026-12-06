@@ -99,6 +99,111 @@ pub(crate) struct StoredMouseEvent {
     pub(crate) at: (f32, f32),
 }
 
+/// Wrapper around `FastHashMap<RegionHandle, RegionData>` that automatically records every mutated
+/// handle for [`super::extract::PaintCache`]'s incremental updates. Read operations have zero
+/// overhead.
+#[derive(Clone, Default)]
+pub(crate) struct DirtyRegionMap {
+    map: FastHashMap<RegionHandle, RegionData>,
+    dirty: Vec<RegionHandle>,
+    all_dirty: bool,
+}
+
+impl DirtyRegionMap {
+    #[inline]
+    pub(crate) fn get(&self, k: &RegionHandle) -> Option<&RegionData> {
+        self.map.get(k)
+    }
+
+    #[inline]
+    pub(crate) fn contains_key(&self, k: &RegionHandle) -> bool {
+        self.map.contains_key(k)
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    #[inline]
+    pub(crate) fn iter(&self) -> std::collections::hash_map::Iter<'_, RegionHandle, RegionData> {
+        self.map.iter()
+    }
+
+    #[inline]
+    pub(crate) fn keys(&self) -> std::collections::hash_map::Keys<'_, RegionHandle, RegionData> {
+        self.map.keys()
+    }
+
+    #[inline]
+    pub(crate) fn values(
+        &self,
+    ) -> std::collections::hash_map::Values<'_, RegionHandle, RegionData> {
+        self.map.values()
+    }
+
+    #[inline]
+    pub(crate) fn get_mut(&mut self, k: &RegionHandle) -> Option<&mut RegionData> {
+        let v = self.map.get_mut(k)?;
+        self.dirty.push(*k);
+        Some(v)
+    }
+
+    #[inline]
+    pub(crate) fn entry(
+        &mut self,
+        k: RegionHandle,
+    ) -> std::collections::hash_map::Entry<'_, RegionHandle, RegionData> {
+        self.dirty.push(k);
+        self.map.entry(k)
+    }
+
+    #[inline]
+    pub(crate) fn insert(&mut self, k: RegionHandle, v: RegionData) -> Option<RegionData> {
+        self.dirty.push(k);
+        self.map.insert(k, v)
+    }
+
+    #[inline]
+    pub(crate) fn remove(&mut self, k: &RegionHandle) -> Option<RegionData> {
+        let out = self.map.remove(k);
+        if out.is_some() {
+            self.dirty.push(*k);
+        }
+        out
+    }
+
+    #[inline]
+    pub(crate) fn iter_mut(
+        &mut self,
+    ) -> std::collections::hash_map::IterMut<'_, RegionHandle, RegionData> {
+        self.all_dirty = true;
+        self.map.iter_mut()
+    }
+
+    #[inline]
+    pub(crate) fn values_mut(
+        &mut self,
+    ) -> std::collections::hash_map::ValuesMut<'_, RegionHandle, RegionData> {
+        self.all_dirty = true;
+        self.map.values_mut()
+    }
+
+    pub(crate) fn take_dirty(&mut self, out: &mut Vec<RegionHandle>) -> bool {
+        out.append(&mut self.dirty);
+        std::mem::take(&mut self.all_dirty)
+    }
+}
+
+impl std::ops::Index<&RegionHandle> for DirtyRegionMap {
+    type Output = RegionData;
+
+    #[inline]
+    fn index(&self, k: &RegionHandle) -> &Self::Output {
+        &self.map[k]
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct Model {
     /// Which FrameScript state this VM is: it picks the event table and the frame types.
@@ -275,7 +380,16 @@ pub(crate) struct Model {
     /// Per text frame, its hyperlink buttons, live and free ([`super::hyperlink::LinkPool`]).
     pub(crate) link_buttons: FastHashMap<FrameHandle, super::hyperlink::LinkPool>,
     /// Region visuals (texture, colour, text) and layout (anchors, size, justify).
-    pub(crate) region_data: FastHashMap<RegionHandle, RegionData>,
+    pub(crate) region_data: DirtyRegionMap,
+    /// Frames whose resolved rect or message-frame lines changed since the last paint extract.
+    pub(crate) paint_dirty_frames: Vec<FrameHandle>,
+    /// Regions whose resolved rect or nameplate lit state changed since the last paint extract.
+    pub(crate) paint_dirty_regions: Vec<RegionHandle>,
+    /// Set when a non-local change (e.g. ScrollFrame rect resize, full layout derive) requires a
+    /// full paint extract rebuild.
+    pub(crate) paint_full_dirty: bool,
+    /// Incremental paint-only extract cache (`UiScript::with_paint_cache`).
+    pub(crate) paint_cache: super::extract::PaintCache,
     /// The textures the regions' slots hold, with their creation stamps ([`super::texel`]).
     pub(crate) texels: super::texel::Texels,
     /// Each frame's backdrop plate (`<Backdrop>` or `SetBackdrop`, the client's `frame+0x1ac`):
@@ -1390,7 +1504,11 @@ impl Model {
             layout_rounds: 0,
             frame_rects: FastHashMap::default(),
             link_buttons: FastHashMap::default(),
-            region_data: FastHashMap::default(),
+            region_data: DirtyRegionMap::default(),
+            paint_dirty_frames: Vec::new(),
+            paint_dirty_regions: Vec::new(),
+            paint_full_dirty: true,
+            paint_cache: super::extract::PaintCache::default(),
             texels: super::texel::Texels::default(),
             backdrops: FastHashMap::default(),
             own_fonts: FastHashMap::default(),
