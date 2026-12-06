@@ -29,9 +29,10 @@ fn compose_rig_models(
     mut rigs: Query<&mut RigPose, Without<AnimParked>>,
     mut anchors: Query<&mut Transform>,
 ) {
-    // Parallel: each rig folds its own local chain into `model` and decomposes its anchor
-    // transforms off the main thread.
-    rigs.par_iter_mut().for_each(|rig| {
+    // Parallel with fixed small batches so 150-bone players spread evenly across threads.
+    rigs.par_iter_mut()
+        .batching_strategy(bevy::ecs::batching::BatchingStrategy::fixed(4))
+        .for_each(|rig| {
         if !rig.pose_dirty || rig.lod_skip {
             return;
         }
@@ -209,14 +210,17 @@ fn mul_ibp(m: bevy::math::Affine3A, ibp: &Mat4) -> bevy::math::Affine3A {
 pub fn finalize_rig_worlds(
     cam: Query<&GlobalTransform, With<WorldCamera>>,
     // A slot-less doodad rig still needs `pose_dirty` cleared and its anchors re-seated; a
-    // `RigRider`'s rows are the rider lane's.
-    mut rigs: Query<(
-        Entity,
-        &mut RigPose,
-        Option<&RigSkin>,
-        Has<AnimParked>,
-        Has<crate::rig_rider::RigRider>,
-    )>,
+    // `RigRider`'s rows are the rider lane's. Excluding `AnimParked` prevents large parked doodad
+    // archetypes from skewing Bevy's `par_iter_mut` batch sizing.
+    mut rigs: Query<
+        (
+            Entity,
+            &mut RigPose,
+            Option<&RigSkin>,
+            Has<crate::rig_rider::RigRider>,
+        ),
+        Without<AnimParked>,
+    >,
     // The `Changed` filter conflicts with the mutable query; the refresh set is collected first.
     mut worlds_params: ParamSet<(
         Query<(), Changed<GlobalTransform>>,
@@ -244,17 +248,12 @@ pub fn finalize_rig_worlds(
     } = &mut *scratch;
     refresh.clear();
     special_anchors.clear();
-    // Refresh a rig that is pose-dirty, whose model frame moved, or that billboards under a newly
-    // rotated camera; never a parked rig (its wake re-raises `pose_dirty` before this runs).
+    // Refresh a rig that is pose-dirty, whose model frame genuinely moved (filtering out spurious
+    // `Changed<GlobalTransform>` ticks from Bevy's transform propagation on stationary roots), or
+    // that billboards under a newly rotated camera.
     {
         let roots_changed = worlds_params.p0();
-        for (holder, mut rig, _, parked, _) in rigs.iter_mut() {
-            if parked {
-                if rig.needs_finalize {
-                    rig.needs_finalize = false;
-                }
-                continue;
-            }
+        for (holder, mut rig, _, _) in rigs.iter_mut() {
             let billboard_dirty =
                 rig.has_billboard && !rig.lod_skip && rig.last_cam_basis != cam_basis;
             let need = rig.pose_dirty || roots_changed.contains(rig.joints_root) || billboard_dirty;
@@ -282,14 +281,18 @@ pub fn finalize_rig_worlds(
         let globals_ro = globals.as_readonly();
         let ibps_ref = &*ibps;
         rigs.par_iter_mut()
-            .for_each(|(_, rig, skin, parked, rider)| {
-                if parked || !rig.needs_finalize {
+            .batching_strategy(bevy::ecs::batching::BatchingStrategy::fixed(4))
+            .for_each(|(_, rig, skin, rider)| {
+                if !rig.needs_finalize {
                     return;
                 }
                 let rig = rig.into_inner();
                 rig.needs_finalize = false;
                 rig.palette_n = 0;
+                let was_pose_dirty = rig.pose_dirty;
                 rig.pose_dirty = false;
+                let billboard_dirty =
+                    rig.has_billboard && !rig.lod_skip && rig.last_cam_basis != cam_basis;
                 if rig.has_billboard {
                     rig.last_cam_basis = cam_basis;
                 }
@@ -301,6 +304,15 @@ pub fn finalize_rig_worlds(
                     rig.worlds_scratch.clear();
                     return;
                 };
+                // Ignore spurious `Changed<GlobalTransform>` ticks on stationary roots when
+                // neither pose nor camera billboard orientation moved.
+                let root_affine = root_g.affine();
+                if !was_pose_dirty && !billboard_dirty && rig.last_root_affine == Some(root_affine)
+                {
+                    rig.worlds_scratch.clear();
+                    return;
+                }
+                rig.last_root_affine = Some(root_affine);
                 // Rig-relative, which translation-equivariant steps allow: at ~9.5 k yards an f32 ULP
                 // (~1 mm) per matmul, fresh each frame, shimmers. `WOW_NO_RIG_REBASE=1` turns it off.
                 let origin = crate::rig_palette::rebase_origin(root_g.translation());
@@ -362,7 +374,7 @@ pub fn finalize_rig_worlds(
 
     // Serial copy of precomputed rows into `RigPalettes`.
     for &holder in refresh.iter() {
-        let Ok((_, rig, Some(skin), _, false)) = rigs.get(holder) else {
+        let Ok((_, rig, Some(skin), false)) = rigs.get(holder) else {
             continue;
         };
         if rig.palette_n > 0 {
@@ -427,7 +439,7 @@ pub fn finalize_rig_worlds(
         }
         // Re-finalize each rig whose seat a patch walk moved; one level deep by construction.
         if !cascade.is_empty() {
-            for (holder, rig, skin, _, rider) in &mut rigs {
+            for (holder, rig, skin, rider) in &mut rigs {
                 if !cascade.contains(&holder) {
                     continue;
                 }

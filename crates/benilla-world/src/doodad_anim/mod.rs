@@ -505,6 +505,11 @@ struct DoodadGateState {
     no_lod: Option<bool>,
 }
 
+/// Holds a parked doodad's [`AnimationGraphHandle`] while [`AnimParked`] is active so Bevy's
+/// `advance_animations` and `trigger_untargeted_animation_events` skip stopped parked doodads.
+#[derive(Component)]
+struct ParkedGraph(AnimationGraphHandle);
+
 /// The draw gate: stop a doodad's animation while it is not drawn, and on resume seek the player
 /// to the arm's shared-clock phase. Runs before [`AnimationSystems`], so the seek lands the same
 /// frame.
@@ -518,6 +523,8 @@ fn gate_doodad_anim(
         Option<&mut RigPose>,
         Has<crate::rig_palette::RigSkin>,
         Option<&mut AnimationPlayer>,
+        Option<&AnimationGraphHandle>,
+        Option<&ParkedGraph>,
         Option<&mut GlobalSeqDrive>,
         Option<(&CarriedSphere, Ref<GlobalTransform>)>,
     )>,
@@ -576,7 +583,9 @@ fn gate_doodad_anim(
             false,
         )
     };
-    for (entity, mut host, lazy, mut pose, has_rig, player, drive, carried) in &mut hosts {
+    for (entity, mut host, lazy, mut pose, has_rig, player, graph, parked_graph, drive, carried) in
+        &mut hosts
+    {
         // A carried host's sphere follows its mover; one that moved has no verdict to reuse.
         let moved = carried.is_some_and(|(local, world)| {
             let center = world.transform_point(local.0);
@@ -660,9 +669,21 @@ fn gate_doodad_anim(
         // before `AnimationSystems`, so a resume's re-arm evaluates the frame the marker drops.
         if drawn {
             commands.entity(entity).remove::<AnimParked>();
+            if let Some(pg) = parked_graph {
+                commands
+                    .entity(entity)
+                    .remove::<ParkedGraph>()
+                    .insert(pg.0.clone());
+            }
         } else {
             host.parked_at = now; // the reaper's age key
             commands.entity(entity).insert(AnimParked);
+            if let Some(g) = graph {
+                commands
+                    .entity(entity)
+                    .remove::<AnimationGraphHandle>()
+                    .insert(ParkedGraph(g.clone()));
+            }
         }
         if let Some(mut p) = player {
             if drawn {

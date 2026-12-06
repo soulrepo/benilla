@@ -48,8 +48,12 @@ pub(crate) fn write_rig_riders(
     // Last `(host_model_version, own_model_version, root_affine)` written per rider entity so
     // stationary standing rigs skip matrix math and palette writes altogether.
     mut written: Local<bevy::ecs::entity::EntityHashMap<(u32, Option<u32>, bevy::math::Affine3A)>>,
+    mut removed: RemovedComponents<RigRider>,
     mut palettes: ResMut<RigPalettes>,
 ) {
+    for e in removed.read() {
+        written.remove(&e);
+    }
     for (entity, rider) in &riders {
         let Ok(pose) = poses.get(rider.host) else {
             continue;
@@ -75,7 +79,10 @@ pub(crate) fn write_rig_riders(
         let origin = rebase_origin(root_g.translation());
         let mut basis = root_affine;
         basis.translation -= bevy::math::Vec3A::from(origin);
-        let frame = basis * *bone * bevy::math::Affine3A::from_translation(rider.local);
+        let mut frame = basis * *bone;
+        if rider.local != Vec3::ZERO {
+            frame.translation += frame.matrix3 * bevy::math::Vec3A::from(rider.local);
+        }
         // A prop with its own pose: its bone frames compose onto the placement and are written as
         // a body's rows.
         let posed = own_pose
