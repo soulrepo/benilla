@@ -274,11 +274,11 @@ pub(super) fn drive_animations(
         &mut AnimationTransitions,
         &mut AnimDriver,
         Option<&Spline>,
-        Option<&RemoteMotion>,
+        Option<Ref<RemoteMotion>>,
         Option<&MovementState>,
-        Option<&UnitSpeeds>,
-        Option<&ObjectStore>,
-        Option<&Wielded>,
+        Option<Ref<UnitSpeeds>>,
+        Option<Ref<ObjectStore>>,
+        Option<Ref<Wielded>>,
         Option<&CastHold>,
         Option<&FacingStep>,
         (
@@ -290,17 +290,17 @@ pub(super) fn drive_animations(
             // The in-hand arrow is latched (the `$BWP`..`$BWR` window).
             Has<NockLatch>,
             // `OBJECT_FIELD_SCALE_X` on the transform; the locomotion rate divides by it.
-            &Transform,
+            Ref<Transform>,
             // Server-granted movement modes, folded by `unify` into the selector's flags word.
             Option<&crate::net::UnitMoveModes>,
             // A proc-11 rate node here (the freeze auras', `0x6201d0`) refuses the wound flinch.
-            Option<&crate::aura_visual::AuraNodes>,
+            Option<Ref<crate::aura_visual::AuraNodes>>,
             // The live state kits whose anim takes a stationary unit's plays (`0x5fde80`).
             Option<&StateKitPins>,
             // The unit's `[+0xd40]`, which outlives this driver.
             &mut CommittedSheath,
             // An idle unit's fall, which the ground clamp plays and the selector reads as FALLING.
-            Option<&crate::net::motion::spline::GroundClamped>,
+            Option<Ref<crate::net::motion::spline::GroundClamped>>,
         ),
     )>,
     // A mount child's movement view is its host's, fetched through `MountBody.host`.
@@ -480,6 +480,8 @@ pub(super) fn drive_animations(
     }
     // `None` until `AnimationData.dbc` loads; every lookup then resolves to itself.
     let catalog = anim_data.as_deref().map(|d| &d.0);
+    let dbc_calm = !anim_data.as_ref().is_some_and(|r| r.is_changed())
+        && !emote_sounds.as_ref().is_some_and(|r| r.is_changed());
     // Hoist emptiness flags outside the unit loop so quiet frames skip 6 hash probes per unit.
     let has_pending = !pending.is_empty();
     let has_pending_wound = !pending_wound.is_empty();
@@ -487,8 +489,7 @@ pub(super) fn drive_animations(
     let has_pending_slow = !pending_slow.is_empty();
     let has_pending_recompute = !pending_recompute.is_empty();
     let has_pending_sheath = !pending_sheath.is_empty();
-    // `WOW_ANIM_COST=1` counts the frame's resting rows, the ones an input memo could skip; no skip
-    // is taken, as a parked rig's wake pose still needs the right clip armed.
+    // `WOW_ANIM_COST=1` counts the frame's resting rows.
     let anim_cost = anim_cost_enabled();
     let (mut cost_rows, mut cost_resting) = (0u32, 0u32);
     for (
@@ -521,6 +522,92 @@ pub(super) fn drive_animations(
         ),
     ) in &mut units
     {
+        // Resting-unit fast path: when a grounded, stationary `Mode::Gait` unit has no changed
+        // inputs, no pending messages/overlays/fades/wounds/sheath swaps, and its `loop_window`
+        // has not finished, skip `ObjectFields` reads, `unify`, `mode::run`, `sync_base_rate`,
+        // and every `DerefMut` write on `drv`/`committed`/`player`/`tr`.
+        if dbc_calm
+            && !is_self
+            && mount_body.is_none()
+            && movement.is_none()
+            && spline.is_none()
+            && cast_hold.is_none()
+            && facing_step.is_none()
+            && !engaged
+            && !auto_repeat
+            && !creature_swimming
+            && !nock_latched
+            && move_modes.is_none()
+            && state_pins.is_none()
+            && !transform.is_changed()
+            && store.as_ref().is_none_or(|s| !s.is_changed())
+            && wielded.as_ref().is_none_or(|w| !w.is_changed())
+            && speeds.as_ref().is_none_or(|s| !s.is_changed())
+            && aura_nodes.as_ref().is_none_or(|a| !a.is_changed())
+            && clamped
+                .as_ref()
+                .is_none_or(|c| !c.is_changed() && c.fall_ms().is_none())
+            && remote.as_ref().is_none_or(|r| {
+                !r.is_changed()
+                    && r.flags
+                        & (move_flags::ANY_MOVE
+                            | move_flags::FALLING
+                            | move_flags::SWIMMING
+                            | move_flags::TURN_LEFT
+                            | move_flags::TURN_RIGHT)
+                        == 0
+                    && r.vertical_velocity == 0.0
+                    && r.speed == 0.0
+            })
+            && (!has_pending || !pending.contains_key(&entity))
+            && (!has_pending_wound || !pending_wound.contains_key(&entity))
+            && (!has_pending_defense || !pending_defense.contains_key(&entity))
+            && (!has_pending_slow || !pending_slow.contains(&entity))
+            && (!has_pending_recompute || !pending_recompute.contains_key(&entity))
+            && (!has_pending_sheath || !pending_sheath.contains_key(&entity))
+            && interact.as_ref().is_none_or(|i| i.0 != Some(entity))
+        {
+            let drv_ref = drv.as_ref();
+            let comm_ref = committed.as_ref();
+            let window_done = drv_ref.loop_window.is_some_and(|(node, budget)| {
+                tr.as_ref().get_main_animation() == Some(node)
+                    && player
+                        .as_ref()
+                        .animation(node)
+                        .is_some_and(|a| a.completions() >= budget)
+            });
+            if drv_ref.mode == Mode::Gait
+                && drv_ref.gait.is_some_and(|g| g != DEATH)
+                && !drv_ref.started_anim
+                && drv_ref.overlay.is_none()
+                && drv_ref.overlay_fade.is_none()
+                && drv_ref.wound.is_none()
+                && drv_ref.sheath_swap.is_none()
+                && drv_ref.deferred.is_none()
+                && !drv_ref.was_falling
+                && drv_ref.last_vertical_speed == 0.0
+                && drv_ref.last_special.is_none()
+                && !drv_ref.interacting
+                && !drv_ref.interact_hold
+                && drv_ref.mount_display == 0
+                && drv_ref.gait_rate == 1.0
+                && !drv_ref.base_lock.refuses()
+                && comm_ref.driven == comm_ref.cur
+                && !window_done
+            {
+                if anim_cost {
+                    cost_rows += 1;
+                    cost_resting += 1;
+                }
+                continue;
+            }
+        }
+        let remote = remote.as_deref();
+        let speeds = speeds.as_deref();
+        let store = store.as_deref();
+        let wielded = wielded.as_deref();
+        let aura_nodes = aura_nodes.as_deref();
+        let clamped = clamped.as_deref();
         // A mount child drives from its host's movement view, so it plays the locomotion the
         // rider suppresses; a vanished host reads as stationary. `ridden_by_self` feeds only the
         // trace, never `is_self`: the sheath reconcile and wire echoes mean the player's own unit.
