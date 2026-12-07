@@ -57,7 +57,7 @@ pub struct ExteriorCullSet;
 /// `frusta` how many survived [`MIN_WINDOW_NDC`], `tested`/`hidden` how many tagged objects it
 /// reached and rejected. An object drawn through a wall while `hidden == tested` is one the cull
 /// never reached.
-#[derive(Resource, Default, Clone, Copy)]
+#[derive(Resource, Default, Clone, Copy, PartialEq, Eq)]
 pub struct ExteriorCullVerdict {
     pub(crate) windows: Option<usize>,
     pub(crate) frusta: usize,
@@ -270,102 +270,151 @@ type ElectedBody = (
 /// would overwrite it every frame.
 fn apply_exterior_cull(
     windows: Res<ExteriorWindows>,
-    cam: Query<(&GlobalTransform, &Projection), With<WorldCamera>>,
-    mut scene: Query<UnownedScene, UnownedSceneFilter>,
-    mut bodies: Query<ElectedBody>,
+    cam: Query<(Ref<GlobalTransform>, Ref<Projection>), With<WorldCamera>>,
+    mut scene: ParamSet<(
+        Query<UnownedScene, UnownedSceneFilter>,
+        Query<(), (UnownedSceneFilter, Added<ExteriorScene>)>,
+    )>,
+    mut removed_scene: RemovedComponents<ExteriorScene>,
+    mut bodies: ParamSet<(
+        Query<ElectedBody>,
+        Query<
+            (),
+            (
+                With<crate::world_unit::WorldUnit>,
+                Or<(
+                    Added<crate::world_unit::WorldUnit>,
+                    Changed<GlobalTransform>,
+                    Changed<crate::world_unit::WorldUnit>,
+                    Changed<crate::wmo_portal::UnitWmoRoom>,
+                )>,
+            ),
+        >,
+    )>,
+    mut removed_bodies: RemovedComponents<crate::world_unit::WorldUnit>,
+    portals_changed: Query<(), Changed<crate::wmo_portal::WmoPortalInstance>>,
     instances: Query<&crate::wmo_portal::WmoPortalInstance>,
     wmos: Res<Assets<benilla_assets::WmoModel>>,
     mut verdict: ResMut<ExteriorCullVerdict>,
     trace: Option<Res<CullTrace>>,
     mut no_election: Local<Option<bool>>,
+    mut last_was_open: Local<bool>,
+    mut bodies_initialized: Local<bool>,
 ) {
     // `WOW_NO_DRAW_ELECTION=1` disables the frustum and room legs; the window leg stays.
     let no_election =
         *no_election.get_or_insert_with(|| std::env::var_os("WOW_NO_DRAW_ELECTION").is_some());
-    let set = |vis: &mut Visibility, target: Visibility| {
-        if *vis != target {
-            *vis = target;
-        }
-    };
-    let gate = ExteriorGate::build(&windows, cam.iter().next());
-    // The view volume as the outside leg's `{0,0,1,1}` window (`0x6811ff`): an out-of-frustum
-    // body is elected to pass 2. Built from this frame's camera transform, not the `Frustum`
-    // component, which may not be refreshed yet; no camera admits.
-    let full_view = cam.iter().next().and_then(|(cam_t, proj)| {
-        let clip_from_world = proj.get_clip_from_view() * cam_t.to_matrix().inverse();
-        scene_window_frustum([-1.0, -1.0, 1.0, 1.0], &clip_from_world)
-    });
-    let in_view = |gt: &GlobalTransform, bound: &Aabb| {
-        full_view
-            .as_ref()
-            .is_none_or(|f| f.intersects_obb(bound, &gt.affine(), true, true))
-    };
-    let (mut tested, mut hidden, mut unbounded) = (0usize, 0usize, 0usize);
-    let (mut liquid, mut liquid_hidden) = (0usize, 0usize);
-    for (gt, aabb, mut vis, is_liquid) in &mut scene {
-        tested += 1;
-        unbounded += usize::from(aabb.is_none());
-        let admitted = gate.admits(gt, aabb);
-        hidden += usize::from(!admitted);
-        liquid += usize::from(is_liquid);
-        liquid_hidden += usize::from(is_liquid && !admitted);
-        set(
-            &mut vis,
-            if admitted {
-                Visibility::Inherited
-            } else {
-                Visibility::Hidden
-            },
-        );
-    }
-    // The body leg: one whole-object test per net body.
-    let (mut body_n, mut body_hidden) = (0usize, 0usize);
-    for (e, gt, body, room, mut vis) in &mut bodies {
-        let Some(bound) = body.bound.as_ref() else {
-            // No bound: not this cull's to decide. Traced, as no counter below sees it.
-            trace_body(&trace, e, "unelected", gt, room, None, true);
-            continue;
-        };
-        body_n += 1;
-        // In a WMO room, its building's walk submits it. No claim yet reads as outdoors, as
-        // `UnitWmoRoom::default()` does: the claim lands a frame or two after spawn, and admitting
-        // in the gap would draw every streaming mob through a sealed ceiling.
-        let in_room = room.is_some_and(|r| r.room().is_some());
-        let admitted = if no_election {
-            // The lever: the window leg alone, in-room bodies exempt.
-            in_room || gate.admits(gt, Some(bound))
-        } else if in_room {
-            // The sibling producer `0x6834e0`: drawn iff its room or a one-hop neighbour is in the
-            // PVS and its box is in view; `room_pvs_visible` fails open at every resolve seam.
-            crate::wmo_portal::room_pvs_visible(room, &instances, &wmos) && in_view(gt, bound)
+    let cam_row = cam.iter().next();
+    let cam_changed = cam_row
+        .as_ref()
+        .is_none_or(|(gt, proj)| gt.is_changed() || proj.is_changed());
+    let cam_refs = cam_row.as_ref().map(|(gt, proj)| (&**gt, &**proj));
+    let gate = ExteriorGate::build(&windows, cam_refs);
+    let is_open = matches!(gate, ExteriorGate::Open);
+    let scene_membership_changed =
+        !scene.p1().is_empty() || removed_scene.read().last().is_some();
+    let bodies_membership_changed =
+        !bodies.p1().is_empty() || removed_bodies.read().last().is_some();
+    let portals_dirty = !portals_changed.is_empty();
+
+    // Outdoor steady fast path: when the exterior gate was already Open last frame and no
+    // `ExteriorScene` entity spawned or despawned, every unowned scene entity is already
+    // `Visibility::Inherited` with unchanged counts.
+    let (tested, hidden, unbounded, liquid, liquid_hidden) =
+        if is_open && *last_was_open && !scene_membership_changed {
+            let v = *verdict;
+            (v.tested, 0, v.unbounded, v.liquid, 0)
         } else {
-            // The exterior walk: outdoors the full-screen window, indoors the portal windows,
-            // already sub-frusta of the view.
-            match &gate {
-                ExteriorGate::Open => in_view(gt, bound),
-                ExteriorGate::Windows(_) => gate.admits(gt, Some(bound)),
+            let (mut tested, mut hidden, mut unbounded) = (0usize, 0usize, 0usize);
+            let (mut liquid, mut liquid_hidden) = (0usize, 0usize);
+            for (gt, aabb, mut vis, is_liquid) in &mut scene.p0() {
+                tested += 1;
+                unbounded += usize::from(aabb.is_none());
+                let admitted = gate.admits(gt, aabb);
+                hidden += usize::from(!admitted);
+                liquid += usize::from(is_liquid);
+                liquid_hidden += usize::from(is_liquid && !admitted);
+                vis.set_if_neq(if admitted {
+                    Visibility::Inherited
+                } else {
+                    Visibility::Hidden
+                });
             }
+            (tested, hidden, unbounded, liquid, liquid_hidden)
         };
-        trace_body(
-            &trace,
-            e,
-            if in_room { "in-room" } else { "outdoor" },
-            gt,
-            room,
-            Some(bound),
-            admitted,
-        );
-        body_hidden += usize::from(!admitted);
-        set(
-            &mut vis,
-            if admitted {
+    *last_was_open = is_open;
+
+    // The body leg: one whole-object test per net body. Skip the full sweep when camera, windows,
+    // portals, and every body's transform/bound/room are unchanged since last frame.
+    let (body_n, body_hidden) = if *bodies_initialized
+        && !cam_changed
+        && !windows.is_changed()
+        && !portals_dirty
+        && !bodies_membership_changed
+        && trace.is_none()
+    {
+        (verdict.bodies, verdict.bodies_hidden)
+    } else {
+        *bodies_initialized = true;
+        // The view volume as the outside leg's `{0,0,1,1}` window (`0x6811ff`): an out-of-frustum
+        // body is elected to pass 2. Built from this frame's camera transform, not the `Frustum`
+        // component, which may not be refreshed yet; no camera admits.
+        let full_view = cam_refs.and_then(|(cam_t, proj)| {
+            let clip_from_world = proj.get_clip_from_view() * cam_t.to_matrix().inverse();
+            scene_window_frustum([-1.0, -1.0, 1.0, 1.0], &clip_from_world)
+        });
+        let in_view = |gt: &GlobalTransform, bound: &Aabb| {
+            full_view
+                .as_ref()
+                .is_none_or(|f| f.intersects_obb(bound, &gt.affine(), true, true))
+        };
+        let (mut body_n, mut body_hidden) = (0usize, 0usize);
+        for (e, gt, body, room, mut vis) in &mut bodies.p0() {
+            let Some(bound) = body.bound.as_ref() else {
+                // No bound: not this cull's to decide. Traced, as no counter below sees it.
+                trace_body(&trace, e, "unelected", gt, room, None, true);
+                continue;
+            };
+            body_n += 1;
+            // In a WMO room, its building's walk submits it. No claim yet reads as outdoors, as
+            // `UnitWmoRoom::default()` does: the claim lands a frame or two after spawn, and
+            // admitting in the gap would draw every streaming mob through a sealed ceiling.
+            let in_room = room.is_some_and(|r| r.room().is_some());
+            let admitted = if no_election {
+                // The lever: the window leg alone, in-room bodies exempt.
+                in_room || gate.admits(gt, Some(bound))
+            } else if in_room {
+                // The sibling producer `0x6834e0`: drawn iff its room or a one-hop neighbour is in
+                // the PVS and its box is in view; `room_pvs_visible` fails open at every resolve
+                // seam.
+                crate::wmo_portal::room_pvs_visible(room, &instances, &wmos) && in_view(gt, bound)
+            } else {
+                // The exterior walk: outdoors the full-screen window, indoors the portal windows,
+                // already sub-frusta of the view.
+                match &gate {
+                    ExteriorGate::Open => in_view(gt, bound),
+                    ExteriorGate::Windows(_) => gate.admits(gt, Some(bound)),
+                }
+            };
+            trace_body(
+                &trace,
+                e,
+                if in_room { "in-room" } else { "outdoor" },
+                gt,
+                room,
+                Some(bound),
+                admitted,
+            );
+            body_hidden += usize::from(!admitted);
+            vis.set_if_neq(if admitted {
                 Visibility::Inherited
             } else {
                 Visibility::Hidden
-            },
-        );
-    }
-    *verdict = ExteriorCullVerdict {
+            });
+        }
+        (body_n, body_hidden)
+    };
+    verdict.set_if_neq(ExteriorCullVerdict {
         windows: match &*windows {
             ExteriorWindows::Unrestricted => None,
             ExteriorWindows::Windows(rects) => Some(rects.len()),
@@ -378,7 +427,7 @@ fn apply_exterior_cull(
         bodies_hidden: body_hidden,
         liquid,
         liquid_hidden,
-    };
+    });
 }
 
 #[cfg(test)]

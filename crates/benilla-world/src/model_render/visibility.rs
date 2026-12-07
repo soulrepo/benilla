@@ -46,14 +46,53 @@ type PartItem<'w> = (
 
 // `WmoGroupVis` and `DoodadFade` are immutable after spawn, so `Added<ModelPart>` already covers
 // them; `FarSideOfWater` is a ZST marker inserted/removed (removals are drained via `unmarked`).
-type ReactivePartFilter = Or<(
-    Added<ModelPart>,
-    Added<Aabb>,
-    Changed<GlobalTransform>,
-    Changed<crate::doodad_anim::MatAnim>,
-    Added<super::FarSideOfWater>,
-    Changed<crate::billboard::BillboardCard>,
-)>;
+// Static world parts (`StaticWorldVisPart`) never move or animate `MatAnim`/`BillboardCard` and
+// enter via `Add` observers into [`VisDirtyParts`], excluding tens of thousands of static meshes
+// from per-frame tick scans on `scene_still` frames.
+type ReactivePartFilter = (
+    Without<super::StaticWorldVisPart>,
+    Or<(
+        Added<ModelPart>,
+        Added<Aabb>,
+        Changed<GlobalTransform>,
+        Changed<crate::doodad_anim::MatAnim>,
+        Added<super::FarSideOfWater>,
+        Changed<crate::billboard::BillboardCard>,
+    )>,
+);
+
+/// Static world parts newly added or receiving `Aabb`/`FarSideOfWater`, queued by observers so
+/// [`apply_model_visibility`] evaluates them on `scene_still` frames without scanning all static
+/// archetypes.
+#[derive(Resource, Default)]
+pub(super) struct VisDirtyParts(Vec<Entity>);
+
+pub(super) fn on_add_static_vis_part(
+    trigger: On<Add, super::StaticWorldVisPart>,
+    mut dirty: ResMut<VisDirtyParts>,
+) {
+    dirty.0.push(trigger.entity);
+}
+
+pub(super) fn on_add_static_aabb(
+    trigger: On<Add, Aabb>,
+    statics: Query<(), With<super::StaticWorldVisPart>>,
+    mut dirty: ResMut<VisDirtyParts>,
+) {
+    if statics.contains(trigger.entity) {
+        dirty.0.push(trigger.entity);
+    }
+}
+
+pub(super) fn on_add_static_far_side(
+    trigger: On<Add, super::FarSideOfWater>,
+    statics: Query<(), With<super::StaticWorldVisPart>>,
+    mut dirty: ResMut<VisDirtyParts>,
+) {
+    if statics.contains(trigger.entity) {
+        dirty.0.push(trigger.entity);
+    }
+}
 
 struct EvalCtx<'a, 'w, 's> {
     m: &'a crate::dev_state::ModelDebug,
@@ -262,6 +301,7 @@ pub(super) fn apply_model_visibility(
         Without<ModelPart>,
     >,
     mut unmarked_scratch: Local<Vec<Entity>>,
+    mut vis_dirty: Option<ResMut<VisDirtyParts>>,
 ) {
     let m = &debug.models;
     let cam_view = cam.iter().next();
@@ -302,13 +342,14 @@ pub(super) fn apply_model_visibility(
     if scene_still {
         unmarked_scratch.clear();
         unmarked_scratch.extend(unmarked.read());
-        parts
-            .p1()
-            .par_iter_mut()
-            .batching_strategy(bevy::ecs::batching::BatchingStrategy::fixed(512))
-            .for_each(|item| {
-                eval_part(&ctx, item);
-            });
+        if let Some(ref mut dirty) = vis_dirty {
+            if !dirty.0.is_empty() {
+                unmarked_scratch.append(&mut dirty.0);
+            }
+        }
+        for item in parts.p1().iter_mut() {
+            eval_part(&ctx, item);
+        }
         for item in parts.p2().iter_mut() {
             eval_part(&ctx, item);
         }
@@ -321,8 +362,11 @@ pub(super) fn apply_model_visibility(
             }
         }
     } else {
-        // Drain `unmarked` so removals don't queue up for the next still frame.
+        // Drain `unmarked` and `vis_dirty` so stale entries don't queue up for the next still frame.
         let _ = unmarked.read().last();
+        if let Some(ref mut dirty) = vis_dirty {
+            dirty.0.clear();
+        }
         // Parallel over every resident model submesh (~100k in a city); every write is change-gated.
         parts.p0().par_iter_mut().for_each(|item| {
             eval_part(&ctx, item);

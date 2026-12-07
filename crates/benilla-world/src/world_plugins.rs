@@ -178,11 +178,19 @@ impl Plugin for WorldFoundation {
                     sync_changed_collider_transforms
                         .in_set(avian3d::physics_transform::PhysicsTransformSystems::TransformToPosition),
                 );
+                app.configure_sets(
+                    FixedPostUpdate,
+                    PhysicsSystems::StepSimulation.run_if(physics_step_needed),
+                );
             } else {
                 app.add_systems(
                     PostUpdate,
                     sync_changed_collider_transforms
                         .in_set(avian3d::physics_transform::PhysicsTransformSystems::TransformToPosition),
+                );
+                app.configure_sets(
+                    PostUpdate,
+                    PhysicsSystems::StepSimulation.run_if(physics_step_needed),
                 );
             }
         }
@@ -242,6 +250,50 @@ impl Plugin for WorldFoundation {
             )
                 .run_if(any_bevy_shadow_light),
         );
+    }
+}
+
+/// Skip `run_physics_schedule` (`PhysicsSystems::StepSimulation`) on settled frames where no
+/// collider spawned, despawned, changed, or moved for several ticks (with a short cooldown so
+/// avian's incremental BVH optimization finishes after streaming or movement). Keep
+/// `SubstepCount(1)` untouched (avian divides by substeps).
+#[allow(clippy::type_complexity)]
+fn physics_step_needed(
+    changed: Query<
+        (),
+        (
+            With<Collider>,
+            Or<(
+                Added<Collider>,
+                Changed<Collider>,
+                Changed<Position>,
+                Changed<Rotation>,
+                Changed<ColliderTransform>,
+                Changed<CollisionLayers>,
+                Changed<ColliderDisabled>,
+                Changed<ColliderOf>,
+                Changed<GlobalTransform>,
+            )>,
+        ),
+    >,
+    mut removed_colliders: RemovedComponents<Collider>,
+    mut removed_disabled: RemovedComponents<ColliderDisabled>,
+    mut initialized: Local<bool>,
+    mut cooldown: Local<u8>,
+) -> bool {
+    let dirty = !*initialized
+        || !changed.is_empty()
+        || removed_colliders.read().last().is_some()
+        || removed_disabled.read().last().is_some();
+    *initialized = true;
+    if dirty {
+        *cooldown = 4;
+    }
+    if *cooldown > 0 {
+        *cooldown -= 1;
+        true
+    } else {
+        false
     }
 }
 

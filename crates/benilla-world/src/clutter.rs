@@ -377,7 +377,12 @@ fn build_chunk_clutter(
             );
             out.push(
                 commands
-                    .spawn((Mesh3d(mesh), MeshMaterial3d(material), Transform::IDENTITY))
+                    .spawn((
+                        Mesh3d(mesh),
+                        MeshMaterial3d(material),
+                        Transform::IDENTITY,
+                        crate::model_render::NeverWaterBlend,
+                    ))
                     .id(),
             );
         }

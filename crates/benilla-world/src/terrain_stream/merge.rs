@@ -622,6 +622,13 @@ fn spawn_blob(
     if exterior {
         blob.insert(crate::exterior_cull::ExteriorScene);
     }
+    blob.insert(crate::model_render::StaticWorldVisPart);
+    if matches!(
+        blend,
+        benilla_formats::ModelBlend::Opaque | benilla_formats::ModelBlend::AlphaTest
+    ) {
+        blob.insert(crate::model_render::NeverWaterBlend);
+    }
     if let Some(vis) = vis {
         blob.insert(vis);
     }

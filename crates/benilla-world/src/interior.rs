@@ -331,6 +331,9 @@ pub struct InteriorScratch {
         crate::wmo_portal::PreparedVerdict<Entity>,
         Option<(Entity, usize)>,
     )>,
+    active_ramps: bevy::ecs::entity::EntityHashSet,
+    visited: bevy::ecs::entity::EntityHashSet,
+    last_gen: Option<u32>,
 }
 
 #[derive(bevy::ecs::system::SystemParam)]
@@ -357,21 +360,51 @@ pub fn classify_entity_interior(
     mut probes: ResMut<PropProbes>,
     // Light nodes with a consumer, a lit mesh part or a lit emitter ([`EmitterLitBy`]): any other
     // node would still ray and take a slot from a bounded probe table.
-    mut anchors: Query<
-        (
-            Entity,
-            &GlobalTransform,
-            Option<&LitParts>,
-            Option<&mut InteriorAnchor>,
-            Has<ContainmentAttach>,
-            Option<&BodyBakeCenter>,
-            Option<&LitEmitters>,
-            Option<&mut ParticleLight>,
-            Option<&mut NodeAmbient>,
-            Has<crate::rig_anim::AnimParked>,
-        ),
-        Or<(With<LitParts>, With<LitEmitters>)>,
-    >,
+    // - p0: full scan when WMO residency or portals changed, plus random access for `active_ramps`
+    //   and un-parked anchors.
+    // - p1: reactive scan on steady frames (only moved/spawned/unclassified/changed anchors).
+    mut anchors: ParamSet<(
+        Query<
+            (
+                Entity,
+                &GlobalTransform,
+                Option<&LitParts>,
+                Option<&mut InteriorAnchor>,
+                Has<ContainmentAttach>,
+                Option<&BodyBakeCenter>,
+                Option<&LitEmitters>,
+                Option<&mut ParticleLight>,
+                Option<&mut NodeAmbient>,
+                Has<crate::rig_anim::AnimParked>,
+            ),
+            Or<(With<LitParts>, With<LitEmitters>)>,
+        >,
+        Query<
+            (
+                Entity,
+                &GlobalTransform,
+                Option<&LitParts>,
+                Option<&mut InteriorAnchor>,
+                Has<ContainmentAttach>,
+                Option<&BodyBakeCenter>,
+                Option<&LitEmitters>,
+                Option<&mut ParticleLight>,
+                Option<&mut NodeAmbient>,
+                Has<crate::rig_anim::AnimParked>,
+            ),
+            (
+                Or<(With<LitParts>, With<LitEmitters>)>,
+                Or<(
+                    Changed<GlobalTransform>,
+                    Added<LitParts>,
+                    Added<LitEmitters>,
+                    Without<InteriorAnchor>,
+                    Changed<InteriorAnchor>,
+                )>,
+            ),
+        >,
+    )>,
+    mut unparked: RemovedComponents<crate::rig_anim::AnimParked>,
     mut nodes: Query<&mut crate::entity_shade::GroundShade>,
     mut bake_states: Query<&mut BakeState>,
     seats: Query<&PropProbeSlot>,
@@ -402,21 +435,29 @@ pub fn classify_entity_interior(
     let mut n_fade_blocked = 0usize;
     let mut resolve_us = 0.0f32;
     let portals_dirty = !portal_changed.is_empty() || portal_removed.read().last().is_some();
-    let InteriorScratch { pending, verdicts } = &mut *scratch;
+    let InteriorScratch {
+        pending,
+        verdicts,
+        active_ramps,
+        visited,
+        last_gen,
+    } = &mut *scratch;
+    let gen_changed = *last_gen != Some(residency.generation);
+    *last_gen = Some(residency.generation);
     pending.clear();
-    for (
-        anchor,
-        anchor_t,
-        lit_parts,
-        mut state,
-        containment,
-        bake_center,
-        lit_emitters,
-        particle_light,
-        node_ambient,
-        parked,
-    ) in &mut anchors
-    {
+    visited.clear();
+    let full_scan = gen_changed || portals_dirty || cost_on;
+    let mut inspect_anchor = |active_ramps: &mut bevy::ecs::entity::EntityHashSet,
+                              anchor: Entity,
+                              anchor_t: &GlobalTransform,
+                              lit_parts: Option<&LitParts>,
+                              mut state: Option<Mut<'_, InteriorAnchor>>,
+                              containment: bool,
+                              bake_center: Option<&BodyBakeCenter>,
+                              lit_emitters: Option<&LitEmitters>,
+                              particle_light: Option<Mut<'_, ParticleLight>>,
+                              node_ambient: Option<Mut<'_, NodeAmbient>>,
+                              parked: bool| {
         n_anchors += 1;
         let pos = anchor_t.translation();
         let had_state = state.is_some();
@@ -436,7 +477,9 @@ pub fn classify_entity_interior(
                                 if let Some(state_mut) = state.as_deref_mut() {
                                     state_mut.ramps_settled = true;
                                 }
+                                active_ramps.remove(&anchor);
                             } else {
+                                active_ramps.insert(anchor);
                                 let words = (
                                     node.ambient.to_array(),
                                     (bake.word * node.intensity()).to_array(),
@@ -464,8 +507,17 @@ pub fn classify_entity_interior(
                                     amb.set_if_neq(NodeAmbient(words.0));
                                 }
                             }
+                        } else {
+                            active_ramps.remove(&anchor);
                         }
+                    } else {
+                        if let Some(state_mut) = state.as_deref_mut() {
+                            state_mut.ramps_settled = true;
+                        }
+                        active_ramps.remove(&anchor);
                     }
+                } else {
+                    active_ramps.remove(&anchor);
                 }
                 // The fog is not settled: its gate is the camera's chain, so a still unit leaves
                 // and rejoins its building's MFOG as the camera walks between rooms. Skip the
@@ -484,7 +536,7 @@ pub fn classify_entity_interior(
                         }
                     }
                 }
-                continue;
+                return;
             }
         }
         // Re-resolving. The law's one input is the fold's reference point (`None` for the matte),
@@ -503,7 +555,7 @@ pub fn classify_entity_interior(
             None if lit_emitters.is_some() => Some(bake_center.map_or(Vec3::ZERO, |c| c.0)),
             None => {
                 n_fade_blocked += 1;
-                continue;
+                return;
             }
         };
         let seated = seats.get(anchor).ok().map(|s| s.0);
@@ -524,6 +576,109 @@ pub fn classify_entity_interior(
             had_state,
             cached_lobe_group,
         });
+    };
+    if full_scan {
+        let _ = unparked.read().last();
+        for (
+            anchor,
+            anchor_t,
+            lit_parts,
+            state,
+            containment,
+            bake_center,
+            lit_emitters,
+            particle_light,
+            node_ambient,
+            parked,
+        ) in anchors.p0().iter_mut()
+        {
+            inspect_anchor(
+                active_ramps,
+                anchor,
+                anchor_t,
+                lit_parts,
+                state,
+                containment,
+                bake_center,
+                lit_emitters,
+                particle_light,
+                node_ambient,
+                parked,
+            );
+        }
+    } else {
+        for (
+            anchor,
+            anchor_t,
+            lit_parts,
+            state,
+            containment,
+            bake_center,
+            lit_emitters,
+            particle_light,
+            node_ambient,
+            parked,
+        ) in anchors.p1().iter_mut()
+        {
+            visited.insert(anchor);
+            inspect_anchor(
+                active_ramps,
+                anchor,
+                anchor_t,
+                lit_parts,
+                state,
+                containment,
+                bake_center,
+                lit_emitters,
+                particle_light,
+                node_ambient,
+                parked,
+            );
+        }
+        let mut extra: Vec<Entity> = active_ramps
+            .iter()
+            .copied()
+            .filter(|e| !visited.contains(e))
+            .collect();
+        for e in unparked.read() {
+            if visited.insert(e) && !active_ramps.contains(&e) {
+                extra.push(e);
+            }
+        }
+        if !extra.is_empty() {
+            let mut all = anchors.p0();
+            for e in extra {
+                if let Ok((
+                    anchor,
+                    anchor_t,
+                    lit_parts,
+                    state,
+                    containment,
+                    bake_center,
+                    lit_emitters,
+                    particle_light,
+                    node_ambient,
+                    parked,
+                )) = all.get_mut(e)
+                {
+                    inspect_anchor(
+                        active_ramps,
+                        anchor,
+                        anchor_t,
+                        lit_parts,
+                        state,
+                        containment,
+                        bake_center,
+                        lit_emitters,
+                        particle_light,
+                        node_ambient,
+                        parked,
+                    );
+                } else {
+                    active_ramps.remove(&e);
+                }
+            }
+        }
     }
     if !pending.is_empty() {
         n_resolved = pending.len();
@@ -581,6 +736,7 @@ pub fn classify_entity_interior(
         }
         static LOG: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
         let log = LOG.get_or_init(|| std::env::var("WOW_INTERIOR_LOG").ok());
+        let mut all_anchors = anchors.p0();
         for (p, (verdict, claimed)) in pending.drain(..).zip(verdicts.drain(..)) {
             let Ok((
                 _,
@@ -593,7 +749,7 @@ pub fn classify_entity_interior(
                 particle_light,
                 node_ambient,
                 _,
-            )) = anchors.get_mut(p.anchor)
+            )) = all_anchors.get_mut(p.anchor)
             else {
                 continue;
             };
@@ -615,6 +771,11 @@ pub fn classify_entity_interior(
             );
             let fog = anchor_room_fogged(room, &instances);
             let kind_bake = p.bake.is_some();
+            if matches!(law, AppliedLaw::Bake(_)) {
+                active_ramps.insert(p.anchor);
+            } else {
+                active_ramps.remove(&p.anchor);
+            }
             let changed = match state.as_deref_mut() {
                 Some(state) => {
                     let changed = state.law != law || state.fog != fog;
@@ -690,11 +851,12 @@ pub fn classify_entity_interior(
     }
     // Drain the queue past each part's change gate: a transient writer (a fade, the zoom
     // feather) may have overwritten its material or tag while `applied` stayed current.
+    let mut all_anchors = anchors.p0();
     for part in std::mem::take(&mut queue.0) {
         let Ok(edge) = part_anchors.get(part) else {
             continue; // despawned since enqueue
         };
-        let Ok((_, _, _, mut state, ..)) = anchors.get_mut(edge.0) else {
+        let Ok((_, _, _, mut state, ..)) = all_anchors.get_mut(edge.0) else {
             continue;
         };
         let Some(state) = state.as_deref_mut() else {

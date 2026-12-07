@@ -248,13 +248,30 @@ pub(crate) fn update_ground_shade(
     streamer: Option<Res<TerrainStreamer>>,
     adt_tiles: Res<Assets<AdtTile>>,
     asset_server: Res<AssetServer>,
-    mut roots: Query<(
-        Entity,
-        &GlobalTransform,
-        &mut GroundShade,
-        Option<&crate::world_unit::ViewerUnit>,
-        // The election's verdict; `Option`, since a fixed doodad's shade root has no `Visibility`.
-        Option<&Visibility>,
+    mut roots: ParamSet<(
+        Query<(
+            Entity,
+            &GlobalTransform,
+            &mut GroundShade,
+            Option<&crate::world_unit::ViewerUnit>,
+            // The election's verdict; `Option`, since a fixed doodad's shade root has no `Visibility`.
+            Option<&Visibility>,
+        )>,
+        Query<
+            (
+                Entity,
+                &GlobalTransform,
+                &mut GroundShade,
+                Option<&crate::world_unit::ViewerUnit>,
+                Option<&Visibility>,
+            ),
+            Or<(
+                Added<GroundShade>,
+                Changed<GroundShade>,
+                Changed<GlobalTransform>,
+                Changed<Visibility>,
+            )>,
+        >,
     )>,
     children: Query<&Children>,
     // A fading part is walked (shade and fade own disjoint fields); a probe-slot one is not.
@@ -303,6 +320,9 @@ pub(crate) fn update_ground_shade(
     child_of: Query<&ChildOf>,
     dirty_roots: Res<ShadeDirtyRoots>,
     mut self_log: Local<f32>,
+    mut active_ramps: Local<bevy::ecs::entity::EntityHashSet>,
+    mut visited: Local<bevy::ecs::entity::EntityHashSet>,
+    mut extra_roots: Local<Vec<Entity>>,
 ) {
     let Some(streamer) = streamer else {
         return;
@@ -310,9 +330,15 @@ pub(crate) fn update_ground_shade(
     let step = SHADE_RAMP_PER_SEC * time.delta_secs();
     let ambient_step = AMBIENT_RAMP_PER_SEC * time.delta_secs();
     let mut any_root_shade_changed = false;
-    for (root, gt, shade, is_self, root_vis) in &mut roots {
+    let log_on = interior_log_enabled();
+    let mut step_root = |active_ramps: &mut bevy::ecs::entity::EntityHashSet,
+                         root: Entity,
+                         gt: &GlobalTransform,
+                         shade: Mut<'_, GroundShade>,
+                         is_self: Option<&crate::world_unit::ViewerUnit>,
+                         root_vis: Option<&Visibility>| {
         // `WOW_INTERIOR_LOG=1`: the viewer's own node state every 3 s.
-        if is_self.is_some() && time.elapsed_secs() - *self_log > 3.0 && interior_log_enabled() {
+        if is_self.is_some() && time.elapsed_secs() - *self_log > 3.0 && log_on {
             let p = gt.translation();
             let s = shade.as_ref();
             eprintln!(
@@ -345,7 +371,8 @@ pub(crate) fn update_ground_shade(
                 && ((!hidden && s.asserted == Some(byte) && !dirty_roots.0.contains(&root))
                     || (hidden && s.asserted.is_none()))
             {
-                continue;
+                active_ramps.remove(&root);
+                return;
             }
         }
         let shade = shade.into_inner();
@@ -360,7 +387,7 @@ pub(crate) fn update_ground_shade(
         }
         let target = shade.effective_target();
         // `WOW_INTERIOR_LOG=1`: a line whenever a node's target moves.
-        if (target - shade.logged_target).abs() > f32::EPSILON && interior_log_enabled() {
+        if (target - shade.logged_target).abs() > f32::EPSILON && log_on {
             eprintln!(
                 "[node] root {root:?} at ({:.1}, {:.1}, {:.1}) -> target t {target:.2} \
                  (I {:.2}, indoor {}) from t {:.2}",
@@ -381,6 +408,14 @@ pub(crate) fn update_ground_shade(
             ramp_toward(a.y, at.y, ambient_step),
             ramp_toward(a.z, at.z, ambient_step),
         );
+        let still_ramping = !shade.sampled
+            || (shade.t - target).abs() > f32::EPSILON
+            || (shade.ambient - shade.ambient_target).length_squared() > f32::EPSILON;
+        if still_ramping {
+            active_ramps.insert(root);
+        } else {
+            active_ramps.remove(&root);
+        }
         let byte = (shade.t * 255.0).round().clamp(0.0, 255.0) as u8;
         // Before the hidden skip: a hidden body's card must still find its root here.
         if root_shade.get(&root) != Some(&byte) {
@@ -389,13 +424,13 @@ pub(crate) fn update_ground_shade(
         }
         // A hidden root skips the walk; its ramps kept stepping, and the cleared `asserted` makes
         // the wake frame's walk unconditional.
-        if root_vis.is_some_and(|v| *v == Visibility::Hidden) {
+        if hidden {
             shade.asserted = None;
-            continue;
+            return;
         }
         // Settled: every part already carries this byte and no other lane rewrote a tag since.
         if shade.asserted == Some(byte) && !dirty_roots.0.contains(&root) {
-            continue;
+            return;
         }
         shade.asserted = Some(byte);
         // Every part below the root, held items on deeper joints included, written on a change.
@@ -414,6 +449,33 @@ pub(crate) fn update_ground_shade(
             };
             if shade_of(tag.0, ext) != byte {
                 tag.0 = with_shade(tag.0, byte, ext);
+            }
+        }
+    };
+    if log_on {
+        for (root, gt, shade, is_self, root_vis) in roots.p0().iter_mut() {
+            step_root(&mut active_ramps, root, gt, shade, is_self, root_vis);
+        }
+    } else {
+        visited.clear();
+        for (root, gt, shade, is_self, root_vis) in roots.p1().iter_mut() {
+            visited.insert(root);
+            step_root(&mut active_ramps, root, gt, shade, is_self, root_vis);
+        }
+        extra_roots.clear();
+        for &e in active_ramps.iter().chain(dirty_roots.0.iter()) {
+            if visited.insert(e) {
+                extra_roots.push(e);
+            }
+        }
+        if !extra_roots.is_empty() {
+            let mut all = roots.p0();
+            for &e in extra_roots.iter() {
+                if let Ok((root, gt, shade, is_self, root_vis)) = all.get_mut(e) {
+                    step_root(&mut active_ramps, root, gt, shade, is_self, root_vis);
+                } else {
+                    active_ramps.remove(&e);
+                }
             }
         }
     }

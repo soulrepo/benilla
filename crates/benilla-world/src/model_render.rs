@@ -647,7 +647,7 @@ pub(crate) fn classify_water_side(
                 With<GlobalTransform>,
                 Changed<MeshMaterial3d<WowModelMaterial>>,
                 Without<crate::straddle::StraddleTwinOf>,
-                Without<WmoGeometryPart>,
+                Without<NeverWaterBlend>,
             ),
         >,
         Query<
@@ -663,7 +663,10 @@ pub(crate) fn classify_water_side(
                 Option<&mut WaterBlendPart>,
             ),
             // A straddle twin is the classification's output, never its input.
-            Without<crate::straddle::StraddleTwinOf>,
+            (
+                Without<crate::straddle::StraddleTwinOf>,
+                Without<NeverWaterBlend>,
+            ),
         >,
         Query<
             (
@@ -686,7 +689,7 @@ pub(crate) fn classify_water_side(
             (
                 Entity,
                 &GlobalTransform,
-                &WaterBlendPart,
+                &mut WaterBlendPart,
                 Option<Ref<bevy::camera::visibility::RenderLayers>>,
                 Has<FarSideOfWater>,
                 Has<crate::straddle::StraddlesWater>,
@@ -860,17 +863,19 @@ pub(crate) fn classify_water_side(
         }
         dirty.clear();
         dirty.extend(set.p0().iter());
-        for (e, gt, blend, layers, marked, straddling) in set.p3().iter() {
+        for (e, gt, mut blend, layers, marked, straddling) in set.p3().iter_mut() {
             let layers_changed = layers.is_some_and(|l| l.is_changed());
+            let pos = gt.translation();
             if !layers_changed
-                && gt.translation().distance_squared(blend.last_pos) < WATER_RESAMPLE_DIST_SQ
+                && pos.distance_squared(blend.last_pos) < WATER_RESAMPLE_DIST_SQ
             {
                 continue;
             }
             // Dry-land fast skip: when the eye is dry, the part is already near-side and not
             // straddling, and no water box overlaps the new position, its verdict cannot change.
-            if !layers_changed && !eye && !marked && !straddling && interleave.is_dry_at(gt.translation())
-            {
+            // Update `last_pos` (bypassing change detection) so the part stays settled.
+            if !layers_changed && !eye && !marked && !straddling && interleave.is_dry_at(pos) {
+                blend.bypass_change_detection().last_pos = pos;
                 continue;
             }
             dirty.push(e);
@@ -1156,12 +1161,16 @@ pub fn plugin(app: &mut App) {
             .before(crate::model_render::ModelVisSet),
     );
     // The model-`Visibility` authority, the one writer, after the portal PVS it reads.
-    app.add_systems(
-        Update,
-        visibility::apply_model_visibility
-            .after(crate::wmo_portal::WmoPvsSet)
-            .in_set(ModelVisSet),
-    );
+    app.init_resource::<visibility::VisDirtyParts>()
+        .add_observer(visibility::on_add_static_vis_part)
+        .add_observer(visibility::on_add_static_aabb)
+        .add_observer(visibility::on_add_static_far_side)
+        .add_systems(
+            Update,
+            visibility::apply_model_visibility
+                .after(crate::wmo_portal::WmoPvsSet)
+                .in_set(ModelVisSet),
+        );
     // `WOW_VIS_TRACE=<label>` traces one model's placements.
     if let Some(trace) = visibility::VisTrace::from_env() {
         app.insert_resource(trace);
@@ -1241,10 +1250,18 @@ pub enum ModelKind {
     GameObject,
 }
 
-/// ZST marker attached automatically to `ModelKind::Wmo` parts via `ModelPart::on_add`, so
-/// M2-only systems like [`classify_water_side`] exclude WMO geometry at the archetype level.
+/// ZST marker for geometry that can never enter `AlphaMode::Blend` water-side classification
+/// (`ModelKind::Wmo`, ground clutter tufts, and non-fading opaque/cutout static doodads),
+/// excluding tens of thousands of static meshes from [`classify_water_side`] at the archetype level.
 #[derive(Component)]
-pub(crate) struct WmoGeometryPart;
+pub(crate) struct NeverWaterBlend;
+
+/// ZST marker for static world terrain-stream geometry (`!entity_hosted`, no `BillboardCard`, no
+/// `MatAnim`) whose `GlobalTransform` never moves after spawn, allowing [`visibility::apply_model_visibility`]
+/// to skip scanning their archetypes on `scene_still` frames (new/updated static parts enter via
+/// `Add` observers into `VisDirtyParts`).
+#[derive(Component)]
+pub(crate) struct StaticWorldVisPart;
 
 fn mark_wmo_geometry_part(
     mut world: bevy::ecs::world::DeferredWorld,
@@ -1254,7 +1271,7 @@ fn mark_wmo_geometry_part(
         .get::<ModelPart>(ctx.entity)
         .is_some_and(|p| p.kind == ModelKind::Wmo)
     {
-        world.commands().entity(ctx.entity).insert(WmoGeometryPart);
+        world.commands().entity(ctx.entity).insert(NeverWaterBlend);
     }
 }
 

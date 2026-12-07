@@ -272,12 +272,14 @@ pub(super) fn track_unit_interiors(
     residency: Res<crate::interior::WmoResidency>,
     mut last_gen: Local<Option<u32>>,
     mut wmo_cache: Local<PreparedWmoCache>,
+    mut unparked: RemovedComponents<crate::rig_anim::AnimParked>,
     mut units: ParamSet<(
         Query<(
             Entity,
             &GlobalTransform,
             &crate::world_unit::WorldUnit,
             Option<&mut UnitWmoRoom>,
+            Has<crate::rig_anim::AnimParked>,
         )>,
         Query<
             (
@@ -285,6 +287,7 @@ pub(super) fn track_unit_interiors(
                 &GlobalTransform,
                 &crate::world_unit::WorldUnit,
                 Option<&mut UnitWmoRoom>,
+                Has<crate::rig_anim::AnimParked>,
             ),
             Or<(
                 Changed<GlobalTransform>,
@@ -303,14 +306,15 @@ pub(super) fn track_unit_interiors(
     let mut process = |entity: Entity,
                        transform: &GlobalTransform,
                        body: &crate::world_unit::WorldUnit,
-                       claim: Option<Mut<'_, UnitWmoRoom>>| {
+                       claim: Option<Mut<'_, UnitWmoRoom>>,
+                       parked: bool| {
         // World position, not the local one: a mounted unit's `Transform` is seat-relative.
         let pos = transform.translation();
-        // A settled unit keeps its room; the generation leg re-claims one a building streamed in
-        // under, or it would read the lake overhead forever.
+        // A settled unit keeps its room; offscreen `AnimParked` units with a current-generation
+        // claim also skip re-raying (leaving `at` stale so un-parking re-rays immediately).
         if let Some(claim) = claim.as_ref() {
             if claim.generation == generation
-                && pos.distance_squared(claim.at) < UNIT_ROOM_RESAMPLE_DIST_SQ
+                && (parked || pos.distance_squared(claim.at) < UNIT_ROOM_RESAMPLE_DIST_SQ)
             {
                 return;
             }
@@ -344,12 +348,19 @@ pub(super) fn track_unit_interiors(
         }
     };
     if gen_changed {
-        for (entity, transform, body, claim) in units.p0().iter_mut() {
-            process(entity, transform, body, claim);
+        let _ = unparked.read().last();
+        for (entity, transform, body, claim, parked) in units.p0().iter_mut() {
+            process(entity, transform, body, claim, parked);
         }
     } else {
-        for (entity, transform, body, claim) in units.p1().iter_mut() {
-            process(entity, transform, body, claim);
+        for (entity, transform, body, claim, parked) in units.p1().iter_mut() {
+            process(entity, transform, body, claim, parked);
+        }
+        let mut all = units.p0();
+        for entity in unparked.read() {
+            if let Ok((e, transform, body, claim, parked)) = all.get_mut(entity) {
+                process(e, transform, body, claim, parked);
+            }
         }
     }
 }
@@ -382,8 +393,21 @@ fn room_at_prepared(
     feet_world: Vec3,
     reach: f32,
 ) -> Option<WmoRoom> {
-    room_cast_prepared(placements, streamer, adt_tiles, feet_world, 0.0)
-        .or_else(|| room_cast_prepared(placements, streamer, adt_tiles, feet_world, reach))
+    room_cast_prepared(placements, streamer, adt_tiles, feet_world, 0.0).or_else(|| {
+        // Skip the `+reach` retry when no WMO placement's world XZ column can possibly hold a
+        // floor below `feet_world.y + POSITION_PROBE_LIFT + reach`.
+        let top_y = feet_world.y + POSITION_PROBE_LIFT + reach;
+        let any_wmo = placements.iter().any(|p| {
+            feet_world.x >= p.world_min.x
+                && feet_world.x <= p.world_max.x
+                && feet_world.z >= p.world_min.z
+                && feet_world.z <= p.world_max.z
+                && p.world_min.y <= top_y
+        });
+        any_wmo
+            .then(|| room_cast_prepared(placements, streamer, adt_tiles, feet_world, reach))
+            .flatten()
+    })
 }
 
 /// One faces-only room cast from `feet_world + rise`: the nearest hit across every placement
