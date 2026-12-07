@@ -2446,6 +2446,9 @@ impl Model {
     /// layout step of its start or stop drawing: out of the owner's load window it undefers
     /// (`0x77fcb0` → `0x77fce6`) or defers (`0x77fc60` → `0x77fc82`).
     pub(crate) fn set_region_hidden(&mut self, rh: RegionHandle, hidden: bool) {
+        if self.region_data.get(&rh).is_some_and(|d| d.hidden) == hidden {
+            return;
+        }
         let was = self.region_draws(rh);
         self.region_data.entry(rh).or_default().hidden = hidden;
         self.note_region_draw(rh, was);

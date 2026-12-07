@@ -21,7 +21,7 @@ fn extract_verify_enabled() -> bool {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct PaintStructuralKey {
-    draw_order_mutations: u64,
+    paint_order_mutations: u64,
     texels_clock: u64,
     mouseover: Option<FrameHandle>,
     minimap_zoom: u32,
@@ -36,7 +36,7 @@ struct PaintStructuralKey {
 impl PaintStructuralKey {
     fn of(model: &Model) -> Self {
         Self {
-            draw_order_mutations: model.arena.draw_order_mutations(),
+            paint_order_mutations: model.arena.paint_order_mutations(),
             texels_clock: model.texels.clock(),
             mouseover: model.mouseover,
             minimap_zoom: model.minimap.zoom,
@@ -843,6 +843,14 @@ impl UiScript {
             let mut need_full = false;
             for &fh in &cache.dirty_frames_scratch {
                 if let Some(f) = model.arena.frame(fh) {
+                    if !f.effective_visible
+                        && !cache.target_meta.contains_key(&ZTarget::Frame(fh))
+                        && f.regions
+                            .iter()
+                            .all(|&rh| !cache.target_meta.contains_key(&ZTarget::Region(rh)))
+                    {
+                        continue;
+                    }
                     if matches!(
                         f.kind_state,
                         crate::widget::KindState::Message(_)

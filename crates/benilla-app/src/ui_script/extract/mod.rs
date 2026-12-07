@@ -843,6 +843,7 @@ pub(super) fn paint_script(
                 n_extracted: usize,
                 dirtied: bool,
                 n_spliced: usize,
+                n_dropped: usize,
             },
             Fallback,
         }
@@ -957,7 +958,175 @@ pub(super) fn paint_script(
                                 n_extracted: entries.len(),
                                 dirtied,
                                 n_spliced: dirty.len(),
+                                n_dropped: 0,
                             };
+                        }
+                    }
+                }
+                // Even when `PaintCache` fell back to a full rebuild (or `cache_synced` was
+                // cleared), compare and splice directly against the borrowed `entries` slice so
+                // settled and lightly-dirty frames never clone all ~4,000 `ExtractedQuad`s.
+                if meta_eq {
+                    let min_len = prev.extracted.len().min(entries.len());
+                    let common_prefix = prev.extracted[..min_len]
+                        .iter()
+                        .zip(&entries[..min_len])
+                        .position(|(a, b)| a != b)
+                        .unwrap_or(min_len);
+                    if prev.extracted.len() == entries.len() && common_prefix == entries.len() {
+                        prev.cache_synced = true;
+                        return CacheStep::Settled(entries.len());
+                    }
+                    const SPLICE_MAX: usize = 64;
+                    if !ui_diff_enabled()
+                        && !gate_log_enabled()
+                        && prev.spans.len() == prev.extracted.len()
+                        && prev.spans.last().copied().unwrap_or(0) as usize == quads.quads.len()
+                    {
+                        let identity = align_entries_from(
+                            &prev.extracted,
+                            entries,
+                            common_prefix,
+                            &mut prev.align_source,
+                            &mut prev.align_kept,
+                            &mut prev.align_dropped,
+                            &mut prev.align_changed,
+                        );
+                        if prev.align_changed.len() + prev.align_dropped.len() <= SPLICE_MAX
+                            && !(prev.align_changed.is_empty() && prev.align_dropped.is_empty())
+                            && prev
+                                .align_changed
+                                .iter()
+                                .map(|&j| &entries[j])
+                                .chain(prev.align_dropped.iter().map(|&i| &prev.extracted[i]))
+                                .all(splice_simple)
+                        {
+                            prev.splice_scratch.clear();
+                            prev.splice_ranges.clear();
+                            let mut scratch_links = Vec::new();
+                            let mut scratch_slot = None;
+                            for &j in &prev.align_changed {
+                                let at = prev.splice_scratch.len();
+                                convert_entry(
+                                    entries[j].clone(),
+                                    s,
+                                    w,
+                                    h,
+                                    dpi,
+                                    &mut assets,
+                                    &mut images,
+                                    &mut font_atlas,
+                                    &mut booths,
+                                    text_ui.as_ref(),
+                                    capture.is_some(),
+                                    &mut prev.splice_scratch,
+                                    &mut scratch_links,
+                                    &mut scratch_slot,
+                                    movies,
+                                );
+                                prev.splice_ranges.push(at..prev.splice_scratch.len());
+                            }
+                            if scratch_links.is_empty() && scratch_slot.is_none() {
+                                let counts_stable = identity
+                                    && prev
+                                        .align_changed
+                                        .iter()
+                                        .zip(&prev.splice_ranges)
+                                        .all(|(&j, r)| {
+                                            let (a, b) = span_bounds(&prev.spans, j);
+                                            b - a == r.len()
+                                        });
+                                let mut dirtied = false;
+                                if counts_stable {
+                                    for (&j, r) in
+                                        prev.align_changed.iter().zip(&prev.splice_ranges)
+                                    {
+                                        let (a, b) = span_bounds(&prev.spans, j);
+                                        if quads.quads[a..b] != prev.splice_scratch[r.clone()] {
+                                            quads.quads[a..b]
+                                                .clone_from_slice(&prev.splice_scratch[r.clone()]);
+                                            dirtied = true;
+                                        }
+                                    }
+                                } else {
+                                    let mut old = std::mem::take(&mut prev.held);
+                                    std::mem::swap(&mut old, &mut quads.quads);
+                                    quads.quads.clear();
+                                    quads
+                                        .quads
+                                        .reserve(old.len() + prev.splice_scratch.len());
+                                    let mut new_spans = std::mem::take(&mut prev.spans_scratch);
+                                    new_spans.clear();
+                                    new_spans.reserve(
+                                        entries.len().saturating_sub(new_spans.capacity()),
+                                    );
+                                    {
+                                        let mut src = old.drain(..);
+                                        let mut cursor = 0usize;
+                                        let mut ci = 0usize;
+                                        for src_idx in &prev.align_source {
+                                            match src_idx {
+                                                Some(i) => {
+                                                    let (a, b) = span_bounds(&prev.spans, *i);
+                                                    if a > cursor {
+                                                        src.by_ref().nth(a - cursor - 1);
+                                                    }
+                                                    quads.quads.extend(src.by_ref().take(b - a));
+                                                    cursor = b;
+                                                }
+                                                None => {
+                                                    quads.quads.extend_from_slice(
+                                                        &prev.splice_scratch
+                                                            [prev.splice_ranges[ci].clone()],
+                                                    );
+                                                    ci += 1;
+                                                }
+                                            }
+                                            new_spans.push(quads.quads.len() as u32);
+                                        }
+                                    }
+                                    prev.held = old;
+                                    std::mem::swap(&mut prev.spans, &mut new_spans);
+                                    prev.spans_scratch = new_spans;
+                                    dirtied = true;
+                                }
+                                if identity {
+                                    for &j in &prev.align_changed {
+                                        prev.extracted[j].clone_from(&entries[j]);
+                                    }
+                                } else {
+                                    extracted.clear();
+                                    extracted
+                                        .reserve(entries.len().saturating_sub(extracted.capacity()));
+                                    let mut old_ex = std::mem::take(&mut prev.extracted);
+                                    let mut src = old_ex.drain(..);
+                                    let mut cursor = 0usize;
+                                    for (j, src_idx) in prev.align_source.iter().enumerate() {
+                                        match src_idx {
+                                            Some(i) => {
+                                                if *i > cursor {
+                                                    src.by_ref().nth(*i - cursor - 1);
+                                                }
+                                                if let Some(q) = src.next() {
+                                                    extracted.push(q);
+                                                }
+                                                cursor = *i + 1;
+                                            }
+                                            None => extracted.push(entries[j].clone()),
+                                        }
+                                    }
+                                    drop(src);
+                                    std::mem::swap(&mut prev.extracted, &mut extracted);
+                                    extracted = old_ex;
+                                }
+                                prev.cache_synced = true;
+                                return CacheStep::Spliced {
+                                    n_extracted: entries.len(),
+                                    dirtied,
+                                    n_spliced: prev.align_changed.len(),
+                                    n_dropped: prev.align_dropped.len(),
+                                };
+                            }
                         }
                     }
                 }
@@ -1013,6 +1182,7 @@ pub(super) fn paint_script(
                 n_extracted,
                 dirtied,
                 n_spliced,
+                n_dropped,
             } => {
                 prev.extracted_scratch = extracted;
                 if dirtied {
@@ -1054,7 +1224,7 @@ pub(super) fn paint_script(
                         derives: script.layout_derivations() - derives_before.unwrap_or(0),
                         skipped: false,
                         spliced: n_spliced,
-                        dropped: 0,
+                        dropped: n_dropped,
                     };
                 }
                 if printing {
@@ -1062,10 +1232,11 @@ pub(super) fn paint_script(
                     eprintln!(
                         "[ui-cost] tick={us_tick} resolve={us_resolve} measure={us_measure} \
                          exm={us_exm} exa={us_spl} diff=0 eq={n_extracted} quads={} \
-                         solves={solves} changed={} skip=0 spliced={} dropped=0",
+                         solves={solves} changed={} skip=0 spliced={} dropped={}",
                         quads.quads.len(),
                         u8::from(dirtied),
                         n_spliced,
+                        n_dropped,
                     );
                 }
                 return;

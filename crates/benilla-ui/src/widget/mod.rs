@@ -384,6 +384,10 @@ pub struct WidgetArena {
     paint_dirty_frames: Vec<FrameHandle>,
     /// Set when an untracked bulk mutation (`iter_frames_mut`) requires a full paint extract.
     paint_full_dirty: bool,
+    /// Subset of `draw_order_mutations` that can actually alter `paint_only` output: skips
+    /// visibility/strata/level churn on regionless, childless plain `Frame`s (e.g. `C_Timer`
+    /// driver frames) and strata/level writes on hidden frames.
+    paint_order_mutations: u64,
 }
 
 impl Default for WidgetArena {
@@ -438,6 +442,7 @@ impl WidgetArena {
             message_kinds: Vec::new(),
             paint_dirty_frames: Vec::new(),
             paint_full_dirty: true,
+            paint_order_mutations: 0,
         }
     }
 
@@ -485,6 +490,29 @@ impl WidgetArena {
     /// scroll `seen_size`) that cannot alter extracted paint quads.
     pub(crate) fn frame_mut_untracked(&mut self, h: FrameHandle) -> Option<&mut Frame> {
         self.frames.get_mut(h.index, h.generation)
+    }
+
+    /// Record a frame as paint-dirty after a confirmed paint-visible mutation through
+    /// [`Self::frame_mut_untracked`].
+    pub(crate) fn mark_paint_dirty(&mut self, h: FrameHandle) {
+        self.paint_dirty_frames.push(h);
+    }
+
+    /// Whether a frame can contribute anything to `paint_only` output (regions, children, or a
+    /// specialized widget kind). A plain empty `Frame` with no regions or children (such as a
+    /// `C_Timer` / event driver frame) emits no paint quad when `!has_movies`.
+    #[inline]
+    pub(crate) fn has_paint_effect(f: &Frame) -> bool {
+        !f.regions.is_empty() || !f.children.is_empty() || f.kind != FrameKind::Frame
+    }
+
+    /// How many times a paint-relevant draw-order property changed.
+    pub(crate) fn paint_order_mutations(&self) -> u64 {
+        self.paint_order_mutations
+    }
+
+    pub(crate) fn bump_paint_order(&mut self) {
+        self.paint_order_mutations = self.paint_order_mutations.wrapping_add(1);
     }
 
     /// Drain frames marked dirty since the last paint extract; returns whether a full extract is
@@ -539,6 +567,7 @@ impl WidgetArena {
         }
         r.draw_layer = layer;
         self.bump_draw_order();
+        self.bump_paint_order();
         true
     }
 
@@ -551,6 +580,7 @@ impl WidgetArena {
         if !r.detached {
             r.detached = true;
             self.bump_draw_order();
+            self.bump_paint_order();
         }
     }
 
@@ -586,12 +616,15 @@ impl WidgetArena {
             self.next_insertion = order.len() as u32;
             self.renumbers += 1;
             self.bump_draw_order();
+            self.bump_paint_order();
         }
         let seq = self.next_insertion;
         let stamp = self.next_kb_stamp;
         self.next_kb_stamp += 1;
         let mut linked = None;
-        if let Some(f) = self.frame_mut(h) {
+        let mut paint_effect = false;
+        if let Some(f) = self.frame_mut_untracked(h) {
+            paint_effect = Self::has_paint_effect(f);
             f.insertion_seq = seq;
             f.char_stamp = stamp;
             f.key_stamp = stamp;
@@ -604,6 +637,10 @@ impl WidgetArena {
             }
         }
         if let Some((strata, level)) = linked {
+            if paint_effect {
+                self.paint_dirty_frames.push(h);
+                self.bump_paint_order();
+            }
             self.link_bound(strata, level);
             self.bump_draw_order();
             self.bump_pick_order();
@@ -797,7 +834,7 @@ impl WidgetArena {
             self.tooltip_kinds.push(handle);
         }
         if let Some(p) = parent {
-            self.frame_mut(p)
+            self.frame_mut_untracked(p)
                 .expect("live parent")
                 .children
                 .push(handle);
@@ -819,6 +856,9 @@ impl WidgetArena {
             self.message_kinds.push(handle);
         }
         self.bump_draw_order();
+        if visible && kind != FrameKind::Frame {
+            self.bump_paint_order();
+        }
         self.bump_pick_order();
         handle
     }
@@ -849,6 +889,7 @@ impl WidgetArena {
         let Some(frame) = self.frame(h) else {
             return;
         };
+        let had_paint = frame.effective_visible && Self::has_paint_effect(frame);
         let children = frame.children.clone();
         let regions = frame.regions.clone();
         let parent = frame.parent;
@@ -879,6 +920,9 @@ impl WidgetArena {
         }
         self.frames.remove(h.index, h.generation);
         self.bump_draw_order();
+        if had_paint {
+            self.bump_paint_order();
+        }
         self.bump_pick_order();
     }
 
@@ -911,6 +955,7 @@ impl WidgetArena {
             .regions
             .push(handle);
         self.bump_draw_order();
+        self.bump_paint_order();
         Some(handle)
     }
 
@@ -931,6 +976,7 @@ impl WidgetArena {
             }
             self.frame_mut(owner)?.next_decl = next;
             self.bump_draw_order();
+            self.bump_paint_order();
         }
         let f = self.frame_mut(owner)?;
         let d = f.next_decl;
@@ -948,6 +994,7 @@ impl WidgetArena {
             if let Some(r) = self.region_mut(rh) {
                 r.decl_seq = d;
                 self.bump_draw_order();
+                self.bump_paint_order();
             }
         }
     }
@@ -970,6 +1017,7 @@ impl WidgetArena {
         let removed = self.regions.remove(h.index, h.generation).is_some();
         if removed {
             self.bump_draw_order();
+            self.bump_paint_order();
         }
         removed
     }
