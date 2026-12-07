@@ -210,11 +210,16 @@ fn follow_camera(
         Projection::Perspective(p) => p.far,
         _ => 3000.0,
     };
-    tf.translation = cam_gt.translation();
-    tf.rotation = Quat::IDENTITY;
-    tf.scale = Vec3::splat(far * 0.9);
-    // Propagation already ran this frame, so the direct global write is what renders.
-    *gt = GlobalTransform::from(*tf);
+    let next = Transform {
+        translation: cam_gt.translation(),
+        rotation: Quat::IDENTITY,
+        scale: Vec3::splat(far * 0.9),
+    };
+    if *tf != next {
+        *tf = next;
+        // Propagation already ran this frame, so the direct global write is what renders.
+        *gt = GlobalTransform::from(next);
+    }
 }
 
 /// Hide the dome for the debug toggle, under a WMO skybox (its MOSB model replaces the gradient)

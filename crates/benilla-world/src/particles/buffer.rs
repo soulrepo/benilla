@@ -245,6 +245,12 @@ impl EffectQuads {
         self.commit(start, EffectTopology::Quads, spec);
     }
 
+    /// Pre-reserve space for a frame's merged parallel worker batches.
+    pub(super) fn reserve_quad_batches(&mut self, verts: usize, draws: usize) {
+        self.verts.reserve(verts);
+        self.draws.reserve(draws);
+    }
+
     /// Append a worker-built batch of quad vertices and draw specs, rebasing each draw's vertex
     /// range onto this stream's tail.
     pub(super) fn extend_quad_batch(

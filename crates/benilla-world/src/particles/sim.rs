@@ -209,12 +209,12 @@ pub(crate) struct Owners<'w, 's> {
 }
 
 impl Owners<'_, '_> {
-    /// The owner's live world position and whether its transform changed this frame.
-    fn at_with_changed(&self, owner: Entity) -> Option<(Vec3, bool)> {
+    /// The owner's live world transform and whether it changed this frame.
+    fn gt_with_changed(&self, owner: Entity) -> Option<(GlobalTransform, bool)> {
         self.transforms
             .get(owner)
             .ok()
-            .map(|gt| (gt.translation(), gt.is_changed()))
+            .map(|gt| (*gt, gt.is_changed()))
     }
 
     /// Is the owner's model undrawn (last propagate's verdict) and did visibility change?
@@ -417,6 +417,7 @@ pub(crate) struct ParticleWorker {
     despawns: Vec<Entity>,
     hide_children: Vec<Entity>,
     water_cache: bevy::platform::collections::HashMap<(Entity, u32), bool>,
+    host_cache: bevy::platform::collections::HashMap<Entity, Option<(usize, f32)>>,
 }
 
 /// Shared read-only frame inputs for [`step_emitter`].
@@ -613,6 +614,7 @@ pub(super) fn simulate_particles(
         w.despawns.clear();
         w.hide_children.clear();
         w.water_cache.clear();
+        w.host_cache.clear();
     }
 
     if dump_frame.is_none() && !emit_dump {
@@ -633,6 +635,16 @@ pub(super) fn simulate_particles(
     }
 
     // Merge worker outputs back into the shared effect stream and apply deferred structural ops.
+    let (mut total_verts, mut total_draws) = (0usize, 0usize);
+    for w in workers.iter_mut() {
+        if !w.draws.is_empty() {
+            total_verts += w.verts.len();
+            total_draws += w.draws.len();
+        }
+    }
+    if total_draws > 0 {
+        quads.reserve_quad_batches(total_verts, total_draws);
+    }
     for w in workers.iter_mut() {
         if !w.draws.is_empty() {
             quads.extend_quad_batch(&w.verts, w.draws.drain(..));
@@ -702,6 +714,7 @@ fn step_emitter(
     // `[rec+0x68]`). Outside it pool and age freeze (`[obj+0x88]` accumulates nothing) and
     // resume with one frame's dt. The far-clip term is needed: our projection's far plane is
     // past `farclip`, and owners over `NEVER_FADE_RADIUS` never fade.
+    let mut prefetched_owner_gt: Option<Option<GlobalTransform>> = None;
     if let Some(f) = fade.as_ref() {
         let fade_changed = f.is_changed();
         if emitter.gate_evaluated && ctx.gate_inputs_still && !fade_changed {
@@ -751,7 +764,16 @@ fn step_emitter(
         // own camera), draining ones (a frozen pool never empties), a vanished owner (it
         // drains). The subject is the owner's live position.
         let subject = match emitter.owner {
-            Some(o) => ctx.owners.at_with_changed(o),
+            Some(o) => match ctx.owners.gt_with_changed(o) {
+                Some((gt, changed)) => {
+                    prefetched_owner_gt = Some(Some(gt));
+                    Some((gt.translation(), changed))
+                }
+                None => {
+                    prefetched_owner_gt = Some(None);
+                    None
+                }
+            },
             None => Some((emitter.anchor_pos, false)),
         };
         // And the owner's own draw verdict: an emitter is a world root, so a hide on its
@@ -846,18 +868,21 @@ fn step_emitter(
     let water_bound = *water_bound;
     *age += dt;
     let (clock_seq, elapsed_s) = match *host {
-        Some(h) => match ctx
-            .hosts
-            .get(h)
-            .ok()
-            .and_then(|(p, a)| crate::doodad_anim::playing_seq(p, a))
-        {
-            Some((s, t)) => {
-                *seq = Some(s);
-                (Some(s), t)
+        Some(h) => {
+            let live = *worker.host_cache.entry(h).or_insert_with(|| {
+                ctx.hosts
+                    .get(h)
+                    .ok()
+                    .and_then(|(p, a)| crate::doodad_anim::playing_seq(p, a))
+            });
+            match live {
+                Some((s, t)) => {
+                    *seq = Some(s);
+                    (Some(s), t)
+                }
+                None => (*seq, 0.0),
             }
-            None => (*seq, 0.0),
-        },
+        }
         None => (*seq, *age),
     };
     // The global-sequence cursor: the spawn age is `sceneNow − attach`.
@@ -869,9 +894,13 @@ fn step_emitter(
     //    `GlobalTransform::compute_transform()` decomposition until we know the emitter is
     //    actually active this frame.
     let owner_gt = if let Some(o) = *owner {
-        match ctx.owners.transforms.get(o) {
-            Ok(gt) => Some(*gt),
-            Err(_) => {
+        let fetched = match prefetched_owner_gt {
+            Some(gt) => gt,
+            None => ctx.owners.transforms.get(o).ok().map(|gt| *gt),
+        };
+        match fetched {
+            Some(gt) => Some(gt),
+            None => {
                 *owner = None;
                 match *on_owner_loss {
                     // The reference frees a model's emitters in its destructor: nothing drains.
@@ -997,17 +1026,19 @@ fn step_emitter(
         *inherit_vel = rot * *inherit_vel;
     }
     // Lazily decompose `placement_affine -> placement` only when a feature actually needs
-    // quaternion rotation/scale (ride fold, follow/inherit, births, xy_quad, geometry models,
-    // child emitters, or dump). Steady bone-mounted quad clouds skip `compute_transform()` entirely.
+    // quaternion rotation/scale (ride fold, follow/inherit, xy_quad, geometry models, child
+    // emitters, or dump). Normal quad births transform directly via `placement_affine`.
     let needs_emitter_world = def.follow_emitter()
         || def.inherits_emitter_motion()
         || (def.kill_outbound() && anchored)
         || dump.is_some();
     let needs_decomposed_now = ride.matrix().is_some()
-        || needs_emitter_world
+        || def.follow_emitter()
+        || def.inherits_emitter_motion()
         || def.xy_quad()
         || def.geometry_model.is_some()
-        || !children.is_empty();
+        || !children.is_empty()
+        || dump.is_some();
     if *placement_dirty && needs_decomposed_now {
         *placement = GlobalTransform::from(*placement_affine).compute_transform();
         *placement_dirty = false;
@@ -1025,7 +1056,7 @@ fn step_emitter(
         }
         None => *placement,
     };
-    let mut emit_place = if needs_decomposed_now {
+    let emit_place = if needs_decomposed_now {
         make_emit_place(ride, placement)
     } else {
         Transform::IDENTITY
@@ -1035,7 +1066,12 @@ fn step_emitter(
     //     (`rt+0x22c`, the translation row of `rt+0x1fc`), refreshed every frame (`rt+0x248`,
     //     `0x7b5265`). Skip the transform and length/sqrt when no feature consumes `emitter_world`.
     let emitter_world = if needs_emitter_world {
-        emit_place.transform_point(wow_to_bevy(def.position))
+        let local = wow_to_bevy(def.position);
+        if needs_decomposed_now {
+            emit_place.transform_point(local)
+        } else {
+            placement_affine.transform_point3(local)
+        }
     } else {
         Vec3::ZERO
     };
@@ -1156,13 +1192,6 @@ fn step_emitter(
     }
     let mut now_sampled: Option<benilla_formats::ParamsNow> = None;
     if *accumulator >= 1.0 && particles.len() < MAX_PARTICLES {
-        if !needs_decomposed_now {
-            if *placement_dirty {
-                *placement = GlobalTransform::from(*placement_affine).compute_transform();
-                *placement_dirty = false;
-            }
-            emit_place = make_emit_place(ride, placement);
-        }
         let now = now_sampled.get_or_insert_with(|| def.params.sample(clock_seq, elapsed_s, gseq_now));
         while *accumulator >= 1.0 && particles.len() < MAX_PARTICLES {
             *accumulator -= 1.0;
@@ -1173,10 +1202,18 @@ fn step_emitter(
             // (`0x7b8b0f` → `0x7bca80`, `0x7b8acf` → `0x7bcb40`); model mode stores it local and
             // the draw re-applies the matrix (`0x7b8aa5`, `0x7b3efb`).
             let (mut pos, vel) = if anchored {
-                (
-                    emit_place.transform_point(wow_to_bevy(base.to_array())),
-                    emit_place.rotation * (emit_place.scale * wow_to_bevy((dir * speed).to_array())),
-                )
+                if needs_decomposed_now {
+                    (
+                        emit_place.transform_point(wow_to_bevy(base.to_array())),
+                        emit_place.rotation
+                            * (emit_place.scale * wow_to_bevy((dir * speed).to_array())),
+                    )
+                } else {
+                    (
+                        placement_affine.transform_point3(wow_to_bevy(base.to_array())),
+                        placement_affine.transform_vector3(wow_to_bevy((dir * speed).to_array())),
+                    )
+                }
             } else {
                 (base, dir * speed)
             };

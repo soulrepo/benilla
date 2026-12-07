@@ -904,6 +904,39 @@ fn eval_clamp_job(
     }
 }
 
+#[derive(Default)]
+pub(crate) struct ClampScratch {
+    initialized: bool,
+    jobs: Vec<ClampJob>,
+    /// Units with an active `IdleFall`, active `path`, `swam`, or `flew` flag that must be
+    /// re-checked even if their `Transform` did not change this frame.
+    active: bevy::ecs::entity::EntityHashSet,
+    visited: bevy::ecs::entity::EntityHashSet,
+    extra: Vec<Entity>,
+}
+
+type ClampQuery<'w> = (
+    Entity,
+    &'w NetEntity,
+    Option<&'w Spline>,
+    &'w mut Transform,
+    Option<&'w mut GroundClamped>,
+    Has<CreatureSwimming>,
+    // HOVER and WATERWALKING both move the answer.
+    Option<&'w crate::net::UnitMoveModes>,
+    // [`ground_derived`]'s other Z authority, the controller.
+    Has<crate::net::Embodied>,
+    // The mover state a re-grounded unit's dead-reckoning goes on from.
+    Option<&'w mut crate::net::RemoteMotion>,
+    // A rider's pose is composed on its deck (`crate::transport::compose_riders`), so the
+    // clamp starts it no fall.
+    Has<crate::transport::TransportRider>,
+    // A create or movement block posed it this frame.
+    Has<FromBlock>,
+    // Outside the padded frustum or in a PVS-culled WMO room for >=0.5 s.
+    Has<benilla_world::rig_anim::AnimParked>,
+);
+
 /// The server-authored path's ground clamp.
 #[allow(clippy::type_complexity, clippy::too_many_arguments)] // one Bevy system's full input set
 pub(in crate::net) fn ground_clamp_creatures(
@@ -920,33 +953,32 @@ pub(in crate::net) fn ground_clamp_creatures(
     // A fall's landing raises the fall height `0x602d00` reads (`0x7c60c0`).
     mut landings: MessageWriter<crate::creature_anim::HardLanding>,
     mut commands: Commands,
-    mut jobs: Local<Vec<ClampJob>>,
-    mut q: Query<
-        (
-            Entity,
-            &NetEntity,
-            Option<&Spline>,
-            &mut Transform,
-            Option<&mut GroundClamped>,
-            Has<CreatureSwimming>,
-            // HOVER and WATERWALKING both move the answer.
-            Option<&crate::net::UnitMoveModes>,
-            // [`ground_derived`]'s other Z authority, the controller.
-            Has<crate::net::Embodied>,
-            // The mover state a re-grounded unit's dead-reckoning goes on from.
-            Option<&mut crate::net::RemoteMotion>,
-            // A rider's pose is composed on its deck (`crate::transport::compose_riders`), so the
-            // clamp starts it no fall.
-            Has<crate::transport::TransportRider>,
-            // A create or movement block posed it this frame.
-            Has<FromBlock>,
-            // Outside the padded frustum or in a PVS-culled WMO room for >=0.5 s.
-            Has<benilla_world::rig_anim::AnimParked>,
-        ),
-        // A mount is a model of its unit with no movement of its own (`0x607a00`), and its
-        // `Transform` is host-local: a world probe there would sink it under the rider.
-        Without<crate::entities::mount::MountBody>,
-    >,
+    mut scratch: Local<ClampScratch>,
+    mut q: ParamSet<(
+        Query<
+            ClampQuery<'static>,
+            // A mount is a model of its unit with no movement of its own (`0x607a00`), and its
+            // `Transform` is host-local: a world probe there would sink it under the rider.
+            Without<crate::entities::mount::MountBody>,
+        >,
+        Query<
+            ClampQuery<'static>,
+            (
+                Without<crate::entities::mount::MountBody>,
+                Or<(
+                    With<Spline>,
+                    With<FromBlock>,
+                    Without<GroundClamped>,
+                    Changed<Transform>,
+                    Changed<crate::net::UnitMoveModes>,
+                    Added<CreatureSwimming>,
+                )>,
+            ),
+        >,
+    )>,
+    mut removed_splines: RemovedComponents<Spline>,
+    mut removed_swim: RemovedComponents<CreatureSwimming>,
+    mut removed_parked: RemovedComponents<benilla_world::rig_anim::AnimParked>,
 ) {
     let cost = clamp_cost_enabled();
     let legacy = clamp_seat_disabled();
@@ -962,23 +994,31 @@ pub(in crate::net) fn ground_clamp_creatures(
     // What re-armed a cast: the unit's seat moved (`reseat`) or the colliders changed under it
     // (`armed`); a nonzero steady-state `armed` means the collider set is churning.
     let (mut reseat, mut armed) = (0u32, 0u32);
+    let ClampScratch {
+        initialized,
+        jobs,
+        active,
+        visited: seen,
+        extra,
+    } = &mut *scratch;
     jobs.clear();
+    let full_scan = !*initialized || epoch.is_changed() || legacy || cost;
+    *initialized = true;
 
-    for (
-        entity,
-        net,
-        spline,
-        mut t,
-        mut clamped,
-        swimming,
-        modes,
-        embodied,
-        mut motion,
-        rider,
-        from_block,
-        parked,
-    ) in &mut q
-    {
+    let mut visit_unit = |jobs: &mut Vec<ClampJob>,
+                          active: &mut bevy::ecs::entity::EntityHashSet,
+                          entity: Entity,
+                          net: &NetEntity,
+                          spline: Option<&Spline>,
+                          mut t: Mut<'_, Transform>,
+                          mut clamped: Option<Mut<'_, GroundClamped>>,
+                          swimming: bool,
+                          modes: Option<&crate::net::UnitMoveModes>,
+                          embodied: bool,
+                          mut motion: Option<Mut<'_, crate::net::RemoteMotion>>,
+                          rider: bool,
+                          from_block: bool,
+                          parked: bool| {
         visited += 1;
         // The block's fall start is the status's, taken at this visit or not at all: a mover the
         // block left moving, swimming or on a path starts none (`0x61943c`).
@@ -993,8 +1033,9 @@ pub(in crate::net) fn ground_clamp_creatures(
             embodied,
             self_moving,
         ) {
+            active.remove(&entity);
             skipped += 1;
-            continue; // somebody else owns this body's Z
+            return; // somebody else owns this body's Z
         }
         if spline.is_some_and(|s| !s.grounded) {
             // A flying path is authoritative on Z; its end starts a fall (`0x7c6c00`).
@@ -1010,6 +1051,7 @@ pub(in crate::net) fn ground_clamp_creatures(
                 swam: false,
                 flew: true,
             };
+            active.insert(entity);
             match clamped {
                 Some(mut c) => {
                     let cur = c.as_ref();
@@ -1032,11 +1074,11 @@ pub(in crate::net) fn ground_clamp_creatures(
                 }
             }
             skipped += 1;
-            continue;
+            return;
         }
         if spline.is_some_and(|s| s.deck.is_some()) {
             skipped += 1;
-            continue; // a deck path: no terrain under a deck, and the wire Z is deck-local
+            return; // a deck path: no terrain under a deck, and the wire Z is deck-local
         }
         if swimming {
             // The swim start lands a fall (`0x7c6e50` → `0x7c6290`); its end will start one.
@@ -1047,8 +1089,9 @@ pub(in crate::net) fn ground_clamp_creatures(
                 c.fall = None;
                 c.swam = true;
             }
+            active.insert(entity);
             skipped += 1;
-            continue; // in-liquid: the wire Z is the creature's swim depth
+            return; // in-liquid: the wire Z is the creature's swim depth
         }
         let xz = [t.translation.x, t.translation.z];
         // Fast path for settled idle creatures: skip `granted`/`move_word`/`water_walking` work
@@ -1062,8 +1105,9 @@ pub(in crate::net) fn ground_clamp_creatures(
                     && c.xz == xz
                     && c.y_written == t.translation.y
                 {
+                    active.remove(&entity);
                     held += 1;
-                    continue;
+                    return;
                 }
             }
         }
@@ -1074,8 +1118,9 @@ pub(in crate::net) fn ground_clamp_creatures(
             if let Some(c) = clamped.as_deref_mut().filter(|c| c.path.is_some()) {
                 c.path = None;
             }
+            active.remove(&entity);
             skipped += 1;
-            continue;
+            return;
         }
         // The granted modes change the ray's answer, so they join the cache gate below.
         let granted = modes.copied().unwrap_or_default();
@@ -1150,7 +1195,8 @@ pub(in crate::net) fn ground_clamp_creatures(
                         flew: false,
                     };
                 }
-                continue;
+                active.remove(&entity);
+                return;
             }
             if let Some(fall) = same_pose.and_then(|c| c.fall).filter(|_| !starts) {
                 let class = benilla_world::collision::WorldCollision::UNIT_MOVER_CLASS
@@ -1194,14 +1240,25 @@ pub(in crate::net) fn ground_clamp_creatures(
                     c.y_written = t.translation.y;
                     c.fall = fall;
                 }
-                continue;
+                if fall.is_some() {
+                    active.insert(entity);
+                } else {
+                    active.remove(&entity);
+                }
+                return;
             }
             if same_pose.is_some() && !starts {
+                active.remove(&entity);
                 held += 1;
-                continue; // not integrated: it stands
+                return; // not integrated: it stands
             }
             // Any other pose, the relay's among them, stands as sent.
             let starts = starts && !rider && move_word & FALL_REFUSED == 0;
+            if starts {
+                active.insert(entity);
+            } else {
+                active.remove(&entity);
+            }
             let state = GroundClamped {
                 xz,
                 seat_y: t.translation.y,
@@ -1238,7 +1295,7 @@ pub(in crate::net) fn ground_clamp_creatures(
                     commands.entity(entity).insert(state);
                 }
             }
-            continue;
+            return;
         }
         // The cast gate: same XZ, same collider epoch, same modes, and our own answer still the Y
         // standing here, so the ray cannot answer differently. A miss never caches.
@@ -1249,8 +1306,11 @@ pub(in crate::net) fn ground_clamp_creatures(
                 c.y_written == t.translation.y && c.epoch == epoch.get() && c.modes == granted
             };
             if c.hit && c.path == spline.map(|s| (s.id, s.start)) && c.xz == xz && same_question {
+                if c.path.is_some() {
+                    active.insert(entity);
+                }
                 held += 1;
-                continue;
+                return;
             }
             if cost && !legacy {
                 if c.xz == xz && c.seat_y == seat_y {
@@ -1288,6 +1348,98 @@ pub(in crate::net) fn ground_clamp_creatures(
             noflr: false,
             floor: None,
         });
+    };
+
+    if full_scan {
+        let _ = removed_splines.read().last();
+        let _ = removed_swim.read().last();
+        let _ = removed_parked.read().last();
+        active.clear();
+        for (
+            entity,
+            net,
+            spline,
+            t,
+            clamped,
+            swimming,
+            modes,
+            embodied,
+            motion,
+            rider,
+            from_block,
+            parked,
+        ) in q.p0().iter_mut()
+        {
+            visit_unit(
+                jobs, active, entity, net, spline, t, clamped, swimming, modes, embodied, motion,
+                rider, from_block, parked,
+            );
+        }
+    } else {
+        seen.clear();
+        for (
+            entity,
+            net,
+            spline,
+            t,
+            clamped,
+            swimming,
+            modes,
+            embodied,
+            motion,
+            rider,
+            from_block,
+            parked,
+        ) in q.p1().iter_mut()
+        {
+            seen.insert(entity);
+            visit_unit(
+                jobs, active, entity, net, spline, t, clamped, swimming, modes, embodied, motion,
+                rider, from_block, parked,
+            );
+        }
+        extra.clear();
+        for &e in active.iter() {
+            if !seen.contains(&e) {
+                extra.push(e);
+            }
+        }
+        for e in removed_splines
+            .read()
+            .chain(removed_swim.read())
+            .chain(removed_parked.read())
+        {
+            if seen.insert(e) && !active.contains(&e) {
+                extra.push(e);
+            }
+        }
+        if !extra.is_empty() {
+            let mut all = q.p0();
+            for &e in extra.iter() {
+                if let Ok((
+                    entity,
+                    net,
+                    spline,
+                    t,
+                    clamped,
+                    swimming,
+                    modes,
+                    embodied,
+                    motion,
+                    rider,
+                    from_block,
+                    parked,
+                )) = all.get_mut(e)
+                {
+                    visit_unit(
+                        jobs, active, entity, net, spline, t, clamped, swimming, modes, embodied,
+                        motion, rider, from_block, parked,
+                    );
+                } else {
+                    active.remove(&e);
+                }
+            }
+        }
     }
 
     // Evaluate all pending spline sweeps/rays; parallelize across worker threads when two or more
@@ -1315,11 +1467,19 @@ pub(in crate::net) fn ground_clamp_creatures(
     }
 
     let trace_clmp = benilla_assets::trace::enabled_for("clmp");
-    for job in jobs.iter() {
-        let Ok((_, _, _, mut t, mut clamped, _, _, _, mut motion, _, _, _)) = q.get_mut(job.entity)
-        else {
-            continue;
-        };
+    if !jobs.is_empty() {
+        let mut all = q.p0();
+        for job in jobs.iter() {
+            let Ok((_, _, _, mut t, mut clamped, _, _, _, mut motion, _, _, _)) =
+                all.get_mut(job.entity)
+            else {
+                continue;
+            };
+            if job.path.is_some() {
+                active.insert(job.entity);
+            } else {
+                active.remove(&job.entity);
+            }
         let (y, hit_ground) = (job.y, job.hit_ground);
         if let Some((pxz, py)) = job.continuing {
             if trace_clmp && clamp_trace_display().is_some_and(|d| job.display_id == Some(d)) {
@@ -1394,6 +1554,7 @@ pub(in crate::net) fn ground_clamp_creatures(
                 commands.entity(job.entity).insert(state);
             }
         }
+    }
     }
 
     if let Some(t0) = t0 {

@@ -7,7 +7,7 @@
 //! on landing (`0x602d00`, at `0x602dac` and `0x602dcb`), but columns 25 and 26 are empty in every
 //! `CreatureSoundData.dbc` row. None of the three is played here.
 
-use bevy::ecs::entity::EntityHashMap;
+use bevy::ecs::entity::{EntityHashMap, EntityHashSet};
 use bevy::prelude::*;
 
 use benilla_formats::CreatureVoiceCatalog;
@@ -347,22 +347,54 @@ fn pet_dismiss_sounds(
     }
 }
 
+#[derive(Default)]
+struct BodyLoopCache {
+    initialized: bool,
+    /// Units whose resolved display currently carries a nonzero `loop_sound` kit (typically 0–5
+    /// units like mechanostriders or elementals), polled every frame for range re-arming.
+    loopers: EntityHashSet,
+    /// The kit last armed per unit: a mount swap or death changes it, and the old loop must stop.
+    armed: EntityHashMap<u32>,
+    visited: EntityHashSet,
+    scratch: Vec<Entity>,
+}
+
 /// The body loop (column 23, an elemental's rumble, a shredder's engine) while alive, under the
 /// reference's `0x623800` gate: health > 0, `UNIT_DYNFLAG_DEAD` clear, the column nonzero, not
-/// already playing. Reconciled every frame, which also re-arms it after an out-of-range cull. It
-/// loops whatever the kit's `0x200` flag, which half the column's kits omit: `0x461d80` never
-/// reads the kit's flags.
+/// already playing. Reconciled every frame for units carrying a body-loop voice (which also
+/// re-arms it after an out-of-range cull), and reactively on display/mount/descriptor changes for
+/// all other units. It loops whatever the kit's `0x200` flag, which half the column's kits omit:
+/// `0x461d80` never reads the kit's flags.
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
 fn creature_body_loops(
-    units: Query<(
-        Entity,
-        &NetEntity,
-        &ObjectStore,
-        &Transform,
-        Option<&MountChild>,
+    mut units: ParamSet<(
+        Query<(
+            Entity,
+            &NetEntity,
+            &ObjectStore,
+            &Transform,
+            Option<&MountChild>,
+        )>,
+        Query<
+            (
+                Entity,
+                &NetEntity,
+                &ObjectStore,
+                &Transform,
+                Option<&MountChild>,
+            ),
+            Or<(
+                Added<NetEntity>,
+                Changed<NetEntity>,
+                Changed<ObjectStore>,
+                Changed<MountChild>,
+            )>,
+        >,
     )>,
+    mut unmounted: RemovedComponents<MountChild>,
     mounts: Query<&NetEntity, With<MountBody>>,
-    // The kit last armed per unit: a mount swap changes it, and the old loop must stop.
-    mut armed: Local<EntityHashMap<u32>>,
+    changed_mounts: Query<(), (With<MountBody>, Changed<NetEntity>)>,
+    mut cache: Local<BodyLoopCache>,
     voices: Option<Res<CreatureVoices>>,
     kits: Option<ResMut<SoundKits>>,
     assets: Option<Res<WorldAssets>>,
@@ -374,9 +406,26 @@ fn creature_body_loops(
         return;
     };
     let listener = listener.pos;
-    for (entity, net, store, transform, mount_child) in &units {
+    let BodyLoopCache {
+        initialized,
+        loopers,
+        armed,
+        visited,
+        scratch,
+    } = &mut *cache;
+    let full_scan = !*initialized || !changed_mounts.is_empty();
+    *initialized = true;
+
+    let mut process = |entity: Entity,
+                       net: &NetEntity,
+                       store: &ObjectStore,
+                       transform: &Transform,
+                       mount_child: Option<&MountChild>,
+                       loopers: &mut EntityHashSet,
+                       armed: &mut EntityHashMap<u32>,
+                       out: &mut SoundOutput| {
         if !matches!(net.kind, EntityKind::Unit | EntityKind::Player) {
-            continue;
+            return;
         }
         // The mount-preferred row (`0x60c480`: `+0xb44 ?: +0xb40`): a mechanostrider's engine.
         let display = mount_child
@@ -387,27 +436,32 @@ fn creature_body_loops(
             .and_then(|d| voices.0.for_display(d))
             .map(|v| v.loop_sound)
             .unwrap_or(0);
+        if kit != 0 {
+            loopers.insert(entity);
+        } else {
+            loopers.remove(&entity);
+        }
         // `0x623800`'s gate: raw health (`0x623817`), absent read as 0 so a unit awaiting its
         // snapshot stays silent, and `UNIT_DYNFLAG_DEAD` (`0x62381e`, re-evaluated at `0x60053c`).
         let alive = store.0.unit_health().unwrap_or(0) > 0 && !store.0.unit_reads_dead();
         let desired = if alive { kit } else { 0 };
         // Stop a superseded loop: death, or a mount swap that changed the row.
         if let Some(&prev) = armed.get(&entity) {
-            if prev != desired && source_kit_playing(&out, entity, prev) {
-                stop_source_kit(&mut out, entity, prev);
+            if prev != desired && source_kit_playing(out, entity, prev) {
+                stop_source_kit(out, entity, prev);
             }
         }
         if desired == 0 {
             armed.remove(&entity);
-            continue;
+            return;
         }
         armed.insert(entity, desired);
-        if !source_kit_playing(&out, entity, desired) {
+        if !source_kit_playing(out, entity, desired) {
             // Out of range this allocates nothing, and the next frame retries.
             if let Err(e) = play_kit_ext(
                 &mut kits,
                 &assets,
-                &mut out,
+                out,
                 &config,
                 listener,
                 KitRef::Id(desired),
@@ -420,6 +474,73 @@ fn creature_body_loops(
                 },
             ) {
                 warn!("body loop (kit {desired}): {e:#}");
+            }
+        }
+    };
+
+    if full_scan {
+        let _ = unmounted.read().last();
+        loopers.clear();
+        for (entity, net, store, transform, mount_child) in units.p0().iter() {
+            process(
+                entity,
+                net,
+                store,
+                transform,
+                mount_child,
+                loopers,
+                armed,
+                &mut out,
+            );
+        }
+    } else {
+        visited.clear();
+        for (entity, net, store, transform, mount_child) in units.p1().iter() {
+            visited.insert(entity);
+            process(
+                entity,
+                net,
+                store,
+                transform,
+                mount_child,
+                loopers,
+                armed,
+                &mut out,
+            );
+        }
+        scratch.clear();
+        for &e in loopers.iter() {
+            if !visited.contains(&e) {
+                scratch.push(e);
+            }
+        }
+        for e in unmounted.read() {
+            if visited.insert(e) && !loopers.contains(&e) {
+                scratch.push(e);
+            }
+        }
+        if !scratch.is_empty() {
+            let all = units.p0();
+            for &e in scratch.iter() {
+                if let Ok((entity, net, store, transform, mount_child)) = all.get(e) {
+                    process(
+                        entity,
+                        net,
+                        store,
+                        transform,
+                        mount_child,
+                        loopers,
+                        armed,
+                        &mut out,
+                    );
+                } else {
+                    loopers.remove(&e);
+                    if let Some(prev) = armed.remove(&e) {
+                        if source_kit_playing(&out, e, prev) {
+                            stop_source_kit(&mut out, e, prev);
+                        }
+                    }
+                }
             }
         }
     }

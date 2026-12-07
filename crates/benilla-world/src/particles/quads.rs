@@ -79,17 +79,33 @@ fn stored_to_world(frame: &DrawFrame, placement: &Transform, v: Vec3) -> Vec3 {
 
 /// The view-depth column of the particle matrix (`0xcf5b68`, the stored frame then minus the eye
 /// then the view, `0x7b3e41`-`0x7b3fc7`): `m02`, `m12`, `m22` and `m32`, a stored point's depth
-/// along the view's forward axis.
-fn depth_column(frame: &DrawFrame, placement: &Transform, cam: &CamBasis) -> [f32; 4] {
+/// along the view's forward axis, computed directly from the already-built `model_to_world` affine
+/// without decomposing a quaternion or evaluating `stored_to_world` four times.
+fn depth_column(
+    frame: &DrawFrame,
+    model_to_world: Option<&bevy::math::Affine3A>,
+    cam: &CamBasis,
+) -> [f32; 4] {
     let forward = cam.up.cross(cam.right);
-    let origin = stored_to_world(frame, placement, Vec3::ZERO);
-    let axis = |v: Vec3| (stored_to_world(frame, placement, v) - origin).dot(forward);
-    [
-        axis(Vec3::X),
-        axis(Vec3::Y),
-        axis(Vec3::Z),
-        (origin - cam.pos).dot(forward),
-    ]
+    if let Some(m) = model_to_world {
+        let origin = Vec3::from(m.translation);
+        [
+            Vec3::from(m.matrix3.x_axis).dot(forward),
+            Vec3::from(m.matrix3.y_axis).dot(forward),
+            Vec3::from(m.matrix3.z_axis).dot(forward),
+            (origin - cam.pos).dot(forward),
+        ]
+    } else if let Some(m) = frame.ride.matrix() {
+        let origin = Vec3::from(m.translation);
+        [
+            Vec3::from(m.matrix3.x_axis).dot(forward),
+            Vec3::from(m.matrix3.y_axis).dot(forward),
+            Vec3::from(m.matrix3.z_axis).dot(forward),
+            (origin - cam.pos).dot(forward),
+        ]
+    } else {
+        [forward.x, forward.y, forward.z, (-cam.pos).dot(forward)]
+    }
 }
 
 /// The twinklePercent draw gate; must match [`expand_quads`]'s `0x7b2adc` skip.
@@ -248,6 +264,58 @@ pub(super) fn expand_quads(
     let needs_twinkle_scale = (def.twinkle_max - def.twinkle_min).abs() >= 1e-6;
     let twinkle_lut = (needs_twinkle_gate || needs_twinkle_scale).then(|| &*TWINKLE_LUT);
     let over_life = def.over_life.stepper(def.head_tail != 1, def.head_tail != 0);
+    // Fast path for the common case: unsorted, head-only, unspun, non-twinkling cloud with no
+    // ride-frame transform (campfires, torches, ambient smoke/fire/spell glows).
+    if def.head_tail == 0
+        && def.spin == 0.0
+        && twinkle_lut.is_none()
+        && !def.sorted()
+        && (model_to_world.is_some() || frame.ride.matrix().is_none())
+    {
+        let r_scaled = head_base_r * scale;
+        let u_scaled = head_base_u * scale;
+        let frame_alpha = frame.alpha;
+        for p in particles {
+            let u_age = (p.age / p.life).clamp(0.0, 1.0);
+            let ol = over_life.sample(u_age);
+            let mut rgba = ol.color;
+            rgba[3] *= frame_alpha;
+            let center = match model_to_world {
+                Some(m) => m.transform_point3(p.pos),
+                None => p.pos,
+            };
+            let r = r_scaled * ol.size;
+            let u = u_scaled * ol.size;
+            let ((u0, u1), (v0, v1)) = cell_uv(ol.head_cell);
+            let c0 = center - r - u;
+            let c1 = center + r - u;
+            let c2 = center + r + u;
+            let c3 = center - r + u;
+            out.extend_from_slice(&[
+                EffectVertex {
+                    pos: c0.to_array(),
+                    uv: [u0, v1],
+                    color: rgba,
+                },
+                EffectVertex {
+                    pos: c1.to_array(),
+                    uv: [u1, v1],
+                    color: rgba,
+                },
+                EffectVertex {
+                    pos: c2.to_array(),
+                    uv: [u1, v0],
+                    color: rgba,
+                },
+                EffectVertex {
+                    pos: c3.to_array(),
+                    uv: [u0, v0],
+                    color: rgba,
+                },
+            ]);
+        }
+        return;
+    }
     // A sorted emitter writes its particles back to front (`0x7b3a1b`), every other one in its
     // live-list order (`0x7b3bf2`); between clouds, each draw record's anchor sorts it.
     let mut emit_particle = |p: &Particle| {
@@ -376,7 +444,7 @@ pub(super) fn expand_quads(
     };
     if def.sorted() {
         // `0x7b3a5b`: `((m22·z + m12·y) + m02·x) + m32` over the stored position, in that order.
-        let [m02, m12, m22, m32] = depth_column(frame, placement, cam);
+        let [m02, m12, m22, m32] = depth_column(frame, model_to_world.as_ref(), cam);
         DEPTH_SCRATCH.with(|cell| {
             let mut fallback = None;
             let mut guard = cell.try_borrow_mut().ok();

@@ -370,11 +370,16 @@ fn follow_camera(
             ),
             None => (Quat::IDENTITY, Vec3::ZERO),
         };
-        tf.translation = cam_gt.translation() + pivot - rot * pivot;
-        tf.rotation = rot;
-        tf.scale = Vec3::ONE;
-        // Propagation already ran this frame: the direct global write is what renders.
-        *gt = GlobalTransform::from(*tf);
+        let next = Transform {
+            translation: cam_gt.translation() + pivot - rot * pivot,
+            rotation: rot,
+            scale: Vec3::ONE,
+        };
+        if *tf != next {
+            *tf = next;
+            // Propagation already ran this frame: the direct global write is what renders.
+            *gt = GlobalTransform::from(next);
+        }
     }
 }
 
