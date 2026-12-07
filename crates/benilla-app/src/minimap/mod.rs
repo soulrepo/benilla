@@ -243,6 +243,10 @@ struct MinimapTileCache {
     /// The interior window and its flood as the last rebuild stored them; outdoors, none, as the
     /// indoor edge sets the dirty bit (`0x6d95ab`).
     interior_window: Option<InteriorWindow>,
+    /// Pre-filtered candidate `AreaPoi` rows for `poi_cache_map`, avoiding a full DBC scan every
+    /// frame.
+    poi_cache_map: Option<u32>,
+    poi_cache: Vec<benilla_formats::AreaPoi>,
 }
 
 /// Load the translate catalog and the minimap art once the patch chain is open.
@@ -672,9 +676,18 @@ fn emit_minimap(
         // The guard-directions marker and the corpse ride this pass as landmarks, as the reference
         // appends its static blip slots after the DBC scan, so they draw even without
         // `AreaPOI.dbc`. The icons need only their atlas (`0x4ed21f`).
-        blips::emit_landmarks(
+        if let Some(pois) = pois.as_ref() {
+            if cache.poi_cache_map != Some(map.0) {
+                cache.poi_cache = blips::continent_pois(&pois.0, map.0);
+                cache.poi_cache_map = Some(map.0);
+            }
+        } else if cache.poi_cache_map.is_some() {
+            cache.poi_cache.clear();
+            cache.poi_cache_map = None;
+        }
+        blips::emit_landmarks_slice(
             ctx,
-            pois.as_ref().map(|p| &p.0),
+            &cache.poi_cache,
             statics.quest.as_ref(),
             poi_marker.on_map(map.0),
             statics.corpse.as_ref(),
@@ -701,19 +714,20 @@ fn emit_minimap(
                 assets.forms.as_ref(),
                 icons,
                 player_indoors,
-                |feet| world.indoors_at(feet),
+                |entity, feet| world.unit_indoors(entity, feet),
                 &mut quads,
                 &mut hover,
             );
             blips::emit_quest_dots(
                 ctx,
                 quest.statuses(),
+                &guids,
                 &tracked,
                 self_guid,
                 icons,
                 player_indoors,
-                // A dot NPC's own containment, the faces-only down-ray the entity lights use.
-                |feet| world.indoors_at(feet),
+                // A dot NPC's own containment, reading its cached `UnitWmoRoom` in O(1).
+                |entity, feet| world.unit_indoors(entity, feet),
                 &mut quads,
                 &mut hover,
             );
@@ -744,7 +758,9 @@ fn feed_minimap_inside(
 ) {
     hosted_vm.run(|script| {
         let inside = minimap_interior(&player, &instances, &wmos, &world, &asset_server).is_some();
-        inside_res.0 = inside;
+        if inside_res.0 != inside {
+            inside_res.0 = inside;
+        }
         let Some(script) = script else { return };
         if *was_inside.get(script) != Some(inside) {
             script.set_minimap_inside(inside);
@@ -885,6 +901,7 @@ fn feed_minimap_arrows(
     mut statics: ResMut<MinimapStatics>,
     inside: Res<MinimapInside>,
     mut listed: Local<crate::ui_script::VmMemo<Option<Vec<blips::ArrowKey>>>>,
+    mut poi_cache: Local<(Option<u32>, Vec<benilla_formats::AreaPoi>)>,
 ) {
     let corpse_point = vm.own().corpse;
     vm.run(|script| {
@@ -913,10 +930,17 @@ fn feed_minimap_arrows(
         let wow = bevy_to_wow(player.pos);
         let (wx, wy) = (wow[0], wow[1]);
         let radius = script.minimap_radius_yd();
+        if let Some(pois) = pois.as_ref() {
+            if poi_cache.0 != Some(map.0) {
+                poi_cache.1 = blips::continent_pois(&pois.0, map.0);
+                poi_cache.0 = Some(map.0);
+            }
+        } else if poi_cache.0.is_some() {
+            poi_cache.1.clear();
+            poi_cache.0 = None;
+        }
         let sel = blips::select_landmarks(
-            pois.as_ref()
-                .into_iter()
-                .flat_map(|p| p.0.rows().map(|(_, poi)| poi)),
+            poi_cache.1.iter(),
             statics.quest.as_ref(),
             poi_marker.on_map(map.0),
             statics.corpse.as_ref(),

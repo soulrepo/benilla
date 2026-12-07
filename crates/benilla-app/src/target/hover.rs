@@ -2,8 +2,6 @@
 //! GameObject into [`super::HoveredObject`], as the reference's pick (`0x481190` → `0x7089c0`)
 //! finds them.
 
-use std::collections::HashSet;
-
 use benilla_assets::ModelAnimations;
 use benilla_protocol::EntityKind;
 use bevy::camera::primitives::Aabb;
@@ -57,7 +55,7 @@ impl OcclusionTrace<'_, '_> {
                 &|e| self.occluders.contains(e),
             )
             .map(|hit| hit.distance);
-        let nearest = match (collider, self.doodads.nearest(ray)) {
+        let nearest = match (collider, self.doodads.nearest_within(ray, collider)) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         };
@@ -83,6 +81,9 @@ fn cursor_ray(
 pub(super) fn update_pick_occlusion(
     camera: Query<(&Camera, &GlobalTransform), With<WorldCamera>>,
     window: Query<&Window, With<PrimaryWindow>>,
+    rig: Option<Res<CameraControl>>,
+    pointer_over_ui: Option<Res<PointerOverUi>>,
+    targeting: Option<Res<crate::spell::SpellTargeting>>,
     trace: OcclusionTrace,
     probe: Res<super::hover_probe::ProbeAim>,
     mut occlusion: ResMut<PickOcclusion>,
@@ -91,14 +92,38 @@ pub(super) fn update_pick_occlusion(
     let Ok(window) = window.single() else {
         return;
     };
+    let probe_aim = probe.now();
+    if probe_aim.is_none() {
+        if rig.as_deref().is_some_and(CameraControl::is_looking) {
+            return;
+        }
+        let ground_reticle = targeting
+            .as_deref()
+            .is_some_and(|t| t.wants(crate::spell::targeting::TargetingWants::Location));
+        if pointer_over_ui.as_deref().is_some_and(|p| p.0) && !ground_reticle {
+            return;
+        }
+    }
     // A cursorless window traces from the hover probe's aim, as the picks do.
-    let Some(cursor) = window.cursor_position().or_else(|| probe.now()) else {
+    let Some(cursor) = window.cursor_position().or(probe_aim) else {
         return;
     };
     let Some(ray) = cursor_ray(&camera, cursor) else {
         return;
     };
     *occlusion = trace.trace(ray);
+}
+
+/// Fast maximum column norm of `gt`'s linear 3×3 matrix (equals `gt.scale().max_element()` for
+/// every rigid rotation × scale transform without a full polar/quaternion decomposition).
+#[inline]
+fn max_axis_scale(gt: &GlobalTransform) -> f32 {
+    let m = gt.affine().matrix3;
+    m.x_axis
+        .length_squared()
+        .max(m.y_axis.length_squared())
+        .max(m.z_axis.length_squared())
+        .sqrt()
 }
 
 /// The hover probe's aim for the frame, then the cursor ray's world trace from it, so the trace
@@ -245,7 +270,7 @@ type PickRoots<'w, 's> = Query<
     (
         Entity,
         Has<SelfPlayer>,
-        &'static GlobalTransform,
+        Option<&'static GlobalTransform>,
         &'static NetEntity,
         Option<&'static ModelAnimations>,
         Option<&'static AnimDriver>,
@@ -258,6 +283,18 @@ type PickRoots<'w, 's> = Query<
     With<Guid>,
 >;
 
+/// Mount bounds read during the broad phase for mounted units.
+type MountBounds<'w, 's> = Query<
+    'w,
+    's,
+    (
+        &'static GlobalTransform,
+        Option<&'static ModelAnimations>,
+        Option<&'static AnimDriver>,
+    ),
+    With<crate::entities::mount::MountBody>,
+>;
+
 /// The unit pick's inputs, as one [`SystemParam`] the hover and the press share.
 #[derive(bevy::ecs::system::SystemParam)]
 pub(super) struct UnitPicker<'w, 's> {
@@ -266,6 +303,7 @@ pub(super) struct UnitPicker<'w, 's> {
     // Our own body joins the pick only while a targeting word takes it (`0x6e61a0`).
     target_state: TargetHoverState<'w, 's>,
     roots: PickRoots<'w, 's>,
+    mount_bounds: MountBounds<'w, 's>,
     // The part children of every pick model root: body, worn items and mount.
     child_sets: Query<'w, 's, &'static Children>,
     parts: PosedParts<'w, 's>,
@@ -275,7 +313,6 @@ pub(super) struct UnitPicker<'w, 's> {
         'w,
         's,
         (
-            &'static ChildOf,
             &'static Aabb,
             &'static GlobalTransform,
             Option<&'static InheritedVisibility>,
@@ -286,8 +323,9 @@ pub(super) struct UnitPicker<'w, 's> {
     units: Query<'w, 's, (&'static Guid, &'static NetEntity)>,
 }
 
-/// A pick candidate: the unit, its pass-2 priority, its parts' mesh ids and its posed palette.
-type Candidate = (Entity, u8, Vec<AssetId<Mesh>>, Vec<Mat4>);
+/// A pick candidate: `(unit, pass-2 priority, approximate ray distance, part mesh ids, rig slot,
+/// rig bone count)`.
+type Candidate = (Entity, u8, f32, Vec<AssetId<Mesh>>, u16, usize);
 
 impl UnitPicker<'_, '_> {
     /// A plate's unit as the pick: the plate's enter publishes it ungraded (`0x7cb850`), with no
@@ -322,6 +360,7 @@ impl UnitPicker<'_, '_> {
             pose,
             target_state,
             roots,
+            mount_bounds,
             child_sets,
             parts,
             meshes,
@@ -330,53 +369,78 @@ impl UnitPicker<'_, '_> {
 
         // ── Broad phase, then pass 1 and pass 2 ──
         let mut candidates: Vec<Candidate> = Vec::new();
-        // Units with skinned parts: out of the box fallback even when the broad phase rejects them.
-        let mut faithful: HashSet<Entity> = HashSet::new();
+        // Candidate units with no skinned parts: tested by the AABB box fallback below without
+        // scanning every skinned unit's `CreaturePickPart` children.
+        let mut skinless: Vec<Entity> = Vec::new();
         for (entity, is_self, gt, net, anims, drv, store, children, mount_child, drawn, held) in
             roots.iter()
         {
+            // Not drawn, not clickable. Checked before `is_candidate` / `skinless` / broad phase
+            // so an undrawn unit is excluded cheaply everywhere.
+            if !drawn.is_none_or(|v| v.get()) {
+                continue;
+            }
             // Units, players and corpses: the reference picks every CGObject in one trace and
             // switches on type at the end, below.
             if !target_state.is_candidate(entity, net.kind, is_self, store) {
                 continue;
             }
-            // Not drawn, not clickable. Checked before `faithful.insert`, so an undrawn unit is out
-            // by this rule, not by its exclusion from the box fallback.
-            if !drawn.is_none_or(|v| v.get()) {
-                continue;
-            }
             let Some(children) = children else { continue };
-            let worn = held.map_or(&[][..], |h| h.spawned_slots().as_slice());
-            // Membership in `faithful` is decided before the broad phase rejects; the parts are
-            // collected below, for the survivors only.
-            if !children.iter().any(|c| parts.contains(c)) && worn.iter().all(Option::is_none) {
-                continue; // static/cube unit → the AABB fallback below
-            }
-            faithful.insert(entity);
-            // Broad phase: the playing sequence's bounds sphere, scaled by `OBJECT_FIELD_SCALE_X`.
-            // An unauthored radius passes (the reference uses the header sphere), as does a mounted
-            // unit (the reference sizes it from the mount's box).
+            // Broad phase first when a sequence bounds sphere is authored: rejects ~95%+ of
+            // off-ray units before scanning `children` or looking up rig slots.
             let clip = match (anims, drv) {
                 (Some(a), Some(d)) => d.active_anim().and_then(|id| a.find(id)),
                 _ => None,
             };
-            if let Some(c) = clip.filter(|c| c.bounds_radius > 0.0 && mount_child.is_none()) {
+            let mut approx_t = 0.0f32;
+            if let Some(mc) = mount_child {
+                if let Ok((m_gt, m_anims, m_drv)) = mount_bounds.get(mc.0) {
+                    let m_clip = match (m_anims, m_drv) {
+                        (Some(a), Some(d)) => d.active_anim().and_then(|id| a.find(id)),
+                        _ => None,
+                    };
+                    if let Some(mc_clip) = m_clip.filter(|c| c.bounds_radius > 0.0) {
+                        let m_centre = m_gt.transform_point(mc_clip.bounds_center);
+                        let rider_r = match (gt, clip) {
+                            (Some(gt), Some(c)) if c.bounds_radius > 0.0 => {
+                                c.bounds_radius * max_axis_scale(gt)
+                            }
+                            _ => 2.5,
+                        };
+                        let radius =
+                            mc_clip.bounds_radius * max_axis_scale(m_gt) + rider_r + 2.5;
+                        let along = (m_centre - origin).dot(dir).max(0.0);
+                        if (m_centre - origin - dir * along).length_squared() > radius * radius {
+                            continue;
+                        }
+                        approx_t = (along - radius).max(0.0);
+                    }
+                }
+            } else if let (Some(gt), Some(c)) = (gt, clip.filter(|c| c.bounds_radius > 0.0)) {
                 let centre = gt.transform_point(c.bounds_center);
-                let radius = c.bounds_radius * gt.scale().max_element();
+                let radius = c.bounds_radius * max_axis_scale(gt);
                 // Reject when the ray's closest approach exceeds the radius; a centre behind the
                 // origin clamps to t = 0, so a unit we stand inside stays clickable.
                 let along = (centre - origin).dot(dir).max(0.0);
                 if (centre - origin - dir * along).length_squared() > radius * radius {
                     continue;
                 }
+                approx_t = (along - radius).max(0.0);
             }
-            // The skinning matrices of one skeleton's parts, as of last frame's propagated pose.
-            let palette_of =
-                |sk: &[(&Mesh3d, &benilla_world::rig_palette::RigPart)]| -> Option<Vec<Mat4>> {
-                    sk.first().and_then(|(_, part)| {
-                        let rig = pose.rigs.get(part.0).ok()?;
-                        pose.palettes.world_palette(rig.slot, rig.bones() as usize)
-                    })
+            let worn = held.map_or(&[][..], |h| h.spawned_slots().as_slice());
+            if !children.iter().any(|c| parts.contains(c)) && worn.iter().all(Option::is_none) {
+                skinless.push(entity);
+                continue; // static/cube unit → the AABB fallback below
+            }
+            // The rig slot of one skeleton's parts, read directly from `RigPalettes` without
+            // allocating or transposing a `Vec<Mat4>`.
+            let rig_of =
+                |sk: &[(&Mesh3d, &benilla_world::rig_palette::RigPart)]| -> Option<(u16, usize)> {
+                    let (_, part) = sk.first()?;
+                    let rig = pose.rigs.get(part.0).ok()?;
+                    let bones = rig.bones() as usize;
+                    pose.palettes.slot_rows(rig.slot, bones)?;
+                    Some((rig.slot, bones))
                 };
             // The pass-2 ladder (`0x480c90`): alive 3, dead 2, a corpse 2 when
             // `CORPSE_DYNFLAG_LOOTABLE`, else 0 (`0x480cec`). A corpse has no UNIT block, so its
@@ -395,24 +459,48 @@ impl UnitPicker<'_, '_> {
                     continue;
                 };
                 let sk = posed_parts(kids, parts, is_self);
-                let Some(palette) = palette_of(&sk) else {
+                let Some((slot, bones)) = rig_of(&sk) else {
                     continue;
                 };
                 candidates.push((
                     entity,
                     priority,
+                    approx_t,
                     sk.iter().map(|(m, _)| m.id()).collect(),
-                    palette,
+                    slot,
+                    bones,
                 ));
             }
         }
 
+        // Front-to-back order lets earlier hits tighten `max_t` and AABB-prune farther candidates.
+        if candidates.len() > 1 {
+            candidates.sort_unstable_by(|a, b| a.2.total_cmp(&b.2));
+        }
+
         // Pass 1: the exact posed mesh, nearest wins, unbounded as in the reference; occlusion is
         // one compare on the result, below.
+        let mut scratch: Vec<Vec3> = Vec::new();
         let mut best: Option<(f32, Entity)> = None;
-        for (entity, _, mesh_ids, palette) in &candidates {
+        for (entity, _, approx_t, mesh_ids, slot, bones) in &candidates {
+            let max_t = best.map_or(f32::INFINITY, |(bt, _)| bt);
+            if *approx_t >= max_t {
+                break;
+            }
             for id in mesh_ids {
-                let Some(t) = ray_posed_mesh(mesh_assets, *id, palette, origin, dir, false) else {
+                let cur_max = best.map_or(f32::INFINITY, |(bt, _)| bt);
+                let Some(t) = ray_posed_mesh(
+                    mesh_assets,
+                    *id,
+                    &pose.palettes,
+                    *slot,
+                    *bones,
+                    origin,
+                    dir,
+                    false,
+                    cur_max,
+                    &mut scratch,
+                ) else {
                     continue;
                 };
                 if best.is_none_or(|(bt, _)| t < bt) {
@@ -423,30 +511,24 @@ impl UnitPicker<'_, '_> {
 
         // ── The box fallback, for skinless units only ──
         // The nearest part per parent is the union's hit; `dir` is normalized, so `t` is a world
-        // distance like the hits above.
-        for (child_of, aabb, gt, drawn) in meshes.iter() {
-            // Not drawn, not clickable: a part inherits its root's visibility.
-            if !drawn.is_none_or(|v| v.get()) {
-                continue;
-            }
-            let parent = child_of.parent();
-            if faithful.contains(&parent) {
-                continue; // posed-mesh-tested above
-            }
-            // The same candidates as the posed pick. A bone pile lands here: its corpse model has
-            // no skeleton, so only this box test can pick it.
-            let Ok((_, parent_net)) = units.get(parent) else {
+        // distance like the hits above. A bone pile lands here: its corpse model has no skeleton,
+        // so only this box test can pick it.
+        for &parent in &skinless {
+            let Ok(kids) = child_sets.get(parent) else {
                 continue;
             };
-            let root = roots.get(parent).ok();
-            let is_self = root.as_ref().is_some_and(|root| root.1);
-            let store = root.and_then(|root| root.6);
-            if !target_state.is_candidate(parent, parent_net.kind, is_self, store) {
-                continue;
-            }
-            if let Some(t) = ray_mesh_bounds(origin, dir, aabb, gt) {
-                if best.is_none_or(|(bt, _)| t < bt) {
-                    best = Some((t, parent));
+            for child in kids.iter() {
+                let Ok((aabb, gt, drawn)) = meshes.get(child) else {
+                    continue;
+                };
+                // Not drawn, not clickable: a part inherits its root's visibility.
+                if !drawn.is_none_or(|v| v.get()) {
+                    continue;
+                }
+                if let Some(t) = ray_mesh_bounds(origin, dir, aabb, gt) {
+                    if best.is_none_or(|(bt, _)| t < bt) {
+                        best = Some((t, parent));
+                    }
                 }
             }
         }
@@ -454,17 +536,38 @@ impl UnitPicker<'_, '_> {
         // Pass 2, when nothing hit exactly: the halo, won by the priority ladder, not distance.
         if best.is_none() {
             let mut best2: Option<(f32, u32, Entity)> = None;
-            for (entity, priority, mesh_ids, palette) in &candidates {
-                let hit = mesh_ids
-                    .iter()
-                    .filter_map(|id| ray_posed_mesh(mesh_assets, *id, palette, origin, dir, true))
-                    .min_by(f32::total_cmp);
-                let Some(t) = hit else { continue };
+            for (entity, priority, _, mesh_ids, slot, bones) in &candidates {
                 let prio = if *sticky == Some(*entity) {
                     u32::MAX // the sticky cache outranks everything
                 } else {
                     *priority as u32
                 };
+                // Skip candidates that cannot beat the current winner's priority.
+                if best2.is_some_and(|(_, bp, _)| prio < bp) {
+                    continue;
+                }
+                let mut cand_max = best2
+                    .filter(|&(_, bp, _)| prio == bp)
+                    .map_or(f32::INFINITY, |(bt, _, _)| bt);
+                let mut hit: Option<f32> = None;
+                for id in mesh_ids {
+                    if let Some(t) = ray_posed_mesh(
+                        mesh_assets,
+                        *id,
+                        &pose.palettes,
+                        *slot,
+                        *bones,
+                        origin,
+                        dir,
+                        true,
+                        cand_max,
+                        &mut scratch,
+                    ) {
+                        cand_max = t;
+                        hit = Some(t);
+                    }
+                }
+                let Some(t) = hit else { continue };
                 let wins = best2.is_none_or(|(bt, bp, _)| prio > bp || (prio == bp && t < bt));
                 if wins {
                     best2 = Some((t, prio, *entity));
@@ -524,7 +627,7 @@ pub(super) fn update_hover(
     picker: UnitPicker,
     mut sticky: ResMut<StickyPicks>,
 ) {
-    *hovered = Hovered {
+    let empty = Hovered {
         distance: f32::MAX,
         ..Hovered::default()
     };
@@ -533,21 +636,26 @@ pub(super) fn update_hover(
     // with no world pick behind it. Freelook wins, as the plates hand the mouse back (`0x60f830`).
     if !rig.is_looking() {
         if let Some(entity) = plate_hover.0 {
-            *hovered = picker.plate(entity, &mut sticky.unit);
+            let next = picker.plate(entity, &mut sticky.unit);
+            hovered.set_if_neq(next);
             return;
         }
     }
     if rig.is_looking() || pointer_over_ui.0 {
         sticky.unit = None;
+        hovered.set_if_neq(empty);
         return;
     }
     let Some(cursor) = window.single().ok().and_then(Window::cursor_position) else {
+        hovered.set_if_neq(empty);
         return;
     };
     let Some(ray) = cursor_ray(&camera, cursor) else {
+        hovered.set_if_neq(empty);
         return;
     };
-    *hovered = picker.pick(ray, occlusion.distance, &mut sticky.unit);
+    let next = picker.pick(ray, occlusion.distance, &mut sticky.unit);
+    hovered.set_if_neq(next);
 }
 
 /// The hover grader's `IsSelectable` test, run outside targeting only: `0x4828d0` calls vtable

@@ -73,6 +73,10 @@ struct ShadowKey {
     alpha: f32,
     surfaces: usize,
     shown: bool,
+    /// Cached pre-scale clamped Stand bounds for `stand_mount` (or the owner itself when `None`),
+    /// avoiding per-frame `ModelAnimations::resolve(0)` + `find()` on moving units.
+    stand_box: Option<(Vec3, Vec3)>,
+    stand_mount: Option<Entity>,
 }
 
 /// The cached world-space triangles; empty when hidden.
@@ -235,8 +239,8 @@ fn update_shadows(
     unit_alpha: benilla_world::model_fade::UnitRenderAlpha,
     owners: Query<
         (
-            &Transform,
-            &ModelAnimations,
+            Ref<Transform>,
+            Ref<ModelAnimations>,
             Has<Embodied>,
             Option<&crate::entities::mount::MountChild>,
             // The exterior-scene election's verdict on the root, after propagation.
@@ -246,17 +250,22 @@ fn update_shadows(
     >,
     // Mounted, the shadow reads the mount's Stand box at the mount's scale; which box the
     // reference uses for a mounted unit is untraced.
-    mount_anims: Query<(&NetEntity, &ModelAnimations), With<crate::entities::mount::MountBody>>,
+    mount_anims: Query<
+        (Ref<NetEntity>, Ref<ModelAnimations>),
+        With<crate::entities::mount::MountBody>,
+    >,
     mut shadows: Query<(&BlobShadow, &mut ShadowKey, &mut ShadowVerts)>,
     // A once-a-second census of shadows and why the hidden ones hid, at
     // `RUST_LOG=benilla_app::blob_shadow=debug` (a `benilla::` filter matches nothing).
     mut census_at: Local<f32>,
 ) {
     let now = time.elapsed_secs();
-    let census = now >= *census_at;
+    let census =
+        bevy::log::tracing::enabled!(bevy::log::tracing::Level::DEBUG) && now >= *census_at;
     if census {
         *census_at = now + 1.0;
     }
+    let catalog_changed = catalog.as_ref().is_some_and(Res::is_changed);
     let (mut n_total, mut n_shown, mut n_no_owner, mut n_no_clip, mut n_degen, mut n_no_ground) =
         (0u32, 0u32, 0u32, 0u32, 0u32, 0u32);
     // Apart from `n_no_owner`: an undrawn body still has an owner.
@@ -277,29 +286,64 @@ fn update_shadows(
             continue;
         }
         // Until the mount's model lands, the rider's own box stands in.
-        let (anims, extra_scale) = match mount_child.and_then(|mc| mount_anims.get(mc.0).ok()) {
-            Some((mnet, manims)) => (manims, mnet.scale),
-            None => (anims, 1.0),
+        let mount_entry = mount_child
+            .map(|mc| mc.0)
+            .and_then(|me| mount_anims.get(me).ok().map(|pair| (me, pair)));
+        let active_mount = mount_entry.as_ref().map(|(me, _)| *me);
+        let source_changed = catalog_changed
+            || key.as_ref().stand_mount != active_mount
+            || match &mount_entry {
+                Some((_, (mnet, manims))) => mnet.is_changed() || manims.is_changed(),
+                None => anims.is_changed(),
+            };
+        // Fast path for already-shown stationary units (mounted or unmounted): skip clip lookup
+        // and AABB clamping when neither the transform, source animations, nor receiving surfaces
+        // changed.
+        if key.as_ref().shown
+            && key.as_ref().surfaces == surface_count
+            && !unit.is_changed()
+            && !source_changed
+        {
+            let alpha = unit_alpha.get(shadow.owner);
+            if alpha > 0.0 && (key.as_ref().alpha - alpha).abs() <= 1.0 / 255.0 {
+                n_shown += 1;
+                continue;
+            }
+        }
+        let extra_scale = match &mount_entry {
+            Some((_, (mnet, _))) => mnet.scale,
+            None => 1.0,
         };
-        // The box is `playableAnimationLookup[0]`'s sequence, Stand, fixed per model; `resolve(0)`
-        // walks the same table, so a Stand-less model gets the reference's substitute.
-        let stand = catalog.as_deref().map_or(0, |c| anims.resolve(0, &c.0).id);
-        let clip = anims.find(stand);
-        let Some(clip) = clip else {
-            hide(&mut key, &mut verts);
-            n_no_clip += 1;
-            continue;
+        // Reuse the cached pre-scale clamped Stand box when the source model animations did not
+        // change; otherwise resolve `playableAnimationLookup[0]` (Stand, fixed per model).
+        let base_box = if !source_changed {
+            key.as_ref().stand_box
+        } else {
+            None
         };
-        // Clamp into ±5 pre-scale, then scale.
+        let (base_min, base_max) = if let Some(b) = base_box {
+            b
+        } else {
+            let src_anims = match &mount_entry {
+                Some((_, (_, manims))) => &**manims,
+                None => &*anims,
+            };
+            let stand = catalog.as_deref().map_or(0, |c| src_anims.resolve(0, &c.0).id);
+            let Some(clip) = src_anims.find(stand) else {
+                hide(&mut key, &mut verts);
+                n_no_clip += 1;
+                continue;
+            };
+            (
+                clip.bounds_min
+                    .clamp(Vec3::splat(-BOX_CLAMP), Vec3::splat(BOX_CLAMP)),
+                clip.bounds_max
+                    .clamp(Vec3::splat(-BOX_CLAMP), Vec3::splat(BOX_CLAMP)),
+            )
+        };
         let s = (unit.scale.x * extra_scale).max(0.0);
-        let bmin = clip
-            .bounds_min
-            .clamp(Vec3::splat(-BOX_CLAMP), Vec3::splat(BOX_CLAMP))
-            * s;
-        let bmax = clip
-            .bounds_max
-            .clamp(Vec3::splat(-BOX_CLAMP), Vec3::splat(BOX_CLAMP))
-            * s;
+        let bmin = base_min * s;
+        let bmax = base_max * s;
         if bmax.x - bmin.x <= DEGENERATE_EPS || bmax.z - bmin.z <= DEGENERATE_EPS {
             // The reference's degenerate-box no-op exit (`0x61e9c0`): no shadow.
             hide(&mut key, &mut verts);
@@ -321,8 +365,16 @@ fn update_shadows(
             alpha,
             surfaces: surface_count,
             shown: true,
+            stand_box: Some((base_min, base_max)),
+            stand_mount: active_mount,
         };
-        if key.shown && !key_changed(&key, &next) {
+        if key.as_ref().shown && !key_changed(key.as_ref(), &next) {
+            if key.as_ref().stand_box != next.stand_box
+                || key.as_ref().stand_mount != next.stand_mount
+            {
+                key.stand_box = next.stand_box;
+                key.stand_mount = next.stand_mount;
+            }
             n_shown += 1;
             continue;
         }
@@ -502,10 +554,15 @@ fn push_shadows(
     }
 }
 
-/// Clear the record so the next eligible frame rebuilds.
-fn hide(key: &mut ShadowKey, verts: &mut ShadowVerts) {
-    key.shown = false;
-    verts.0.clear();
+/// Clear the record so the next eligible frame rebuilds, avoiding redundant mutation marks when
+/// already hidden.
+fn hide(key: &mut Mut<'_, ShadowKey>, verts: &mut Mut<'_, ShadowVerts>) {
+    if key.as_ref().shown {
+        key.shown = false;
+    }
+    if !verts.as_ref().0.is_empty() {
+        verts.0.clear();
+    }
 }
 
 /// Whether an input moved beyond noise: a millimetre, ~0.05°, under one colour step.

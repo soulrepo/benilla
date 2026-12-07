@@ -28,7 +28,6 @@ bevy = { version = "0.18.1", default-features = false, features = [
     "ui_api",
     "ui_bevy_render",
     "scene",
-    "picking",
 ] }
 # For the `WOW_GPU_MS` meter's query set, which bevy 0.18 does not wrap; must match bevy's wgpu.
 wgpu = "27"

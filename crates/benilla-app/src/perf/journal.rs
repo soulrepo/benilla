@@ -44,12 +44,29 @@ pub(crate) fn on_cvar(
     }
 }
 
+/// Whether this run arms bevy's per-pass render diagnostics: the journal's `gpu_*` columns and
+/// Tracy's GPU zones come from them, and they are not free — every pass gets a timestamp pair
+/// written into its encoder, resolved and read back each frame, on a device that supports it.
+///
+/// So they are armed for a run that will read them, not for every player: `fpsJournal` as
+/// `config.toml` holds it at boot ([`crate::cvars::boot_cvar`]), the `WOW_FPS_JOURNAL` harness
+/// lever, or a `tracy` build, whose whole point is the zones. A player who turns the CVar on
+/// mid-session still gets every CPU column; the GPU split joins from the next launch, which
+/// [`journal_fps`] says in the log the once.
+fn gpu_spans_wanted() -> bool {
+    cfg!(feature = "tracy")
+        || std::env::var_os("WOW_FPS_JOURNAL").is_some_and(|v| !v.is_empty())
+        || crate::cvars::boot_cvar("fpsJournal").is_some_and(|v| v.trim().parse::<i64>() != Ok(0))
+}
+
 impl Plugin for FpsJournalPlugin {
     fn build(&self, app: &mut App) {
-        // Bevy's per-pass render diagnostics, the source of the GPU columns and of Tracy's GPU
-        // zones, registered in every build.
-        app.add_plugins(RenderDiagnosticsPlugin)
-            .init_resource::<FpsJournalSetting>()
+        if gpu_spans_wanted() {
+            // Bevy's per-pass render diagnostics, the source of the GPU columns and of Tracy's
+            // GPU zones.
+            app.add_plugins(RenderDiagnosticsPlugin);
+        }
+        app.init_resource::<FpsJournalSetting>()
             .insert_resource(FpsJournal {
                 env_path: std::env::var("WOW_FPS_JOURNAL")
                     .ok()
@@ -229,14 +246,19 @@ fn preamble(adapter: Option<&RenderAdapterInfo>, device: Option<&RenderDevice>) 
             )
         },
     );
+    // Both halves have to be true for a `gpu_*` column to hold anything: the device must be able
+    // to time a pass, and this run must have armed the spans ([`gpu_spans_wanted`]). "off" is the
+    // second one missing -- a journal switched on mid-session, whose GPU split joins next launch.
     let spans = device.map_or("?", |d| {
         let f = d.features();
-        if f.contains(
+        if !f.contains(
             wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES,
         ) {
+            "no"
+        } else if gpu_spans_wanted() {
             "yes"
         } else {
-            "no"
+            "off (set fpsJournal before launch for the per-pass split)"
         }
     });
     format!("# benilla fps journal | gpu {gpu} | backend {backend} | driver {driver} | gpu_spans {spans}\n")

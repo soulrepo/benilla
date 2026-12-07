@@ -261,6 +261,32 @@ impl WorldCollision<'_, '_> {
         one_sided::cast_ray(&self.ms, origin, dir, max_distance, &Self::body_filter())
     }
 
+    /// Whether [`ray_body`](Self::ray_body) would hit anything: the same answer as its
+    /// `is_some()`, without searching for the nearest hit. `$WOW_RAY_VERIFY=1` checks every call
+    /// against `ray_body` and logs a disagreement.
+    pub fn ray_body_blocked(&self, origin: Vec3, dir: Dir3, max_distance: f32) -> bool {
+        let blocked =
+            one_sided::cast_ray_blocked(&self.ms, origin, dir, max_distance, &Self::body_filter());
+        if ray_verify() {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static CALLS: AtomicU64 = AtomicU64::new(0);
+            static HITS: AtomicU64 = AtomicU64::new(0);
+            let calls = CALLS.fetch_add(1, Ordering::Relaxed) + 1;
+            let hits = HITS.fetch_add(u64::from(blocked), Ordering::Relaxed) + u64::from(blocked);
+            if calls.is_power_of_two() {
+                bevy::log::info!("ray verify: {calls} calls checked, {hits} blocked");
+            }
+            let full = self.ray_body(origin, dir, max_distance).is_some();
+            if full != blocked {
+                bevy::log::warn!(
+                    "ray verify: blocked={blocked} but ray_body={full} at {origin} dir {} max {max_distance}",
+                    *dir
+                );
+            }
+        }
+        blocked
+    }
+
     /// Move `shape` by `velocity` for `delta_time`, sliding along what it hits.
     pub fn slide_body(
         &self,
@@ -339,6 +365,11 @@ impl WorldCollision<'_, '_> {
             &self.mover_filter(),
             on_hit,
         )
+    }
+
+    /// The skin width used by [`slide_mover`](Self::slide_mover) under `MoveAndSlideConfig::default()`.
+    pub fn default_slide_skin_width(&self) -> f32 {
+        self.ms.length_unit.0 * MoveAndSlideConfig::default().skin_width
     }
 
     /// [`body_filter`](Self::body_filter) minus this frame's exclusions; no allocation when empty.
@@ -742,4 +773,10 @@ mod contact_pipeline {
             "the shape-cast lane must survive the broad phase being gone"
         );
     }
+}
+
+/// `$WOW_RAY_VERIFY=1`: [`WorldCollision::ray_body_blocked`] re-asks `ray_body` on every call.
+fn ray_verify() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("WOW_RAY_VERIFY").is_ok_and(|v| v == "1"))
 }

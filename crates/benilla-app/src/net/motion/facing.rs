@@ -53,6 +53,9 @@ pub(crate) struct DisplayFacing {
     wire: f32,
     /// A zero head means the next pump takes the ring-fill leg.
     hist: [f32; 4],
+    /// Cached `(goal, rotation)` once the box filter settled within `DEAD_BAND`, so standing
+    /// crowds skip `yaw_of`, `filter_step`, `Quat::from_rotation_y`, and `Mut` deref.
+    settled: Option<(f32, Quat)>,
 }
 
 impl DisplayFacing {
@@ -62,6 +65,7 @@ impl DisplayFacing {
         Self {
             wire,
             hist: [0.0; 4],
+            settled: None,
         }
     }
 }
@@ -73,7 +77,10 @@ pub(in crate::net) fn set_raw_facing(commands: &mut Commands, e: Entity, wire: f
     commands
         .entity(e)
         .entry::<DisplayFacing>()
-        .and_modify(move |mut d| d.wire = wire)
+        .and_modify(move |mut d| {
+            d.wire = wire;
+            d.settled = None;
+        })
         .or_insert(DisplayFacing::seeded(wire));
 }
 
@@ -105,7 +112,7 @@ pub(crate) struct FacingStep(pub(crate) f32);
 
 /// Which goal-chain row won, for the `face` trace.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum GoalSource {
+pub(crate) enum GoalSource {
     Raw,
     /// Row 7, the bearing to `UNIT_FIELD_TARGET`.
     Target,
@@ -245,6 +252,8 @@ pub(crate) fn drive_display_facing(
     >,
     // A unit that starts moving drops its state, so the next seed reads the pose it stops at.
     governed: Query<(Entity, Has<Spline>, Option<&RemoteMotion>), With<DisplayFacing>>,
+    mut goals: Local<Vec<(Entity, Option<f32>, GoalSource, Option<f32>)>>,
+    mut stepping: Local<bevy::ecs::entity::EntityHashSet>,
 ) {
     let self_pos = self_q
         .iter()
@@ -255,7 +264,7 @@ pub(crate) fn drive_display_facing(
 
     // Collect goals first, then apply, so no transform is borrowed mutably while another is read.
     // Each with its raw facing, the mover's (`0x600ce3`), when it has one.
-    let mut goals: Vec<(Entity, Option<f32>, GoalSource, Option<f32>)> = Vec::new();
+    goals.clear();
     for (e, net, store, motion) in &candidates {
         let raw = motion.map(|m| m.orientation);
         let fields = &store.0;
@@ -275,14 +284,13 @@ pub(crate) fn drive_display_facing(
             goals.push((e, None, GoalSource::Raw, raw));
             continue;
         }
-        let Ok(unit_t) = transforms.get(e) else {
-            continue;
-        };
-        let unit_pos = bevy_to_wow(unit_t.translation);
         // Row 7: a nonzero target is looked up (`0x600e18` → `0x600e4a` → `0x468460`), and one
         // that is not found leaves the raw facing (`0x600e62` je `0x600ea5`); only a zero target
-        // goes on to row 9.
+        // goes on to row 9. Only read `transforms.get(e)` when Row 7 or Row 9 actually needs it.
         if let Some(g) = fields.unit_target() {
+            let Ok(unit_t) = transforms.get(e) else {
+                continue;
+            };
             let found = index
                 .0
                 .get(&g)
@@ -292,40 +300,61 @@ pub(crate) fn drive_display_facing(
                 goals.push((e, None, GoalSource::Raw, raw));
                 continue;
             };
+            let unit_pos = bevy_to_wow(unit_t.translation);
             if let Some(goal) = bearing(unit_pos, at) {
                 goals.push((e, Some(goal), GoalSource::Target, raw));
                 continue;
             }
+            // Target coincided with unit: fall through to Row 9 with `unit_pos`.
+            let facing_me = (interact_npc == Some(e))
+                .then_some(self_pos)
+                .flatten()
+                .and_then(|p| bearing(unit_pos, p));
+            match facing_me {
+                Some(goal) => goals.push((e, Some(goal), GoalSource::Interact, raw)),
+                None => goals.push((e, None, GoalSource::Raw, raw)),
+            }
+            continue;
         }
         // Row 9: `InteractNpc` stands for the client's global `[0xb4e2d0]`, the open NPC window.
-        let facing_me = (interact_npc == Some(e))
-            .then_some(self_pos)
-            .flatten()
-            .and_then(|p| bearing(unit_pos, p));
-        match facing_me {
-            Some(goal) => goals.push((e, Some(goal), GoalSource::Interact, raw)),
-            None => goals.push((e, None, GoalSource::Raw, raw)),
+        if interact_npc == Some(e) {
+            let Ok(unit_t) = transforms.get(e) else {
+                continue;
+            };
+            let unit_pos = bevy_to_wow(unit_t.translation);
+            if let Some(goal) = self_pos.and_then(|p| bearing(unit_pos, p)) {
+                goals.push((e, Some(goal), GoalSource::Interact, raw));
+                continue;
+            }
         }
+        goals.push((e, None, GoalSource::Raw, raw));
     }
 
-    let mut stepping: bevy::ecs::entity::EntityHashSet = default();
-    for (e, goal, source, raw) in goals {
+    stepping.clear();
+    let trace_face_on = benilla_assets::trace::enabled_for("face");
+    for &(e, goal, source, raw) in goals.iter() {
         let Ok(mut tf) = transforms.get_mut(e) else {
             continue;
         };
-        let cur = yaw_of(tf.rotation).rem_euclid(std::f32::consts::TAU);
         let Ok(mut state) = facings.get_mut(e) else {
+            let cur = yaw_of(tf.rotation).rem_euclid(std::f32::consts::TAU);
             // First frame governed: a clean ring (`0x601020`), the raw facing the mover's, else
             // the facing the transform still holds.
             commands.entity(e).insert(DisplayFacing {
                 wire: raw.unwrap_or(cur),
                 hist: [0.0; 4],
+                settled: None,
             });
             continue;
         };
         // The raw facing is a goal, not a freeze: it swings an NPC back when its window closes,
         // and turns a standing unit to a relayed or placed facing.
-        let goal = goal.or(raw).unwrap_or(state.wire);
+        let goal = goal.or(raw).unwrap_or(state.as_ref().wire);
+        if !trace_face_on && state.as_ref().settled == Some((goal, tf.as_ref().rotation)) {
+            continue;
+        }
+        let cur = yaw_of(tf.rotation).rem_euclid(std::f32::consts::TAU);
+        let settled_now = (goal - cur).abs() <= DEAD_BAND;
         let new = filter_step(cur, goal, &mut state.hist);
         // Write only on change: a settled unit's `new` is bitwise the goal, so a standing crowd
         // stops tripping every downstream `Changed<Transform>` gate.
@@ -333,6 +362,7 @@ pub(crate) fn drive_display_facing(
         if tf.rotation != rot {
             tf.rotation = rot;
         }
+        state.settled = settled_now.then_some((goal, rot));
         // The latch tests the yaw this pump applied (`0x607ed0`'s `param_2`, the increment
         // written to `+0xc94`), not the gap left; folded because a pump may cross the wrap.
         let step = crate::creature_anim::wrap_pi(new - cur);

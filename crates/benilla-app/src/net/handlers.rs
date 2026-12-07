@@ -209,20 +209,18 @@ pub(crate) fn dispatch(world: &mut World, events: Vec<SessionEvent>) {
         return;
     }
     let handlers = world.remove_resource::<NetHandlers>().unwrap_or_default();
-    let ends = world
-        .get_resource::<PacketEnds>()
-        .cloned()
-        .unwrap_or_default();
+    let ends = world.remove_resource::<PacketEnds>();
+    let ends_slice = ends.as_ref().map_or(&[][..], |e| e.0.as_slice());
     if !crate::lanes::flush(world) {
         crate::lanes::span_starts(world);
     }
     crate::lanes::at_packets(|| {
         for ev in events {
             let last = ends_its_packet(&ev);
-            let at = (!ends.0.is_empty()).then(crate::lanes::stamp);
+            let at = (!ends_slice.is_empty()).then(crate::lanes::stamp);
             handlers.run(world, ev);
             if let Some(at) = at {
-                for end in &ends.0 {
+                for end in ends_slice {
                     end(world, at);
                 }
             }
@@ -231,6 +229,9 @@ pub(crate) fn dispatch(world: &mut World, events: Vec<SessionEvent>) {
             }
         }
     });
+    if let Some(ends) = ends {
+        world.insert_resource(ends);
+    }
     world.insert_resource(handlers);
 }
 

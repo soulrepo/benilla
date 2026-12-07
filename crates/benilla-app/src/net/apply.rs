@@ -22,12 +22,18 @@ mod world_enter_tests;
 pub(crate) fn apply_net_updates(world: &mut World) {
     let events: Vec<SessionEvent> = world.resource::<NetEvents>().0.try_iter().collect();
     let arrived = events.len();
+    if arrived == 0 && !world.get_resource::<InboundHold>().is_some_and(|h| h.holding) {
+        return;
+    }
     let mut hold = world.remove_resource::<InboundHold>().unwrap_or_default();
     let mut out = hold.release(world);
     for ev in events {
         hold.admit(ev, &mut out);
     }
     world.insert_resource(hold);
+    if out.is_empty() {
+        return;
+    }
     // `drn`: where the frame's packets land, against the input records' `prs` and `snd` lines;
     // then, behind what they sent, the flushes the dispatch fired, their lane firings and its time.
     let traced = !out.is_empty() && benilla_assets::trace::enabled_for("drn");

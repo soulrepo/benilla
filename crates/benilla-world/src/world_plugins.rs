@@ -19,11 +19,22 @@ impl PluginGroup for WorldPlugins {
             .add(MaterialPlugin::<TerrainMaterial>::default())
             .add(MaterialPlugin::<WowModelMaterial>::default())
             // Physics (avian3d): colliders, their BVH and the shape-casts of controller and picker.
-            .add_group(PhysicsPlugins::default())
+            // With all dynamics/solver/contact plugins disabled below, running on `PostUpdate`
+            // keeps `FixedMain` empty (avoiding 64 Hz fixed-schedule overhead) and delivers
+            // streamed colliders to the spatial trees on the same frame. `WOW_PHYS_HZ` restores
+            // the `FixedPostUpdate` schedule as a measurement lever.
+            .add_group(if std::env::var_os("WOW_PHYS_HZ").is_some() {
+                PhysicsPlugins::default()
+            } else {
+                PhysicsPlugins::new(PostUpdate)
+            })
             // No contact pipeline: nothing reads a contact (the player is a shape-cast controller,
             // units carry no colliders), and trimesh pairs against terrain tiles cost whole ticks.
             // The collider BVH the shape-casts ride is `ColliderTreePlugin`'s, kept.
             .disable::<BvhBroadPhasePlugin>()
+            // `SpatialQuery` reads `ColliderTrees` directly; nothing uses `RayCaster`/`ShapeCaster`
+            // components.
+            .disable::<SpatialQueryPlugin>()
             // No dynamics either: the world has no dynamic bodies, joints or force consumers, only
             // static colliders and kinematic transports that write `Position` directly, and no
             // `TransformInterpolation` user. Re-enable when a dynamic body enters the world.
@@ -150,15 +161,47 @@ impl Plugin for WorldFoundation {
             .init_resource::<crate::collision::ColliderEpoch>()
             .init_resource::<crate::collision::MoverTraceExclusions>()
             .add_systems(First, crate::collision::track_collider_removals);
-        // No pre-step transform propagation: movers write `Position`/`Rotation` directly, so a
-        // second whole-world sweep buys nothing; an opening door's hull reaches physics a frame
-        // late. `WOW_PHYS_PREPROP=1` restores avian's default.
+        // No pre-step transform propagation and reactive `GlobalTransform -> Position/Rotation`
+        // sync: avian's built-in `transform_to_position` scans every static terrain/WMO/doodad
+        // collider every tick calling `compute_transform()`. With `transform_to_position: false`,
+        // `sync_changed_collider_transforms` visits only newly added or moved colliders.
+        // `WOW_PHYS_PREPROP=1` restores avian's defaults.
         if std::env::var_os("WOW_PHYS_PREPROP").is_none() {
             app.insert_resource(avian3d::physics_transform::PhysicsTransformConfig {
                 propagate_before_physics: false,
+                transform_to_position: false,
                 ..Default::default()
             });
+            if std::env::var_os("WOW_PHYS_HZ").is_some() {
+                app.add_systems(
+                    FixedPostUpdate,
+                    sync_changed_collider_transforms
+                        .in_set(avian3d::physics_transform::PhysicsTransformSystems::TransformToPosition),
+                );
+                app.configure_sets(
+                    FixedPostUpdate,
+                    PhysicsSystems::StepSimulation.run_if(physics_step_needed),
+                );
+            } else {
+                app.add_systems(
+                    PostUpdate,
+                    sync_changed_collider_transforms
+                        .in_set(avian3d::physics_transform::PhysicsTransformSystems::TransformToPosition),
+                );
+                app.configure_sets(
+                    PostUpdate,
+                    PhysicsSystems::StepSimulation.run_if(physics_step_needed),
+                );
+            }
         }
+        // Narrow phase and solver are disabled, so no spatial queries run during the physics step:
+        // optimize the collider tree in place on the main thread without cloning subtrees or
+        // spawning/blocking async tasks 64 times/second.
+        app.insert_resource(ColliderTreeOptimization {
+            optimize_in_place: true,
+            use_async_tasks: false,
+            ..Default::default()
+        });
         // `WOW_PHYS_HZ=<hz>`: the fixed loop's rate, a measurement lever and never a setting (at
         // 8 Hz streamed colliders reach the spatial trees up to 125 ms late).
         if let Some(hz) = std::env::var("WOW_PHYS_HZ")
@@ -193,5 +236,127 @@ impl Plugin for WorldFoundation {
         if std::env::var_os("WOW_INDIRECT").is_none() {
             app.register_required_components::<bevy::camera::Camera, bevy::render::view::NoIndirectDrawing>();
         }
+        // Benilla uses its own `SharedLightBuffer` rather than Bevy shadow-casting lights. Bevy's
+        // `check_dir_light_mesh_visibility` otherwise queues an exclusive `world.query::<&mut
+        // ViewVisibility>()` command every frame even with zero `DirectionalLight`s; gate the
+        // three shadow/frusta/visibility sets on any shadow-casting Bevy light (with one cleanup
+        // frame if toggled off).
+        app.configure_sets(
+            PostUpdate,
+            (
+                bevy::light::SimulationLightSystems::UpdateDirectionalLightCascades,
+                bevy::light::SimulationLightSystems::UpdateLightFrusta,
+                bevy::light::SimulationLightSystems::CheckLightVisibility,
+            )
+                .run_if(any_bevy_shadow_light),
+        );
     }
+}
+
+/// Skip `run_physics_schedule` (`PhysicsSystems::StepSimulation`) on settled frames where no
+/// collider spawned, despawned, changed, or moved for several ticks (with a short cooldown so
+/// avian's incremental BVH optimization finishes after streaming or movement). Keep
+/// `SubstepCount(1)` untouched (avian divides by substeps).
+#[allow(clippy::type_complexity)]
+fn physics_step_needed(
+    changed: Query<
+        (),
+        (
+            With<Collider>,
+            Or<(
+                Added<Collider>,
+                Changed<Collider>,
+                Changed<Position>,
+                Changed<Rotation>,
+                Changed<ColliderTransform>,
+                Changed<CollisionLayers>,
+                Changed<ColliderDisabled>,
+                Changed<ColliderOf>,
+                Changed<GlobalTransform>,
+            )>,
+        ),
+    >,
+    mut removed_colliders: RemovedComponents<Collider>,
+    mut removed_disabled: RemovedComponents<ColliderDisabled>,
+    mut initialized: Local<bool>,
+    mut cooldown: Local<u8>,
+) -> bool {
+    let dirty = !*initialized
+        || !changed.is_empty()
+        || removed_colliders.read().last().is_some()
+        || removed_disabled.read().last().is_some();
+    *initialized = true;
+    if dirty {
+        *cooldown = 4;
+    }
+    if *cooldown > 0 {
+        *cooldown -= 1;
+        true
+    } else {
+        false
+    }
+}
+
+/// Reactive replacement for avian's unfiltered `transform_to_position`: copies [`GlobalTransform`]
+/// into [`Position`] and [`Rotation`] only when `GlobalTransform` changed or physics pose
+/// components were just added, skipping thousands of static terrain/WMO/doodad colliders.
+#[allow(clippy::type_complexity)]
+fn sync_changed_collider_transforms(
+    mut query: Query<
+        (&GlobalTransform, &mut Position, &mut Rotation),
+        Or<(Changed<GlobalTransform>, Added<Position>, Added<Rotation>)>,
+    >,
+    length_unit: Res<PhysicsLengthUnit>,
+    last_physics_tick: Res<avian3d::schedule::LastPhysicsTick>,
+    system_tick: bevy::ecs::system::SystemChangeTick,
+) {
+    let this_run = if last_physics_tick.0.get() == 0 {
+        bevy::ecs::change_detection::Tick::new(1)
+    } else {
+        system_tick.this_run()
+    };
+    let distance_tolerance = length_unit.0 * 1e-5;
+    let rotation_tolerance = 0.1_f32.to_radians();
+
+    for (global_transform, mut position, mut rotation) in &mut query {
+        let tf = global_transform.compute_transform();
+        let transform_translation = tf.translation;
+        let transform_rotation = Rotation::from(tf.rotation);
+
+        let position_changed = !position.is_added()
+            && position
+                .last_changed()
+                .is_newer_than(last_physics_tick.0, this_run);
+        if !position_changed
+            && (position.0 - transform_translation).abs().max_element() > distance_tolerance
+        {
+            position.0 = transform_translation;
+        }
+
+        let rotation_changed = !rotation.is_added()
+            && rotation
+                .last_changed()
+                .is_newer_than(last_physics_tick.0, this_run);
+        if !rotation_changed
+            && rotation.angle_between(transform_rotation).abs() > rotation_tolerance
+        {
+            *rotation = transform_rotation;
+        }
+    }
+}
+
+/// True while any Bevy light has shadows enabled (plus one trailing frame if disabled so
+/// visibility lists clear).
+fn any_bevy_shadow_light(
+    dir: Query<&bevy::light::DirectionalLight>,
+    point: Query<&bevy::light::PointLight>,
+    spot: Query<&bevy::light::SpotLight>,
+    mut was_active: Local<bool>,
+) -> bool {
+    let active = dir.iter().any(|l| l.shadows_enabled)
+        || point.iter().any(|l| l.shadows_enabled)
+        || spot.iter().any(|l| l.shadows_enabled);
+    let run = active || *was_active;
+    *was_active = active;
+    run
 }

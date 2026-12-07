@@ -68,34 +68,44 @@ fn unit_dot_eligible(store: Option<&ObjectStore>, me: Option<u64>) -> bool {
 pub(in crate::minimap) fn emit_quest_dots(
     ctx: &BlipCtx,
     statuses: &HashMap<u64, u32>,
+    guids: &GuidIndex,
     candidates: &TrackedCandidates,
     self_guid: Option<u64>,
     icons: &Handle<Image>,
     player_indoors: bool,
-    unit_indoors: impl Fn(Vec3) -> bool,
+    unit_indoors: impl Fn(Entity, Vec3) -> bool,
     quads: &mut UiQuads,
     hover: &mut MinimapBlipHover,
 ) {
-    for (guid, net, tf, store) in candidates.iter() {
-        let npc = guid.0;
+    if statuses.is_empty() {
+        return;
+    }
+    let radius_sq = ctx.radius_yd * ctx.radius_yd;
+    for (&npc, &status) in statuses {
+        let Some(cell) = quest_dot_cell(status) else {
+            continue;
+        };
+        let Some(&entity) = guids.0.get(&npc) else {
+            continue;
+        };
+        let Ok((entity, _guid, net, tf, store)) = candidates.get(entity) else {
+            continue;
+        };
         if !matches!(net.kind, EntityKind::Unit | EntityKind::Player) {
             continue; // the GameObject leg (`0x4eab43`) never reaches the status-7 compare
         }
-        let Some(cell) = statuses.get(&npc).copied().and_then(quest_dot_cell) else {
-            continue;
-        };
         if !unit_dot_eligible(store, self_guid) {
             continue;
         }
         let w = bevy_to_wow(tf.translation());
-        let d3 =
-            ((w[0] - ctx.wx).powi(2) + (w[1] - ctx.wy).powi(2) + (w[2] - ctx.wz).powi(2)).sqrt();
-        if d3 > ctx.radius_yd {
+        let d3_sq =
+            (w[0] - ctx.wx).powi(2) + (w[1] - ctx.wy).powi(2) + (w[2] - ctx.wz).powi(2);
+        if d3_sq > radius_sq {
             continue;
         }
         // The grey `0xffb0b0b0` marks a dot across an interior boundary; the reference decides
         // through `0x670540`, untraced, and this uses an indoor-containment mismatch.
-        let grey = unit_indoors(tf.translation()) != player_indoors;
+        let grey = unit_indoors(entity, tf.translation()) != player_indoors;
         let tint = if grey { 0xb0 as f32 / 255.0 } else { 1.0 };
         let rect = Rect::from_center_size(
             ctx.center + ctx.offset(w),
@@ -176,19 +186,22 @@ pub(in crate::minimap) fn emit_tracking_dots(
     forms: Option<&HashMap<u32, ShapeshiftForm>>,
     icons: &Handle<Image>,
     player_indoors: bool,
-    unit_indoors: impl Fn(Vec3) -> bool,
+    unit_indoors: impl Fn(Entity, Vec3) -> bool,
     quads: &mut UiQuads,
     hover: &mut MinimapBlipHover,
 ) {
     // The unit pass runs even with an empty creature mask: the always-show clauses need none.
-    let mut dot = |guid: u64, tf: &GlobalTransform, cell: [f32; 4], category: u8, name: DotName| {
-        let w = bevy_to_wow(tf.translation());
-        let d3 =
-            ((w[0] - ctx.wx).powi(2) + (w[1] - ctx.wy).powi(2) + (w[2] - ctx.wz).powi(2)).sqrt();
-        if d3 > ctx.radius_yd {
-            return;
-        }
-        let grey = unit_indoors(tf.translation()) != player_indoors;
+    let mut dot =
+        |entity: Entity, guid: u64, tf: &GlobalTransform, cell: [f32; 4], category: u8, name: DotName| {
+            let w = bevy_to_wow(tf.translation());
+            let d3 = ((w[0] - ctx.wx).powi(2)
+                + (w[1] - ctx.wy).powi(2)
+                + (w[2] - ctx.wz).powi(2))
+            .sqrt();
+            if d3 > ctx.radius_yd {
+                return;
+            }
+            let grey = unit_indoors(entity, tf.translation()) != player_indoors;
         let tint = if grey { 0xb0 as f32 / 255.0 } else { 1.0 };
         let rect = Rect::from_center_size(
             ctx.center + ctx.offset(w),
@@ -216,7 +229,7 @@ pub(in crate::minimap) fn emit_tracking_dots(
     // to `0x5ed2b0` and never reaches the status-7 compare.
     if tracking.resources != 0 {
         if let Some(locks) = locks {
-            for (guid, net, tf, store) in candidates.iter() {
+            for (entity, guid, net, tf, store) in candidates.iter() {
                 if net.kind != EntityKind::GameObject {
                     continue;
                 }
@@ -225,6 +238,7 @@ pub(in crate::minimap) fn emit_tracking_dots(
                 };
                 if tracked_resource(tracking.resources, t.lock_id, locks) {
                     dot(
+                        entity,
                         guid.0,
                         tf,
                         TRACKED_GO_CELL,
@@ -241,8 +255,17 @@ pub(in crate::minimap) fn emit_tracking_dots(
         forms,
         ..Default::default()
     };
-    for (guid, net, tf, store) in candidates.iter() {
+    for (entity, guid, net, tf, store) in candidates.iter() {
         if !matches!(net.kind, EntityKind::Unit | EntityKind::Player) {
+            continue;
+        }
+        let Some(s) = store else {
+            continue;
+        };
+        let dyn_flags = s.0.unit_dynamic_flags();
+        let creeping = tracking.stealthed && s.0.unit_is_stealthed();
+        let always_tracked = (dyn_flags & UNIT_DYNFLAG_TRACK_UNIT) != 0 || creeping;
+        if !always_tracked && tracking.creatures == 0 {
             continue;
         }
         if !unit_dot_eligible(store, self_guid) {
@@ -251,12 +274,9 @@ pub(in crate::minimap) fn emit_tracking_dots(
         if statuses.get(&guid.0).copied() == Some(7) {
             continue; // the ==7 branch already drew the quest dot
         }
-        let (dyn_flags, creeping) = store
-            .map(|s| (s.0.unit_dynamic_flags(), s.0.unit_is_stealthed()))
-            .unwrap_or((0, false));
-        let creature_type = store.map(|s| types.of(s));
-        if tracked_creature(tracking, creature_type, dyn_flags, creeping) {
-            dot(guid.0, tf, TRACKED_UNIT_CELL, 1, DotName::Guid);
+        let creature_type = (!always_tracked).then(|| types.of(s));
+        if always_tracked || tracked_creature(tracking, creature_type, dyn_flags, creeping) {
+            dot(entity, guid.0, tf, TRACKED_UNIT_CELL, 1, DotName::Guid);
         }
     }
 }

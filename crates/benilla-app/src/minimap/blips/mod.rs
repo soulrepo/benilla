@@ -208,6 +208,7 @@ pub(super) type TrackedCandidates<'w, 's> = Query<
     'w,
     's,
     (
+        Entity,
         &'static Guid,
         &'static NetEntity,
         &'static GlobalTransform,
@@ -272,14 +273,17 @@ pub(super) fn select_landmarks<'a>(
         .chain(quest.map(|q| (q, RimArrow::Quest)))
         .chain(marker.map(|m| (m, RimArrow::Guide)))
         .chain(corpse.map(|c| (c, RimArrow::Corpse)));
+    let edge_yd = BLIP_EDGE_RATIO * radius_yd;
+    let edge_sq = edge_yd * edge_yd;
+    let rank_sq = LANDMARK_RANK_YD * LANDMARK_RANK_YD;
     for (p, art) in candidates {
-        let d = ((p.pos[0] - wx).powi(2) + (p.pos[1] - wy).powi(2)).sqrt();
-        if d / radius_yd <= BLIP_EDGE_RATIO {
+        let d_sq = (p.pos[0] - wx).powi(2) + (p.pos[1] - wy).powi(2);
+        if d_sq <= edge_sq {
             if p.flags & FLAG_IN_RANGE_ICON != 0 {
                 icons.push(p);
             }
-        } else if d <= LANDMARK_RANK_YD || art == RimArrow::Corpse {
-            arrows.push((d, p, art));
+        } else if d_sq <= rank_sq || art == RimArrow::Corpse {
+            arrows.push((d_sq.sqrt(), p, art));
         }
     }
     arrows.sort_by(|a, b| {
@@ -300,7 +304,19 @@ fn poi_icon_cell(icon: u32) -> Option<[f32; 4]> {
     Some([c / 8.0, (c + 1.0) / 8.0, r / 8.0, (r + 1.0) / 8.0])
 }
 
+/// Pre-filter `AreaPOI.dbc` candidates for one continent so per-frame landmark selection avoids
+/// scanning every continent's rows.
+pub(super) fn continent_pois(cat: &AreaPoiCatalog, map_id: u32) -> Vec<AreaPoi> {
+    cat.rows()
+        .map(|(_, p)| p)
+        .filter(|p| p.continent_id == map_id && p.flags & FLAG_CANDIDATE != 0)
+        .cloned()
+        .collect()
+}
+
 /// Draw the in-range POI icons, then hover-test the rim arrows, which the engine children draw.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 pub(super) fn emit_landmarks(
     ctx: &BlipCtx,
     cat: Option<&AreaPoiCatalog>,
@@ -312,8 +328,59 @@ pub(super) fn emit_landmarks(
     quads: &mut UiQuads,
     hover: &mut MinimapBlipHover,
 ) {
-    let sel = select_landmarks(
+    emit_landmarks_iter(
+        ctx,
         cat.into_iter().flat_map(|c| c.rows().map(|(_, p)| p)),
+        quest,
+        marker,
+        corpse,
+        map_id,
+        poi_icons,
+        quads,
+        hover,
+    );
+}
+
+/// [`emit_landmarks`] over a pre-filtered continent slice.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn emit_landmarks_slice(
+    ctx: &BlipCtx,
+    pois: &[AreaPoi],
+    quest: Option<&AreaPoi>,
+    marker: Option<&AreaPoi>,
+    corpse: Option<&AreaPoi>,
+    map_id: u32,
+    poi_icons: Option<&Handle<Image>>,
+    quads: &mut UiQuads,
+    hover: &mut MinimapBlipHover,
+) {
+    emit_landmarks_iter(
+        ctx,
+        pois.iter(),
+        quest,
+        marker,
+        corpse,
+        map_id,
+        poi_icons,
+        quads,
+        hover,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_landmarks_iter<'a>(
+    ctx: &BlipCtx,
+    pois: impl Iterator<Item = &'a AreaPoi>,
+    quest: Option<&'a AreaPoi>,
+    marker: Option<&'a AreaPoi>,
+    corpse: Option<&'a AreaPoi>,
+    map_id: u32,
+    poi_icons: Option<&Handle<Image>>,
+    quads: &mut UiQuads,
+    hover: &mut MinimapBlipHover,
+) {
+    let sel = select_landmarks(
+        pois,
         quest,
         marker,
         corpse,

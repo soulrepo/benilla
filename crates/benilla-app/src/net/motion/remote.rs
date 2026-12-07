@@ -426,6 +426,76 @@ pub(in crate::net) struct Reckoned {
 /// keeps a standing mover from sinking where a WMO floor collider has not attached yet. A swimmer
 /// (the wire Z is its depth) and a rider (a deck-local pose) are not resolved either; with no
 /// `world`, nothing is. `modes` is the whole flags word, granted modes included.
+/// Resolve one already-advanced step against the world collision geometry (`grounded_step` or
+/// `airborne_step`). Pure read-only query so several moving units can resolve in parallel.
+fn reckon_world_step(
+    e: Entity,
+    from_wow: [f32; 3],
+    pos: [f32; 3],
+    airborne: bool,
+    modes: u32,
+    dt: std::time::Duration,
+    world: &MoverWorld,
+) -> ([f32; 3], f32) {
+    let dt_s = dt.as_secs_f32();
+    let MoverWorld {
+        world,
+        liquid,
+        capsule,
+    } = world;
+    let half_h = Vec3::Y * (crate::player::CAPSULE_HEIGHT * 0.5);
+    let from = wow_to_bevy(from_wow) + half_h;
+    // Grounded this is horizontal; airborne it carries the arc's vertical.
+    let vel = if dt_s > 1.0e-6 {
+        (wow_to_bevy(pos) + half_h - from) / dt_s
+    } else {
+        Vec3::ZERO
+    };
+    let resolved_center = if airborne {
+        crate::player::mover::airborne_step(world, &capsule.0, from, vel, dt)
+    } else {
+        // The mover's granted modes: `HOVER` raises it a yard (`0x636e81`), and
+        // `WATER_WALKING` makes the liquid plane floor (`0x63162e`) unless swimming
+        // (`0x631617`). The local mover's aim-pitch gate has no meaning here. No steep-support
+        // bit is carried between packets; the next packet's Z corrects that.
+        let water = (modes & move_flags::WATER_WALKING != 0
+            && modes & move_flags::SWIMMING == 0)
+            .then(|| {
+                liquid
+                    .liquid_at(e, pos)
+                    .map(|hit| wow_to_bevy(pos).y + (hit.surface_z - pos[2]))
+            })
+            .flatten();
+        let g = crate::player::mover::grounded_step(
+            world,
+            &capsule.0,
+            from,
+            vel,
+            dt,
+            crate::player::mover::Support {
+                // `0x5fa550` is true for an uncharmed player, so the step height is 1.0.
+                rise: crate::player::STEP_UP_HEIGHT,
+                offset: if modes & move_flags::HOVER != 0 {
+                    crate::player::HOVER_HEIGHT
+                } else {
+                    0.0
+                },
+                water,
+                steep: false,
+            },
+        );
+        // No floor found: a remote has no fall election, so keep the packet's height and
+        // take only the horizontal.
+        match g.unsupported {
+            Some(_) => Vec3::new(g.center.x, from.y, g.center.z),
+            None => g.center,
+        }
+    };
+    let resolved = bevy_to_wow(resolved_center - half_h);
+    let held = (pos[0] - resolved[0]).hypot(pos[1] - resolved[1]);
+    (resolved, held)
+}
+
 pub(in crate::net) fn reckon(
     e: Entity,
     rm: &RemoteMotion,
@@ -441,64 +511,9 @@ pub(in crate::net) fn reckon(
     let airborne = rm.flags & move_flags::FALLING != 0;
     let afloat = rm.flags & move_flags::SWIMMING != 0;
     let integrating = rm.flags & move_flags::INTEGRATED != 0 || idle_gate_disabled();
-    let resolver = world.filter(|_| integrating && !afloat && !riding && !flat_extrapolation());
-    if let Some(MoverWorld {
-        world,
-        liquid,
-        capsule,
-    }) = resolver
+    if let Some(world) = world.filter(|_| integrating && !afloat && !riding && !flat_extrapolation())
     {
-        let half_h = Vec3::Y * (crate::player::CAPSULE_HEIGHT * 0.5);
-        let from = wow_to_bevy(rm.wow_pos) + half_h;
-        // Grounded this is horizontal; airborne it carries the arc's vertical.
-        let vel = if dt_s > 1.0e-6 {
-            (wow_to_bevy(pos) + half_h - from) / dt_s
-        } else {
-            Vec3::ZERO
-        };
-        let resolved_center = if airborne {
-            crate::player::mover::airborne_step(world, &capsule.0, from, vel, dt)
-        } else {
-            // The mover's granted modes: `HOVER` raises it a yard (`0x636e81`), and
-            // `WATER_WALKING` makes the liquid plane floor (`0x63162e`) unless swimming
-            // (`0x631617`). The local mover's aim-pitch gate has no meaning here. No steep-support
-            // bit is carried between packets; the next packet's Z corrects that.
-            let water = (modes & move_flags::WATER_WALKING != 0
-                && modes & move_flags::SWIMMING == 0)
-                .then(|| {
-                    liquid
-                        .liquid_at(e, pos)
-                        .map(|hit| wow_to_bevy(pos).y + (hit.surface_z - pos[2]))
-                })
-                .flatten();
-            let g = crate::player::mover::grounded_step(
-                world,
-                &capsule.0,
-                from,
-                vel,
-                dt,
-                crate::player::mover::Support {
-                    // `0x5fa550` is true for an uncharmed player, so the step height is 1.0.
-                    rise: crate::player::STEP_UP_HEIGHT,
-                    offset: if modes & move_flags::HOVER != 0 {
-                        crate::player::HOVER_HEIGHT
-                    } else {
-                        0.0
-                    },
-                    water,
-                    steep: false,
-                },
-            );
-            // No floor found: a remote has no fall election, so keep the packet's height and
-            // take only the horizontal.
-            match g.unsupported {
-                Some(_) => Vec3::new(g.center.x, from.y, g.center.z),
-                None => g.center,
-            }
-        };
-        let resolved = bevy_to_wow(resolved_center - half_h);
-        held = (pos[0] - resolved[0]).hypot(pos[1] - resolved[1]);
-        pos = resolved;
+        (pos, held) = reckon_world_step(e, rm.wow_pos, pos, airborne, modes, dt, world);
     }
     Reckoned {
         pos,
@@ -539,10 +554,197 @@ pub(in crate::net) fn catch_up(
     true
 }
 
+/// One moving remote mover's world-sweep job, resolved in parallel when several players move.
+pub(crate) struct ReckonJob {
+    entity: Entity,
+    from_wow: [f32; 3],
+    pos: [f32; 3],
+    orientation: f32,
+    vertical_velocity: f32,
+    speed: f32,
+    held: f32,
+    airborne: bool,
+    modes: u32,
+    step: std::time::Duration,
+}
+
 /// Dead-reckons every remote mover each frame from its flags, then resolves the step against the
 /// world ([`reckon`]). The wire has no blocked bit: a mover held by a wall is held by ours. Real
 /// time, the clock the fire-times are on.
-#[allow(clippy::type_complexity)]
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
+struct ApplyContext<'a, 'w, 's> {
+    frame_dt: f32,
+    frame_delta: std::time::Duration,
+    now_ms: f64,
+    trace_enabled: bool,
+    commands: &'a mut Commands<'w, 's>,
+    warned: &'a mut bevy::platform::collections::HashMap<Entity, u32>,
+    sampled: &'a mut bevy::platform::collections::HashMap<Entity, f64>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_remote_step(
+    e: Entity,
+    mut t: Mut<'_, Transform>,
+    mut rm: Mut<'_, RemoteMotion>,
+    speeds: Option<&UnitSpeeds>,
+    twist: Option<Mut<'_, crate::creature_anim::BodyTwist>>,
+    latched: bool,
+    riding: bool,
+    guid: Option<&crate::net::Guid>,
+    granted: Option<&crate::net::UnitMoveModes>,
+    net: Option<&crate::net::NetEntity>,
+    store: Option<Ref<'_, crate::net::ObjectStore>>,
+    job: Option<&ReckonJob>,
+    ctx: &mut ApplyContext<'_, '_, '_>,
+) {
+    use crate::creature_anim::{ease_strafe_yaw, strafe_body_offset, wrap_pi};
+    // The window this mover steps: the frame's, or its rest past a move the tick fired in it.
+    // Check `is_some()` via `Deref` before `.take()` so an already-`None` unit does not trip
+    // `Changed<RemoteMotion>` every frame.
+    let step = if rm.fired_at_ms.is_some() {
+        let fired = rm.fired_at_ms.take().unwrap();
+        let rest = ((ctx.now_ms - fired) / 1000.0).clamp(0.0, ctx.frame_delta.as_secs_f64());
+        std::time::Duration::from_secs_f64(rest)
+    } else {
+        ctx.frame_delta
+    };
+    let dt = step.as_secs_f32();
+    if ctx.trace_enabled {
+        let silent = ctx.now_ms - rm.last_apply_ms;
+        let moving = rm.flags & move_flags::ANY_MOVE != 0;
+        if moving && rm.pending.is_empty() && silent > RUNAWAY_SILENCE_MS {
+            let silent_s = (silent / 1000.0) as u32;
+            if ctx.warned.insert(e, silent_s) != Some(silent_s) {
+                trace_runaway(e, &rm, ctx.now_ms, silent_s);
+            }
+        } else {
+            ctx.warned.remove(&e);
+        }
+    }
+    let s = speeds.map_or_else(MoveSpeeds::default, |u| u.0);
+    let prev = rm.wow_pos;
+    // `modes` is the whole flags word and feeds the step's support; its gate reads only the
+    // pose's bits.
+    let modes = rm.flags | granted.map_or(0, |m| m.0);
+    let Reckoned {
+        mut pos,
+        mut orientation,
+        vertical_velocity,
+        speed,
+        held,
+    } = if let Some(job) = job {
+        Reckoned {
+            pos: job.pos,
+            orientation: job.orientation,
+            vertical_velocity: job.vertical_velocity,
+            speed: job.speed,
+            held: job.held,
+        }
+    } else {
+        reckon(e, &rm, s, modes, riding, step, None)
+    };
+    // The pre-fire reconcile toward the queued head, facing (armed by `0x619030`) and position
+    // (`0x619090`); a teleport arms neither (`@0x61904b`, `@0x6190bb`).
+    if let Some(ev) = rm.pending.front() {
+        let remaining_s = ((ev.fire_ms - ctx.now_ms) / 1000.0) as f32;
+        if remaining_s > 0.0 && ev.mv.reconciles() {
+            orientation = facing_lerp(orientation, ev.mv.orientation, dt, remaining_s);
+            // Predicted from the pre-frame state to the fire-time.
+            let (predicted, ..) = rm.advance(s, dt + remaining_s);
+            let swimming = ev.mv.flags & move_flags::SWIMMING != 0;
+            pos = reconcile_lerp(pos, predicted, ev.mv.position, swimming, dt, remaining_s);
+        }
+    }
+    // A standing creature's facing is the display smoother's, its rows 2 to 9
+    // ([`super::facing::drive_display_facing`]); only a moving one's is its mover's (row 1).
+    let unit_flags = store.map_or(0, |s| s.0.unit_flags());
+    let smoother_faces = super::facing::smoothed(net.map(|n| n.kind), unit_flags, false)
+        && !super::facing::moving(false, Some(&rm));
+    // A mouse-turning mover sends no turn flag, only facing packets, so a standing, grounded
+    // mover's applied yaw latches the shuffle (the reference's display-facing latch,
+    // `0x607ed0` to `+0xd58` `0x800`/`0x1000` to `0x712090`, anims 11 and 12).
+    let grounded_still = rm.flags
+        & (move_flags::ANY_MOVE
+            | move_flags::TURN_LEFT
+            | move_flags::TURN_RIGHT
+            | move_flags::FALLING
+            | move_flags::SWIMMING)
+        == 0;
+    let step = if grounded_still {
+        wrap_pi(orientation - rm.orientation)
+    } else {
+        0.0
+    };
+    if smoother_faces {
+        // The smoother's pump owns the latch.
+    } else if step.abs() > super::facing::TURN_LATCH_BAND {
+        ctx.commands.entity(e).insert(super::FacingStep(step));
+    } else if latched {
+        ctx.commands.entity(e).remove::<super::FacingStep>();
+    }
+    // Write only on change so a settled unit visited after an unrelated `ObjectStore` update
+    // does not trip `Changed<RemoteMotion>` and ping-pong back into Pass 3 on the next frame.
+    if rm.wow_pos != pos
+        || rm.orientation != orientation
+        || rm.vertical_velocity != vertical_velocity
+        || rm.speed != speed
+    {
+        rm.wow_pos = pos;
+        rm.orientation = orientation;
+        rm.vertical_velocity = vertical_velocity;
+        rm.speed = speed;
+    }
+    if ctx.trace_enabled
+        && ctx
+            .sampled
+            .get(&e)
+            .is_none_or(|t| ctx.now_ms - t >= REMOTE_TRACE_MS)
+    {
+        ctx.sampled.insert(e, ctx.now_ms);
+        trace_remote(
+            e,
+            guid.map_or(0, |g| g.0),
+            &rm,
+            held,
+            pos[2] - prev[2],
+            ctx.now_ms,
+        );
+    }
+    // Write only on change, so an idle crowd does not trip every `Changed<Transform>` gate.
+    let translation = wow_to_bevy(pos);
+    if t.translation != translation {
+        t.translation = translation;
+    }
+    if smoother_faces {
+        return;
+    }
+    // The strafe body pose, as our own avatar's; swimming snaps the display facing to the aim
+    // (`0x607ed0`'s `mov [esi+0xc94],[esi+0xc98]`).
+    let swimming = rm.flags & move_flags::SWIMMING != 0;
+    let offset = if swimming {
+        0.0
+    } else {
+        strafe_body_offset(rm.flags)
+    };
+    let yaw = if offset != 0.0 {
+        ease_strafe_yaw(yaw_of(t.rotation), orientation, offset, ctx.frame_dt)
+    } else {
+        orientation
+    };
+    // The swim body pitch from the reported pitch, as for our own avatar (`0x60a110`).
+    let rotation = crate::creature_anim::swim_body_rotation(yaw, rm.flags, rm.pitch);
+    if t.rotation != rotation {
+        t.rotation = rotation;
+    }
+    if let Some(mut twist) = twist {
+        let gap = wrap_pi(orientation - yaw);
+        if twist.yaw_gap != gap {
+            twist.yaw_gap = gap;
+        }
+    }
+}
+
 pub(in crate::net) fn extrapolate_remote_units(
     time: Res<Time<Real>>,
     mut commands: Commands,
@@ -551,6 +753,7 @@ pub(in crate::net) fn extrapolate_remote_units(
     mut warned: Local<bevy::platform::collections::HashMap<Entity, u32>>,
     // When each mover last wrote a `rem` line.
     mut sampled: Local<bevy::platform::collections::HashMap<Entity, f64>>,
+    mut jobs: Local<Vec<ReckonJob>>,
     mut q: Query<
         (
             Entity,
@@ -560,6 +763,7 @@ pub(in crate::net) fn extrapolate_remote_units(
             Option<&mut crate::creature_anim::BodyTwist>,
             Has<super::FacingStep>,
             Has<crate::transport::TransportRider>,
+            Has<benilla_world::rig_anim::AnimParked>,
             // Trace-only: joins a `rem` line to its `rly` lines.
             Option<&crate::net::Guid>,
             // Modes from `SMSG_SPLINE_MOVE_*`, which vmangos sends only for a unit it drives; a
@@ -567,138 +771,168 @@ pub(in crate::net) fn extrapolate_remote_units(
             Option<&crate::net::UnitMoveModes>,
             // Whose standing facing the display smoother turns ([`super::facing::smoothed`]).
             Option<&crate::net::NetEntity>,
-            Option<&crate::net::ObjectStore>,
+            Option<Ref<crate::net::ObjectStore>>,
         ),
         (Without<Spline>, Without<ActiveMover>),
     >,
 ) {
-    use crate::creature_anim::{ease_strafe_yaw, strafe_body_offset, wrap_pi};
     let frame_dt = time.delta_secs();
+    let frame_delta = time.delta();
     let now_ms = time.elapsed_secs_f64() * 1000.0;
-    for (e, mut t, mut rm, speeds, twist, latched, riding, guid, granted, net, store) in &mut q {
-        // The window this mover steps: the frame's, or its rest past a move the tick fired in it.
-        let step = match rm.fired_at_ms.take() {
-            Some(fired) => {
-                let rest = ((now_ms - fired) / 1000.0).clamp(0.0, time.delta().as_secs_f64());
-                std::time::Duration::from_secs_f64(rest)
-            }
-            None => time.delta(),
-        };
-        let dt = step.as_secs_f32();
-        if benilla_assets::trace::enabled() {
-            let silent = now_ms - rm.last_apply_ms;
-            let moving = rm.flags & move_flags::ANY_MOVE != 0;
-            if moving && rm.pending.is_empty() && silent > RUNAWAY_SILENCE_MS {
-                let silent_s = (silent / 1000.0) as u32;
-                if warned.insert(e, silent_s) != Some(silent_s) {
-                    trace_runaway(e, &rm, now_ms, silent_s);
+    let flat = flat_extrapolation();
+    let idle_off = idle_gate_disabled();
+    let trace_enabled = benilla_assets::trace::enabled();
+
+    let mut ctx = ApplyContext {
+        frame_dt,
+        frame_delta,
+        now_ms,
+        trace_enabled,
+        commands: &mut commands,
+        warned: &mut warned,
+        sampled: &mut sampled,
+    };
+
+    // Pass 1: single scan over all remote movers — settled stationary units skip completely,
+    // visible translating/airborne movers queue for Pass 2 world collision sweeps, and all other
+    // active units (turning in place, swimmers, riders, `AnimParked` offscreen movers) apply
+    // kinematically inline without a second lookup.
+    jobs.clear();
+    for (e, t, rm, speeds, twist, latched, riding, parked, guid, granted, net, store) in
+        q.iter_mut()
+    {
+        let afloat = rm.flags & move_flags::SWIMMING != 0;
+        let integrating = rm.flags & move_flags::INTEGRATED != 0 || idle_off;
+        // Offscreen/PVS-parked movers step kinematically inline (heartbeats snap Z every <=500 ms;
+        // un-parking immediately resumes collision sweeps), matching `ground_clamp_creatures`.
+        if !flat && integrating && !afloat && !riding && (!parked || idle_off || trace_enabled) {
+            let airborne = rm.flags & move_flags::FALLING != 0;
+            let translating = airborne || (rm.flags & move_flags::ANY_MOVE != 0);
+            if translating || idle_off {
+                let step = match rm.fired_at_ms {
+                    Some(fired) => {
+                        let rest =
+                            ((now_ms - fired) / 1000.0).clamp(0.0, frame_delta.as_secs_f64());
+                        std::time::Duration::from_secs_f64(rest)
+                    }
+                    None => frame_delta,
+                };
+                let s = speeds.map_or_else(MoveSpeeds::default, |u| u.0);
+                let modes = rm.flags | granted.map_or(0, |m| m.0);
+                let (pos, orientation, vertical_velocity, speed) =
+                    rm.advance(s, step.as_secs_f32());
+                // Pure turning-in-place with no translation or fall needs no world collision sweep.
+                if idle_off || airborne || pos != rm.wow_pos {
+                    jobs.push(ReckonJob {
+                        entity: e,
+                        from_wow: rm.wow_pos,
+                        pos,
+                        orientation,
+                        vertical_velocity,
+                        speed,
+                        held: 0.0,
+                        airborne,
+                        modes,
+                        step,
+                    });
+                    continue;
                 }
-            } else {
-                warned.remove(&e);
             }
         }
-        let s = speeds.map_or_else(MoveSpeeds::default, |u| u.0);
-        let prev = rm.wow_pos;
-        // `modes` is the whole flags word and feeds the step's support; its gate reads only the
-        // pose's bits.
-        let modes = rm.flags | granted.map_or(0, |m| m.0);
-        let Reckoned {
-            mut pos,
-            mut orientation,
-            vertical_velocity,
-            speed,
-            held,
-        } = reckon(e, &rm, s, modes, riding, step, Some(&world));
-        // The pre-fire reconcile toward the queued head, facing (armed by `0x619030`) and position
-        // (`0x619090`); a teleport arms neither (`@0x61904b`, `@0x6190bb`).
-        if let Some(ev) = rm.pending.front() {
-            let remaining_s = ((ev.fire_ms - now_ms) / 1000.0) as f32;
-            if remaining_s > 0.0 && ev.mv.reconciles() {
-                orientation = facing_lerp(orientation, ev.mv.orientation, dt, remaining_s);
-                // Predicted from the pre-frame state to the fire-time.
-                let (predicted, ..) = rm.advance(s, dt + remaining_s);
-                let swimming = ev.mv.flags & move_flags::SWIMMING != 0;
-                pos = reconcile_lerp(pos, predicted, ev.mv.position, swimming, dt, remaining_s);
+        // Fast path for settled stationary remote units (including stationary swimmers): skip
+        // completely when nothing can change this frame. Only a Player's `ObjectStore` change can
+        // toggle `smoother_faces` (`UNIT_FLAG_PLAYER_CONTROLLED`); ignore unrelated HP/mana/buff
+        // updates when the applied facing already matches.
+        let store_calm = match (net.map(|n| n.kind), store.as_ref()) {
+            (Some(crate::net::EntityKind::Player), Some(s)) if s.is_changed() => {
+                super::facing::smoothed(
+                    Some(crate::net::EntityKind::Player),
+                    s.0.unit_flags(),
+                    false,
+                ) || t.rotation
+                    == crate::creature_anim::swim_body_rotation(rm.orientation, rm.flags, rm.pitch)
             }
-        }
-        // A standing creature's facing is the display smoother's, its rows 2 to 9
-        // ([`super::facing::drive_display_facing`]); only a moving one's is its mover's (row 1).
-        let unit_flags = store.map_or(0, |s| s.0.unit_flags());
-        let smoother_faces = super::facing::smoothed(net.map(|n| n.kind), unit_flags, false)
-            && !super::facing::moving(false, Some(&rm));
-        // A mouse-turning mover sends no turn flag, only facing packets, so a standing, grounded
-        // mover's applied yaw latches the shuffle (the reference's display-facing latch,
-        // `0x607ed0` to `+0xd58` `0x800`/`0x1000` to `0x712090`, anims 11 and 12).
-        let grounded_still = rm.flags
-            & (move_flags::ANY_MOVE
-                | move_flags::TURN_LEFT
-                | move_flags::TURN_RIGHT
-                | move_flags::FALLING
-                | move_flags::SWIMMING)
-            == 0;
-        let step = if grounded_still {
-            wrap_pi(orientation - rm.orientation)
-        } else {
-            0.0
+            _ => true,
         };
-        if smoother_faces {
-            // The smoother's pump owns the latch.
-        } else if step.abs() > super::facing::TURN_LATCH_BAND {
-            commands.entity(e).insert(super::FacingStep(step));
-        } else if latched {
-            commands.entity(e).remove::<super::FacingStep>();
-        }
-        rm.wow_pos = pos;
-        rm.orientation = orientation;
-        rm.vertical_velocity = vertical_velocity;
-        rm.speed = speed;
-        if benilla_assets::trace::enabled()
-            && sampled
-                .get(&e)
-                .is_none_or(|t| now_ms - t >= REMOTE_TRACE_MS)
+        if !idle_off
+            && !trace_enabled
+            && !latched
+            && rm.flags & move_flags::INTEGRATED == 0
+            && rm.fired_at_ms.is_none()
+            && rm.pending.is_empty()
+            && rm.vertical_velocity == 0.0
+            && rm.speed == 0.0
+            && !rm.is_changed()
+            && !t.is_changed()
+            && store_calm
+            && twist.as_deref().is_none_or(|tw| tw.yaw_gap == 0.0)
         {
-            sampled.insert(e, now_ms);
-            trace_remote(
-                e,
-                guid.map_or(0, |g| g.0),
-                &rm,
-                held,
-                pos[2] - prev[2],
-                now_ms,
-            );
-        }
-        // Write only on change, so an idle crowd does not trip every `Changed<Transform>` gate.
-        let translation = wow_to_bevy(pos);
-        if t.translation != translation {
-            t.translation = translation;
-        }
-        if smoother_faces {
             continue;
         }
-        // The strafe body pose, as our own avatar's; swimming snaps the display facing to the aim
-        // (`0x607ed0`'s `mov [esi+0xc94],[esi+0xc98]`).
-        let swimming = rm.flags & move_flags::SWIMMING != 0;
-        let offset = if swimming {
-            0.0
-        } else {
-            strafe_body_offset(rm.flags)
-        };
-        let yaw = if offset != 0.0 {
-            ease_strafe_yaw(yaw_of(t.rotation), orientation, offset, frame_dt)
-        } else {
-            orientation
-        };
-        // The swim body pitch from the reported pitch, as for our own avatar (`0x60a110`).
-        let rotation = crate::creature_anim::swim_body_rotation(yaw, rm.flags, rm.pitch);
-        if t.rotation != rotation {
-            t.rotation = rotation;
-        }
-        if let Some(mut twist) = twist {
-            let gap = wrap_pi(orientation - yaw);
-            if twist.yaw_gap != gap {
-                twist.yaw_gap = gap;
+        apply_remote_step(
+            e, t, rm, speeds, twist, latched, riding, guid, granted, net, store, None, &mut ctx,
+        );
+    }
+
+    // Pass 2: resolve world sweeps in parallel when four or more visible movers are active.
+    if jobs.len() >= 4 {
+        let pool = bevy::tasks::ComputeTaskPool::get();
+        let threads = pool.thread_num().max(1);
+        let chunk_size = jobs.len().div_ceil(threads).max(1);
+        let world_ref = &world;
+        pool.scope(|s| {
+            for chunk in jobs.chunks_mut(chunk_size) {
+                s.spawn(async move {
+                    for job in chunk {
+                        (job.pos, job.held) = reckon_world_step(
+                            job.entity,
+                            job.from_wow,
+                            job.pos,
+                            job.airborne,
+                            job.modes,
+                            job.step,
+                            world_ref,
+                        );
+                    }
+                });
             }
+        });
+    } else {
+        for job in jobs.iter_mut() {
+            (job.pos, job.held) = reckon_world_step(
+                job.entity,
+                job.from_wow,
+                job.pos,
+                job.airborne,
+                job.modes,
+                job.step,
+                &world,
+            );
         }
+    }
+
+    // Pass 3: apply swept movers from Pass 2.
+    for job in jobs.iter() {
+        let Ok((e, t, rm, speeds, twist, latched, riding, _, guid, granted, net, store)) =
+            q.get_mut(job.entity)
+        else {
+            continue;
+        };
+        apply_remote_step(
+            e,
+            t,
+            rm,
+            speeds,
+            twist,
+            latched,
+            riding,
+            guid,
+            granted,
+            net,
+            store,
+            Some(job),
+            &mut ctx,
+        );
     }
 }
 
@@ -771,6 +1005,9 @@ impl RemoteMotion {
 
     /// One frame of dead-reckoning: `(position, facing, vertical speed, horizontal speed)`.
     pub(super) fn advance(&self, speeds: MoveSpeeds, dt: f32) -> ([f32; 3], f32, f32, f32) {
+        if self.flags & move_flags::INTEGRATED == 0 {
+            return (self.wow_pos, self.orientation, 0.0, 0.0);
+        }
         // Airborne, the direction and turn flags are ignored.
         if self.flags & move_flags::FALLING != 0 {
             let mut pos = self.wow_pos;

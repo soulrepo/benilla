@@ -845,7 +845,100 @@ pub(crate) fn grounded_y(
 /// and deck paths, and a swimming unit, whose wire Z is its depth (vmangos paths it in 3D without
 /// the flying flag, `MoveSplineInit.cpp:191`; the reference keeps Δz under SWIMMING,
 /// `[CMovement+0x40] & 0x200000` at `0x616cfa`).
-#[allow(clippy::type_complexity)] // one Bevy system's full input set
+/// One deferred ground-clamp sweep/ray job, evaluated in parallel when several units walk.
+pub(crate) struct ClampJob {
+    entity: Entity,
+    display_id: Option<u32>,
+    xz: [f32; 2],
+    translation: Vec3,
+    seat_y: f32,
+    granted: crate::net::UnitMoveModes,
+    water_walking: bool,
+    hover: bool,
+    path: Option<(u32, Instant)>,
+    continuing: Option<([f32; 2], f32)>,
+    y: f32,
+    hit_ground: bool,
+    noflr: bool,
+    floor: Option<f32>,
+}
+
+fn eval_clamp_job(
+    job: &mut ClampJob,
+    world: &benilla_world::collision::WorldCollision,
+    points: &benilla_world::world_point::WorldPoint,
+    capsule: &avian3d::prelude::Collider,
+) {
+    let water = job
+        .water_walking
+        .then(|| {
+            let wow = bevy_to_wow(job.translation);
+            let who = benilla_world::world_point::Subject::Unit(job.entity);
+            points
+                .liquid_at(who, wow)
+                .map(|l| job.translation.y + (l.surface_z - wow[2]))
+        })
+        .flatten();
+    if let Some((pxz, py)) = job.continuing {
+        let g = walker_step(world, capsule, (pxz, py), job.xz, job.hover, water);
+        // A sweep that finds no floor holds the server's pose, as `grounded_y` does: the step's
+        // no-floor drop would ratchet below a surface the one-sided cast cannot find again.
+        job.y = g.y.unwrap_or(job.seat_y);
+        job.hit_ground = g.ground;
+        job.noflr = g.y.is_none();
+        job.floor = None;
+    } else {
+        // A new path's first frame settles from its seat, at most [`PATH_SETTLE_DOWN`], and a
+        // miss holds the seat. The settle sweeps the mover volume, whose foot is a pyramid
+        // `1.849·r` tall on the feet (`0x631440`), a face up to 1/36 yd behind it still
+        // counting (`0x632910`): a face already inside it stops the sweep at once.
+        let band = FOOT_RISE * crate::player::CAPSULE_RADIUS + FOOT_SLACK;
+        let origin = Vec3::new(job.translation.x, job.seat_y + band, job.translation.z);
+        // One-sided, as the player mover grounds: a face wound away is no floor.
+        let hit = world.ray_body(origin, Dir3::NEG_Y, band + PATH_SETTLE_DOWN);
+        let floor = hit.as_ref().map(|h| (origin.y - h.distance).min(job.seat_y));
+        job.y = grounded_y(job.seat_y, floor, water, job.hover);
+        job.hit_ground = hit.is_some();
+        job.noflr = false;
+        job.floor = floor;
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct ClampScratch {
+    initialized: bool,
+    jobs: Vec<ClampJob>,
+    /// Units with an active `IdleFall`, active `path`, `swam`, or `flew` flag that must be
+    /// re-checked even if their `Transform` did not change this frame.
+    active: bevy::ecs::entity::EntityHashSet,
+    visited: bevy::ecs::entity::EntityHashSet,
+    extra: Vec<Entity>,
+}
+
+type ClampQuery<'w> = (
+    Entity,
+    &'w NetEntity,
+    Option<&'w Spline>,
+    &'w mut Transform,
+    Option<&'w mut GroundClamped>,
+    Has<CreatureSwimming>,
+    // HOVER and WATERWALKING both move the answer.
+    Option<&'w crate::net::UnitMoveModes>,
+    // [`ground_derived`]'s other Z authority, the controller.
+    Has<crate::net::Embodied>,
+    // The mover state a re-grounded unit's dead-reckoning goes on from.
+    Option<&'w mut crate::net::RemoteMotion>,
+    // A rider's pose is composed on its deck (`crate::transport::compose_riders`), so the
+    // clamp starts it no fall.
+    Has<crate::transport::TransportRider>,
+    // A create or movement block posed it this frame.
+    Has<FromBlock>,
+    // Outside the padded frustum or in a PVS-culled WMO room for >=0.5 s.
+    Has<benilla_world::rig_anim::AnimParked>,
+);
+
+/// The server-authored path's ground clamp.
+#[allow(clippy::type_complexity, clippy::too_many_arguments)] // one Bevy system's full input set
 pub(in crate::net) fn ground_clamp_creatures(
     world: benilla_world::collision::WorldCollision,
     // The liquid query: a water-walker's floor is the surface.
@@ -860,30 +953,32 @@ pub(in crate::net) fn ground_clamp_creatures(
     // A fall's landing raises the fall height `0x602d00` reads (`0x7c60c0`).
     mut landings: MessageWriter<crate::creature_anim::HardLanding>,
     mut commands: Commands,
-    mut q: Query<
-        (
-            Entity,
-            &NetEntity,
-            Option<&Spline>,
-            &mut Transform,
-            Option<&mut GroundClamped>,
-            Has<CreatureSwimming>,
-            // HOVER and WATERWALKING both move the answer.
-            Option<&crate::net::UnitMoveModes>,
-            // [`ground_derived`]'s other Z authority, the controller.
-            Has<crate::net::Embodied>,
-            // The mover state a re-grounded unit's dead-reckoning goes on from.
-            Option<&mut crate::net::RemoteMotion>,
-            // A rider's pose is composed on its deck (`crate::transport::compose_riders`), so the
-            // clamp starts it no fall.
-            Has<crate::transport::TransportRider>,
-            // A create or movement block posed it this frame.
-            Has<FromBlock>,
-        ),
-        // A mount is a model of its unit with no movement of its own (`0x607a00`), and its
-        // `Transform` is host-local: a world probe there would sink it under the rider.
-        Without<crate::entities::mount::MountBody>,
-    >,
+    mut scratch: Local<ClampScratch>,
+    mut q: ParamSet<(
+        Query<
+            ClampQuery<'static>,
+            // A mount is a model of its unit with no movement of its own (`0x607a00`), and its
+            // `Transform` is host-local: a world probe there would sink it under the rider.
+            Without<crate::entities::mount::MountBody>,
+        >,
+        Query<
+            ClampQuery<'static>,
+            (
+                Without<crate::entities::mount::MountBody>,
+                Or<(
+                    With<Spline>,
+                    With<FromBlock>,
+                    Without<GroundClamped>,
+                    Changed<Transform>,
+                    Changed<crate::net::UnitMoveModes>,
+                    Added<CreatureSwimming>,
+                )>,
+            ),
+        >,
+    )>,
+    mut removed_splines: RemovedComponents<Spline>,
+    mut removed_swim: RemovedComponents<CreatureSwimming>,
+    mut removed_parked: RemovedComponents<benilla_world::rig_anim::AnimParked>,
 ) {
     let cost = clamp_cost_enabled();
     let legacy = clamp_seat_disabled();
@@ -899,21 +994,31 @@ pub(in crate::net) fn ground_clamp_creatures(
     // What re-armed a cast: the unit's seat moved (`reseat`) or the colliders changed under it
     // (`armed`); a nonzero steady-state `armed` means the collider set is churning.
     let (mut reseat, mut armed) = (0u32, 0u32);
+    let ClampScratch {
+        initialized,
+        jobs,
+        active,
+        visited: seen,
+        extra,
+    } = &mut *scratch;
+    jobs.clear();
+    let full_scan = !*initialized || epoch.is_changed() || legacy || cost;
+    *initialized = true;
 
-    for (
-        entity,
-        net,
-        spline,
-        mut t,
-        mut clamped,
-        swimming,
-        modes,
-        embodied,
-        mut motion,
-        rider,
-        from_block,
-    ) in &mut q
-    {
+    let mut visit_unit = |jobs: &mut Vec<ClampJob>,
+                          active: &mut bevy::ecs::entity::EntityHashSet,
+                          entity: Entity,
+                          net: &NetEntity,
+                          spline: Option<&Spline>,
+                          mut t: Mut<'_, Transform>,
+                          mut clamped: Option<Mut<'_, GroundClamped>>,
+                          swimming: bool,
+                          modes: Option<&crate::net::UnitMoveModes>,
+                          embodied: bool,
+                          mut motion: Option<Mut<'_, crate::net::RemoteMotion>>,
+                          rider: bool,
+                          from_block: bool,
+                          parked: bool| {
         visited += 1;
         // The block's fall start is the status's, taken at this visit or not at all: a mover the
         // block left moving, swimming or on a path starts none (`0x61943c`).
@@ -928,8 +1033,9 @@ pub(in crate::net) fn ground_clamp_creatures(
             embodied,
             self_moving,
         ) {
+            active.remove(&entity);
             skipped += 1;
-            continue; // somebody else owns this body's Z
+            return; // somebody else owns this body's Z
         }
         if spline.is_some_and(|s| !s.grounded) {
             // A flying path is authoritative on Z; its end starts a fall (`0x7c6c00`).
@@ -945,18 +1051,34 @@ pub(in crate::net) fn ground_clamp_creatures(
                 swam: false,
                 flew: true,
             };
-            match clamped.as_deref_mut() {
-                Some(c) => *c = state,
+            active.insert(entity);
+            match clamped {
+                Some(mut c) => {
+                    let cur = c.as_ref();
+                    if cur.xz != state.xz
+                        || cur.seat_y != state.seat_y
+                        || cur.y_written != state.y_written
+                        || cur.hit != state.hit
+                        || cur.epoch != state.epoch
+                        || cur.modes != state.modes
+                        || cur.path != state.path
+                        || cur.fall.is_some()
+                        || cur.swam != state.swam
+                        || cur.flew != state.flew
+                    {
+                        *c = state;
+                    }
+                }
                 None => {
                     commands.entity(entity).insert(state);
                 }
             }
             skipped += 1;
-            continue;
+            return;
         }
         if spline.is_some_and(|s| s.deck.is_some()) {
             skipped += 1;
-            continue; // a deck path: no terrain under a deck, and the wire Z is deck-local
+            return; // a deck path: no terrain under a deck, and the wire Z is deck-local
         }
         if swimming {
             // The swim start lands a fall (`0x7c6e50` → `0x7c6290`); its end will start one.
@@ -967,10 +1089,39 @@ pub(in crate::net) fn ground_clamp_creatures(
                 c.fall = None;
                 c.swam = true;
             }
+            active.insert(entity);
             skipped += 1;
-            continue; // in-liquid: the wire Z is the creature's swim depth
+            return; // in-liquid: the wire Z is the creature's swim depth
         }
         let xz = [t.translation.x, t.translation.z];
+        // Fast path for settled idle creatures: skip `granted`/`move_word`/`water_walking` work
+        // when no spline is active, no create/movement block arrived, and the pose is unchanged.
+        if spline.is_none() && !from_block && !legacy {
+            if let Some(c) = clamped.as_deref() {
+                if !c.swam
+                    && !c.flew
+                    && c.path.is_none()
+                    && c.fall.is_none()
+                    && c.xz == xz
+                    && c.y_written == t.translation.y
+                {
+                    active.remove(&entity);
+                    held += 1;
+                    return;
+                }
+            }
+        }
+        // Off-screen / PVS-culled walking spline creatures keep the server's path Z instead of
+        // running multi-sweep Avian `walker_step` queries; clearing `path` ensures a single-ray
+        // settle runs as soon as they re-enter the padded frustum.
+        if spline.is_some() && parked {
+            if let Some(c) = clamped.as_deref_mut().filter(|c| c.path.is_some()) {
+                c.path = None;
+            }
+            active.remove(&entity);
+            skipped += 1;
+            return;
+        }
         // The granted modes change the ray's answer, so they join the cache gate below.
         let granted = modes.copied().unwrap_or_default();
         // A Y other than the one our last clamp left was written by the unit's position owner and
@@ -1044,7 +1195,8 @@ pub(in crate::net) fn ground_clamp_creatures(
                         flew: false,
                     };
                 }
-                continue;
+                active.remove(&entity);
+                return;
             }
             if let Some(fall) = same_pose.and_then(|c| c.fall).filter(|_| !starts) {
                 let class = benilla_world::collision::WorldCollision::UNIT_MOVER_CLASS
@@ -1088,14 +1240,25 @@ pub(in crate::net) fn ground_clamp_creatures(
                     c.y_written = t.translation.y;
                     c.fall = fall;
                 }
-                continue;
+                if fall.is_some() {
+                    active.insert(entity);
+                } else {
+                    active.remove(&entity);
+                }
+                return;
             }
             if same_pose.is_some() && !starts {
+                active.remove(&entity);
                 held += 1;
-                continue; // not integrated: it stands
+                return; // not integrated: it stands
             }
             // Any other pose, the relay's among them, stands as sent.
             let starts = starts && !rider && move_word & FALL_REFUSED == 0;
+            if starts {
+                active.insert(entity);
+            } else {
+                active.remove(&entity);
+            }
             let state = GroundClamped {
                 xz,
                 seat_y: t.translation.y,
@@ -1111,13 +1274,28 @@ pub(in crate::net) fn ground_clamp_creatures(
                 swam: false,
                 flew: false,
             };
-            match clamped.as_deref_mut() {
-                Some(c) => *c = state,
+            match clamped {
+                Some(mut c) => {
+                    let cur = c.as_ref();
+                    if cur.xz != state.xz
+                        || cur.seat_y != state.seat_y
+                        || cur.y_written != state.y_written
+                        || cur.hit != state.hit
+                        || cur.epoch != state.epoch
+                        || cur.modes != state.modes
+                        || cur.path != state.path
+                        || cur.fall.is_some()
+                        || cur.swam != state.swam
+                        || cur.flew != state.flew
+                    {
+                        *c = state;
+                    }
+                }
                 None => {
                     commands.entity(entity).insert(state);
                 }
             }
-            continue;
+            return;
         }
         // The cast gate: same XZ, same collider epoch, same modes, and our own answer still the Y
         // standing here, so the ray cannot answer differently. A miss never caches.
@@ -1128,8 +1306,11 @@ pub(in crate::net) fn ground_clamp_creatures(
                 c.y_written == t.translation.y && c.epoch == epoch.get() && c.modes == granted
             };
             if c.hit && c.path == spline.map(|s| (s.id, s.start)) && c.xz == xz && same_question {
+                if c.path.is_some() {
+                    active.insert(entity);
+                }
                 held += 1;
-                continue;
+                return;
             }
             if cost && !legacy {
                 if c.xz == xz && c.seat_y == seat_y {
@@ -1139,7 +1320,6 @@ pub(in crate::net) fn ground_clamp_creatures(
                 }
             }
         }
-        let water = water_at(t.translation);
         // A continuing walker takes the swept step from last frame's pose with Δz = 0 (step-up
         // `H` 2.0) and keeps only Y, so it rides a hill its chord cuts under. A new path settles
         // down from its seat (`0x636dcd`-`0x636e45`, `d·1.849 + 1/36`).
@@ -1149,69 +1329,199 @@ pub(in crate::net) fn ground_clamp_creatures(
             .filter(|c| c.path == path)
             .map(|c| (c.xz, c.y_written));
         cast += 1;
-        let (y, hit_ground) = if let Some((pxz, py)) = continuing {
+        if continuing.is_some() {
             swept += 1;
-            let g = walker_step(&world, &capsule.0, (pxz, py), xz, hover, water);
-            let delta = Vec3::new(xz[0] - pxz[0], 0.0, xz[1] - pxz[1]);
-            // A sweep that finds no floor holds the server's pose, as `grounded_y` does: the step's
-            // no-floor drop would ratchet below a surface the one-sided cast cannot find again.
-            let y = g.y.unwrap_or(seat_y);
-            if benilla_assets::trace::enabled_for("clmp")
-                && clamp_trace_display().is_some_and(|d| net.display_id == Some(d))
-            {
+        }
+        jobs.push(ClampJob {
+            entity,
+            display_id: net.display_id,
+            xz,
+            translation: t.translation,
+            seat_y,
+            granted,
+            water_walking,
+            hover,
+            path,
+            continuing,
+            y: seat_y,
+            hit_ground: false,
+            noflr: false,
+            floor: None,
+        });
+    };
+
+    if full_scan {
+        let _ = removed_splines.read().last();
+        let _ = removed_swim.read().last();
+        let _ = removed_parked.read().last();
+        active.clear();
+        for (
+            entity,
+            net,
+            spline,
+            t,
+            clamped,
+            swimming,
+            modes,
+            embodied,
+            motion,
+            rider,
+            from_block,
+            parked,
+        ) in q.p0().iter_mut()
+        {
+            visit_unit(
+                jobs, active, entity, net, spline, t, clamped, swimming, modes, embodied, motion,
+                rider, from_block, parked,
+            );
+        }
+    } else {
+        seen.clear();
+        for (
+            entity,
+            net,
+            spline,
+            t,
+            clamped,
+            swimming,
+            modes,
+            embodied,
+            motion,
+            rider,
+            from_block,
+            parked,
+        ) in q.p1().iter_mut()
+        {
+            seen.insert(entity);
+            visit_unit(
+                jobs, active, entity, net, spline, t, clamped, swimming, modes, embodied, motion,
+                rider, from_block, parked,
+            );
+        }
+        extra.clear();
+        for &e in active.iter() {
+            if !seen.contains(&e) {
+                extra.push(e);
+            }
+        }
+        for e in removed_splines
+            .read()
+            .chain(removed_swim.read())
+            .chain(removed_parked.read())
+        {
+            if seen.insert(e) && !active.contains(&e) {
+                extra.push(e);
+            }
+        }
+        if !extra.is_empty() {
+            let mut all = q.p0();
+            for &e in extra.iter() {
+                if let Ok((
+                    entity,
+                    net,
+                    spline,
+                    t,
+                    clamped,
+                    swimming,
+                    modes,
+                    embodied,
+                    motion,
+                    rider,
+                    from_block,
+                    parked,
+                )) = all.get_mut(e)
+                {
+                    visit_unit(
+                        jobs, active, entity, net, spline, t, clamped, swimming, modes, embodied,
+                        motion, rider, from_block, parked,
+                    );
+                } else {
+                    active.remove(&e);
+                }
+            }
+        }
+    }
+
+    // Evaluate all pending spline sweeps/rays; parallelize across worker threads when two or more
+    // creatures are moving simultaneously (each Avian3D capsule sweep is ~80–100 µs).
+    if jobs.len() >= 2 {
+        let pool = bevy::tasks::ComputeTaskPool::get();
+        let threads = pool.thread_num().max(1);
+        let chunk_size = jobs.len().div_ceil(threads).max(1);
+        let world_ref = &world;
+        let points_ref = &points;
+        let cap_ref = &capsule.0;
+        pool.scope(|s| {
+            for chunk in jobs.chunks_mut(chunk_size) {
+                s.spawn(async move {
+                    for job in chunk {
+                        eval_clamp_job(job, world_ref, points_ref, cap_ref);
+                    }
+                });
+            }
+        });
+    } else {
+        for job in jobs.iter_mut() {
+            eval_clamp_job(job, &world, &points, &capsule.0);
+        }
+    }
+
+    let trace_clmp = benilla_assets::trace::enabled_for("clmp");
+    if !jobs.is_empty() {
+        let mut all = q.p0();
+        for job in jobs.iter() {
+            let Ok((_, _, _, mut t, mut clamped, _, _, _, mut motion, _, _, _)) =
+                all.get_mut(job.entity)
+            else {
+                continue;
+            };
+            if job.path.is_some() {
+                active.insert(job.entity);
+            } else {
+                active.remove(&job.entity);
+            }
+        let (y, hit_ground) = (job.y, job.hit_ground);
+        if let Some((pxz, py)) = job.continuing {
+            if trace_clmp && clamp_trace_display().is_some_and(|d| job.display_id == Some(d)) {
+                let delta = Vec3::new(job.xz[0] - pxz[0], 0.0, job.xz[1] - pxz[1]);
                 let z_of = |y: f32| bevy_to_wow(Vec3::new(0.0, y, 0.0))[2];
                 benilla_assets::trace::line(
                     "clmp",
                     &format!(
                         "display={} walk from_z={:.3} seat_z={:.3} d={:.3} ground={} z={:.3}",
-                        net.display_id.unwrap_or(0),
+                        job.display_id.unwrap_or(0),
                         z_of(py),
-                        z_of(seat_y),
+                        z_of(job.seat_y),
                         delta.length(),
-                        g.ground as u8,
+                        hit_ground as u8,
                         z_of(y),
                     ),
                 );
             }
-            if g.y.is_none() {
+            if job.noflr {
                 noflr += 1;
-                if seat_y - y > 1.0e-4 {
+                if job.seat_y - y > 1.0e-4 {
                     ratchet += 1;
-                    if seat_y - y > deepest {
-                        deepest = seat_y - y;
-                        worst = Some((net.display_id.unwrap_or(0), xz, y));
+                    if job.seat_y - y > deepest {
+                        deepest = job.seat_y - y;
+                        worst = Some((job.display_id.unwrap_or(0), job.xz, y));
                     }
                 }
             }
-            (y, g.ground)
-        } else {
-            // A new path's first frame settles from its seat, at most [`PATH_SETTLE_DOWN`], and a
-            // miss holds the seat. The settle sweeps the mover volume, whose foot is a pyramid
-            // `1.849·r` tall on the feet (`0x631440`), a face up to 1/36 yd behind it still
-            // counting (`0x632910`): a face already inside it stops the sweep at once.
-            let band = FOOT_RISE * crate::player::CAPSULE_RADIUS + FOOT_SLACK;
-            let origin = Vec3::new(t.translation.x, seat_y + band, t.translation.z);
-            // One-sided, as the player mover grounds: a face wound away is no floor.
-            let hit = world.ray_body(origin, Dir3::NEG_Y, band + PATH_SETTLE_DOWN);
-            let floor = hit.as_ref().map(|h| (origin.y - h.distance).min(seat_y));
-            let y = grounded_y(seat_y, floor, water, hover);
-            if benilla_assets::trace::enabled_for("clmp")
-                && clamp_trace_display().is_some_and(|d| net.display_id == Some(d))
-            {
-                let z_of = |y: f32| bevy_to_wow(Vec3::new(0.0, y, 0.0))[2];
-                benilla_assets::trace::line(
-                    "clmp",
-                    &format!(
-                        "display={} path-start seat_z={:.3} floor_z={} z={:.3}",
-                        net.display_id.unwrap_or(0),
-                        z_of(seat_y),
-                        floor.map_or("-".to_string(), |f| format!("{:.3}", z_of(f))),
-                        z_of(y),
-                    ),
-                );
-            }
-            (y, hit.is_some())
-        };
+        } else if trace_clmp && clamp_trace_display().is_some_and(|d| job.display_id == Some(d)) {
+            let z_of = |y: f32| bevy_to_wow(Vec3::new(0.0, y, 0.0))[2];
+            benilla_assets::trace::line(
+                "clmp",
+                &format!(
+                    "display={} path-start seat_z={:.3} floor_z={} z={:.3}",
+                    job.display_id.unwrap_or(0),
+                    z_of(job.seat_y),
+                    job.floor
+                        .map_or("-".to_string(), |f| format!("{:.3}", z_of(f))),
+                    z_of(y),
+                ),
+            );
+        }
         if hit_ground {
             hit_n += 1;
         }
@@ -1227,13 +1537,13 @@ pub(in crate::net) fn ground_clamp_creatures(
             }
         }
         let state = GroundClamped {
-            xz,
-            seat_y,
+            xz: job.xz,
+            seat_y: job.seat_y,
             y_written: t.translation.y,
             hit: hit_ground,
             epoch: epoch.get(),
-            modes: granted,
-            path,
+            modes: job.granted,
+            path: job.path,
             fall: None,
             swam: false,
             flew: false,
@@ -1241,9 +1551,10 @@ pub(in crate::net) fn ground_clamp_creatures(
         match clamped.as_deref_mut() {
             Some(c) => *c = state,
             None => {
-                commands.entity(entity).insert(state);
+                commands.entity(job.entity).insert(state);
             }
         }
+    }
     }
 
     if let Some(t0) = t0 {

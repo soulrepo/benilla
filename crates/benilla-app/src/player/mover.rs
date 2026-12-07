@@ -559,6 +559,7 @@ pub(crate) fn grounded_step(
         StepAttempt {
             contact: None,
             verdict: StepVerdict::NoFace,
+            ahead_clear: false,
         }
     };
     if let Some((point, n)) = attempt.contact {
@@ -604,33 +605,48 @@ pub(crate) fn grounded_step(
     };
     let start = center + Vec3::Y * popped.unwrap_or(0.0);
     let mut rode = false;
-    let out = world.slide_mover(
-        capsule,
-        start,
-        horiz_vel,
-        dt,
-        &MoveAndSlideConfig::default(),
-        |hit| {
-            if let Some(ride) = walkable_ride_velocity(**hit.normal, *hit.velocity) {
-                *hit.velocity = ride;
-                return MoveAndSlideHitResponse::Accept;
-            }
-            // The skirt, on a certified low edge only, up to the certification's landing height;
-            // the snap takes back any overshoot.
-            if ride_to.is_some_and(|ceiling| hit.position.y < ceiling) {
-                if let Some(up) = foot_cone_ride(**hit.normal, *hit.velocity) {
-                    *hit.velocity = up;
-                    rode = true;
-                    return MoveAndSlideHitResponse::Accept;
-                }
-            }
-            if let Some(followed) = steep_contact_shear(**hit.normal, *hit.velocity) {
-                *hit.velocity = followed;
-            }
-            MoveAndSlideHitResponse::Accept
-        },
-    );
-    let mut slid = out.position;
+    let sweep = horiz_vel * dt.as_secs_f32();
+    let sweep_len = sweep.length();
+    // Skip `slide_mover` when either the sweep is below `move_and_slide`'s `MIN_DISTANCE` (1e-4)
+    // or `step_up` already proved the exact same horizontal sweep from `center` hit nothing at a
+    // skin width >= `slide_mover`'s default skin width (~33% fewer capsule sweeps on flat ground).
+    let mut slid = if sweep_len < 1e-4 {
+        start
+    } else if attempt.ahead_clear
+        && popped.is_none()
+        && world.default_slide_skin_width() <= SKIN_WIDTH
+    {
+        start + sweep
+    } else {
+        world
+            .slide_mover(
+                capsule,
+                start,
+                horiz_vel,
+                dt,
+                &MoveAndSlideConfig::default(),
+                |hit| {
+                    if let Some(ride) = walkable_ride_velocity(**hit.normal, *hit.velocity) {
+                        *hit.velocity = ride;
+                        return MoveAndSlideHitResponse::Accept;
+                    }
+                    // The skirt, on a certified low edge only, up to the certification's landing
+                    // height; the snap takes back any overshoot.
+                    if ride_to.is_some_and(|ceiling| hit.position.y < ceiling) {
+                        if let Some(up) = foot_cone_ride(**hit.normal, *hit.velocity) {
+                            *hit.velocity = up;
+                            rode = true;
+                            return MoveAndSlideHitResponse::Accept;
+                        }
+                    }
+                    if let Some(followed) = steep_contact_shear(**hit.normal, *hit.velocity) {
+                        *hit.velocity = followed;
+                    }
+                    MoveAndSlideHitResponse::Accept
+                },
+            )
+            .position
+    };
     // The step-down snap, the reference's step-vs-fall election (`0x6367b0`): it reaches
     // `travel · slope + slack` below, plus `H` on a steep support (`0x636dfc`) or a pop, plus the
     // hover offset (`0x633e35`), and settles only onto a walkable floor. A deeper drop is a fall,
@@ -881,6 +897,8 @@ pub(crate) struct StepAttempt {
     /// The face's contact point and authored normal; `None` when there was nothing to step.
     pub(crate) contact: Option<(Vec3, Vec3)>,
     pub(crate) verdict: StepVerdict,
+    /// True when the initial `cast(center, dir_h * look)` hit nothing at all.
+    pub(crate) ahead_clear: bool,
 }
 
 /// The step-up certification, a standard kinematic-controller probe rather than the reference
@@ -897,14 +915,15 @@ pub(crate) fn step_up(
     advance: f32,
     rise: f32,
 ) -> StepAttempt {
-    let none = |verdict| StepAttempt {
+    let none = |verdict, ahead_clear| StepAttempt {
         contact: None,
         verdict,
+        ahead_clear,
     };
     // A steep face opposing the motion within `look`. The reference has no incidence gate; a
     // graze nets zero in the settle.
     let Some(ahead) = cast(center, dir_h * look) else {
-        return none(StepVerdict::NoFace);
+        return none(StepVerdict::NoFace, true);
     };
     // The face's own normal: `0x6334a0` classifies the hit's record (`0x6334e6`), not a contact.
     // With `0x4000000` clear it sends every non-walkable record to the step probe (`0x636b6e`), a
@@ -912,11 +931,12 @@ pub(crate) fn step_up(
     // more than 50° at the box's top (`0x63353c`-`0x633595`), where a level sweep meets one.
     let n = ahead.face_normal;
     if n.y >= GROUND_COS || n.y < -GROUND_COS || n.dot(dir_h) >= 0.0 {
-        return none(StepVerdict::NoFace);
+        return none(StepVerdict::NoFace, false);
     }
     let at = |verdict| StepAttempt {
         contact: Some((ahead.point1, n)),
         verdict,
+        ahead_clear: false,
     };
 
     // Rise: the free headroom, at most `rise`.
