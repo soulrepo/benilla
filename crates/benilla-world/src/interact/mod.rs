@@ -147,8 +147,16 @@ pub struct DoodadOccluders<'w, 's> {
 impl DoodadOccluders<'_, '_> {
     /// The distance along `ray` to the nearest occluding doodad batch.
     pub fn nearest(&self, ray: Ray3d) -> Option<f32> {
+        self.nearest_within(ray, None)
+    }
+
+    /// The distance along `ray` to the nearest occluding doodad batch strictly within
+    /// `max_distance` (when given), letting an earlier terrain/WMO collider hit prune farther
+    /// doodad AABBs before narrow-phase triangle tests.
+    pub fn nearest_within(&self, ray: Ray3d, max_distance: Option<f32>) -> Option<f32> {
         let (origin, dir) = (ray.origin, *ray.direction);
-        let mut best: Option<f32> = None;
+        let mut best: Option<f32> = max_distance;
+        let mut hit_any = false;
         let beyond = |best: Option<f32>, entry: Option<f32>| match entry {
             None => true,
             Some(t) => best.is_some_and(|b| t > b),
@@ -161,7 +169,10 @@ impl DoodadOccluders<'_, '_> {
                 continue;
             }
             if let Some(hit) = pick::ray_member_at(&mesh.0, gt, ray) {
-                best = Some(best.map_or(hit.distance, |b| b.min(hit.distance)));
+                if best.is_none_or(|b| hit.distance <= b) {
+                    best = Some(hit.distance);
+                    hit_any = true;
+                }
             }
         }
         for (blob, gt, vis, aabb) in &self.blobs {
@@ -175,13 +186,19 @@ impl DoodadOccluders<'_, '_> {
                     continue;
                 }
                 if let Some(hit) = pick::ray_member(&m.geometry, m.transform, ray) {
-                    best = Some(best.map_or(hit.distance, |b| b.min(hit.distance)));
+                    if best.is_none_or(|b| hit.distance <= b) {
+                        best = Some(hit.distance);
+                        hit_any = true;
+                    }
                 }
             }
         }
         if let Some(d) = self.gx.as_deref().and_then(|gx| gx.nearest_occluder(ray)) {
-            best = Some(best.map_or(d, |b| b.min(d)));
+            if best.is_none_or(|b| d <= b) {
+                best = Some(d);
+                hit_any = true;
+            }
         }
-        best
+        hit_any.then_some(best).flatten()
     }
 }

@@ -317,10 +317,28 @@ pub(crate) fn apply_unit_edits(world: &mut World) {
     let Some(queued) = world.get_resource::<UnitEdits>() else {
         return;
     };
-    let edits = std::mem::take(&mut *queued.queue());
-    let runs = std::mem::take(&mut *queued.runs());
-    apply(world, edits);
-    run_all(world, runs);
+    let edits = {
+        let mut q = queued.queue();
+        if q.is_empty() {
+            Vec::new()
+        } else {
+            std::mem::take(&mut *q)
+        }
+    };
+    let runs = {
+        let mut r = queued.runs();
+        if r.is_empty() {
+            Vec::new()
+        } else {
+            std::mem::take(&mut *r)
+        }
+    };
+    if !edits.is_empty() {
+        apply(world, edits);
+    }
+    if !runs.is_empty() {
+        run_all(world, runs);
+    }
 }
 
 /// The pass's end: the queue as one command, so it applies at the sync point ahead of the systems

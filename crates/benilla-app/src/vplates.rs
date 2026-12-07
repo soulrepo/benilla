@@ -395,7 +395,9 @@ fn drive_vplates(
     mut mouse_told: Local<crate::ui_script::VmMemo<Option<bool>>>,
     mut veto_told: Local<crate::ui_script::VmMemo<Option<bool>>>,
     mut retired_told: Local<crate::ui_script::VmMemo<bool>>,
+    mut states: Local<Vec<PlateState>>,
 ) {
+    states.clear();
     // The plates' widgets change after the turn, with the host lent: each plate's `OnShow` and
     // `OnHide` run in place as the walk shows or hides it, so a call one makes applies inside its
     // verb.
@@ -502,13 +504,14 @@ fn drive_vplates(
         let scale = window.map_or(1.0, |w| w.scale_factor());
         // Everything below is in window px, divided by this once for the widget layer's root units.
         let seam = window.map_or(1.0, |w| crate::ui_script::seam_scale(w.height()));
-        let mut states: Vec<PlateState> = Vec::new();
 
         // Plates seat in squared-distance order from the gx point (0.4, 0.3), Y mirrored from the
         // reference's Y-up space (`0x608870`, `0x6089a0`, walked by `0x608ce0`); each later plate
         // is solved off those already claimed. The undamped diagonal: this is position, not size.
         let diag = viewport.length();
         let sort_pt = Vec2::new(0.4 * diag, viewport.y - 0.3 * diag);
+        let cam_pos = cam_pose.translation;
+        let cam_fwd = *cam_pose.forward();
         let mut cands = Vec::new();
         for (entity, net, guid, tf, store) in &world.units {
             // The camera's own unit (`0x60f68c`); our body is a candidate while we are attached to
@@ -516,13 +519,19 @@ fn drive_vplates(
             if !matches!(net.kind, EntityKind::Unit | EntityKind::Player) || entity == centre {
                 continue;
             }
+            // Measured from the camera's unit (`0x60f780`-`0x60f7b8`); check distance before
+            // `world.drawn.unit` so distant units skip visibility/children lookups.
+            if (tf.translation - centre_pos).length_squared() > MAX_DIST_SQ {
+                continue;
+            }
+            // Behind the camera by a generous margin (covering tall models/mounts) skips both
+            // `world.drawn.unit` and the 5-query `overhead_anchor` lookup.
+            if (tf.translation - cam_pos).dot(cam_fwd) < -5.0 {
+                continue;
+            }
             // The unit's scene node, drawn in the last render (`0x60f63b`-`0x60f650`): culled by
             // the frustum, or with no model yet, it has no plate.
             if !world.drawn.unit(entity) {
-                continue;
-            }
-            // Measured from the camera's unit (`0x60f780`-`0x60f7b8`).
-            if (tf.translation - centre_pos).length_squared() > MAX_DIST_SQ {
                 continue;
             }
             // Behind the camera or outside the viewport there is no plate: `0x60f600` destroys it
@@ -687,7 +696,6 @@ fn drive_vplates(
                 // seam, which the shared text arm would otherwise scale it by.
                 shadow_offset: 1.0 / seam,
             },
-            states,
         )
     });
     vm.run(|script| {
@@ -702,7 +710,7 @@ fn drive_vplates(
                     script.retire_nameplates();
                 }
             }
-            PlateStep::Sync(geometry, states) => {
+            PlateStep::Sync(geometry) => {
                 *retired = false;
                 script.sync_nameplates(geometry, &states);
             }
@@ -851,8 +859,8 @@ pub(crate) fn sync_plates_for_test(script: &mut benilla_ui::script::UiScript, ke
 enum PlateStep {
     /// Hide every live plate and return it to the pool.
     Retire,
-    /// Seat these plates at this geometry.
-    Sync(PlateGeometry, Vec<PlateState>),
+    /// Seat the plates collected in the local buffer at this geometry.
+    Sync(PlateGeometry),
 }
 
 /// The plate driver's set; the overhead-name driver runs after it.

@@ -55,7 +55,7 @@ impl OcclusionTrace<'_, '_> {
                 &|e| self.occluders.contains(e),
             )
             .map(|hit| hit.distance);
-        let nearest = match (collider, self.doodads.nearest(ray)) {
+        let nearest = match (collider, self.doodads.nearest_within(ray, collider)) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         };
@@ -81,6 +81,9 @@ fn cursor_ray(
 pub(super) fn update_pick_occlusion(
     camera: Query<(&Camera, &GlobalTransform), With<WorldCamera>>,
     window: Query<&Window, With<PrimaryWindow>>,
+    rig: Option<Res<CameraControl>>,
+    pointer_over_ui: Option<Res<PointerOverUi>>,
+    targeting: Option<Res<crate::spell::SpellTargeting>>,
     trace: OcclusionTrace,
     probe: Res<super::hover_probe::ProbeAim>,
     mut occlusion: ResMut<PickOcclusion>,
@@ -89,14 +92,38 @@ pub(super) fn update_pick_occlusion(
     let Ok(window) = window.single() else {
         return;
     };
+    let probe_aim = probe.now();
+    if probe_aim.is_none() {
+        if rig.as_deref().is_some_and(CameraControl::is_looking) {
+            return;
+        }
+        let ground_reticle = targeting
+            .as_deref()
+            .is_some_and(|t| t.wants(crate::spell::targeting::TargetingWants::Location));
+        if pointer_over_ui.as_deref().is_some_and(|p| p.0) && !ground_reticle {
+            return;
+        }
+    }
     // A cursorless window traces from the hover probe's aim, as the picks do.
-    let Some(cursor) = window.cursor_position().or_else(|| probe.now()) else {
+    let Some(cursor) = window.cursor_position().or(probe_aim) else {
         return;
     };
     let Some(ray) = cursor_ray(&camera, cursor) else {
         return;
     };
     *occlusion = trace.trace(ray);
+}
+
+/// Fast maximum column norm of `gt`'s linear 3×3 matrix (equals `gt.scale().max_element()` for
+/// every rigid rotation × scale transform without a full polar/quaternion decomposition).
+#[inline]
+fn max_axis_scale(gt: &GlobalTransform) -> f32 {
+    let m = gt.affine().matrix3;
+    m.x_axis
+        .length_squared()
+        .max(m.y_axis.length_squared())
+        .max(m.z_axis.length_squared())
+        .sqrt()
 }
 
 /// The hover probe's aim for the frame, then the cursor ray's world trace from it, so the trace
@@ -348,14 +375,14 @@ impl UnitPicker<'_, '_> {
         for (entity, is_self, gt, net, anims, drv, store, children, mount_child, drawn, held) in
             roots.iter()
         {
+            // Not drawn, not clickable. Checked before `is_candidate` / `skinless` / broad phase
+            // so an undrawn unit is excluded cheaply everywhere.
+            if !drawn.is_none_or(|v| v.get()) {
+                continue;
+            }
             // Units, players and corpses: the reference picks every CGObject in one trace and
             // switches on type at the end, below.
             if !target_state.is_candidate(entity, net.kind, is_self, store) {
-                continue;
-            }
-            // Not drawn, not clickable. Checked before `skinless` / broad phase so an undrawn
-            // unit is excluded everywhere.
-            if !drawn.is_none_or(|v| v.get()) {
                 continue;
             }
             let Some(children) = children else { continue };
@@ -376,12 +403,12 @@ impl UnitPicker<'_, '_> {
                         let m_centre = m_gt.transform_point(mc_clip.bounds_center);
                         let rider_r = match (gt, clip) {
                             (Some(gt), Some(c)) if c.bounds_radius > 0.0 => {
-                                c.bounds_radius * gt.scale().max_element()
+                                c.bounds_radius * max_axis_scale(gt)
                             }
                             _ => 2.5,
                         };
                         let radius =
-                            mc_clip.bounds_radius * m_gt.scale().max_element() + rider_r + 2.5;
+                            mc_clip.bounds_radius * max_axis_scale(m_gt) + rider_r + 2.5;
                         let along = (m_centre - origin).dot(dir).max(0.0);
                         if (m_centre - origin - dir * along).length_squared() > radius * radius {
                             continue;
@@ -391,7 +418,7 @@ impl UnitPicker<'_, '_> {
                 }
             } else if let (Some(gt), Some(c)) = (gt, clip.filter(|c| c.bounds_radius > 0.0)) {
                 let centre = gt.transform_point(c.bounds_center);
-                let radius = c.bounds_radius * gt.scale().max_element();
+                let radius = c.bounds_radius * max_axis_scale(gt);
                 // Reject when the ray's closest approach exceeds the radius; a centre behind the
                 // origin clamps to t = 0, so a unit we stand inside stays clickable.
                 let along = (centre - origin).dot(dir).max(0.0);
