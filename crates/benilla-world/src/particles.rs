@@ -66,6 +66,9 @@ impl ParticleTuning {
 /// draw folds nothing back (`0x7b3f48` omits `rt+0x1fc`), so a moving host leaves a trail. Set
 /// (model mode): `pos`/`vel` are WoW model space, Z up, and the draw re-applies the live placement
 /// (`0x7b8aa5`/`0x7b3efb`), the rigid ride of a carried torch.
+///
+/// Geometry-particle orientation (`quat`/`angvel`) lives in a parallel `Vec` on [`ParticleEmitter`]
+/// so quad particles (99%+ of live clouds) stay 40 bytes instead of 80 bytes.
 struct Particle {
     pos: Vec3,
     vel: Vec3,
@@ -77,10 +80,6 @@ struct Particle {
     phase: u32,
     /// `particle+0xd` bit 1: the first integrate skips the follow-delta add (`0x7b2680`).
     fresh: bool,
-    /// Geometry particles only (`0x7b2420`, integrator `0x7b28e0`): stored-frame orientation and
-    /// body-frame angular velocity; a quad particle carries identity and zero.
-    quat: Quat,
-    angvel: Vec3,
 }
 
 impl ParticleEmitter {
@@ -94,8 +93,13 @@ impl ParticleEmitter {
 #[derive(Component)]
 pub struct ParticleEmitter {
     def: ParticleEmitterDef,
-    /// Model to world, Bevy space, refreshed from [`Self::owner`] when set.
+    /// Model to world, Bevy space, lazily decomposed from [`Self::placement_affine`] only when a
+    /// path needs rotation/scale (births, xy_quad, geometry models, ride fold).
     placement: Transform,
+    /// Live model-to-world affine matrix updated directly from the owner's `GlobalTransform`.
+    placement_affine: bevy::math::Affine3A,
+    /// True when [`Self::placement_affine`] moved since [`Self::placement`] was last decomposed.
+    placement_dirty: bool,
     /// World-mode particles' frame: world, or a ridden transport's deck ([`crate::ride_frame`]),
     /// as the reference divides the ride matrix out at birth (`rt+0x1fc = srcMx · A⁻¹`) and folds
     /// it back at draw (`0xcf5b68 = A · T · S`), so a rider's cloud does not trail the vehicle.
@@ -158,10 +162,21 @@ pub struct ParticleEmitter {
     /// The geometry model (`0x7b1c80`, spawn driver `0x7b5550`): when authored, particles draw as
     /// its instances instead of quads ([`model::update_model_particles`]).
     geometry: Option<Handle<benilla_assets::M2Model>>,
+    /// Parallel `(quat, angvel)` storage for geometry-model emitters only; empty for quad clouds.
+    model_orientations: Vec<(Quat, Vec3)>,
     /// One instance per drawn particle, grown on demand and hidden past the live count.
     model_instances: Vec<model::ModelInstance>,
     /// The half-extent unit ([`quads::DrawFrame::size_scale`]): a yard, or a UI tile's pixels.
     size_scale: f32,
+    /// True once the draw-set gate has been evaluated at least once; allows skipping `in_draw_set`
+    /// on still frames for BOTH gated and ungated emitters.
+    gate_evaluated: bool,
+    /// Cached `EmitterFade::distance_alpha` from the last gate evaluation.
+    cached_fade_alpha: f32,
+    /// Cached `(test_pos, eye_submerged, far)` verdict from [`sim::model_far_side`].
+    water_side_cache: Option<(Vec3, bool, bool)>,
+    /// The owner's last `GlobalTransform` copied into `placement_affine`.
+    last_owner_gt: Option<GlobalTransform>,
     /// The render-target rectangle, in pixels, this cloud is confined to ([`Self::set_clip`]).
     pub(crate) clip: Option<Vec4>,
 }
@@ -256,6 +271,7 @@ impl ParticleEmitter {
         if !frozen {
             self.gated = false;
         }
+        self.gate_evaluated = false;
     }
 
     /// Whether the owner froze this cloud, so an owner can skip a same-value write.
@@ -338,8 +354,8 @@ impl ParticleEmitter {
                 if anchored {
                     self.ride.to_world(p.pos)
                 } else {
-                    self.placement
-                        .transform_point(benilla_assets::coords::wow_to_bevy([
+                    self.placement_affine
+                        .transform_point3(benilla_assets::coords::wow_to_bevy([
                             p.pos.x, p.pos.y, p.pos.z,
                         ]))
                 }
@@ -417,7 +433,7 @@ impl EmitterFade {
     /// (`0x683f80` → `+0x180` → `+0x19c` → `emitter+0x1a8`); the draw set ends at its zero.
     pub fn distance_alpha(&self, cam_pos: Vec3) -> f32 {
         let (dx, dz) = (self.center.x - cam_pos.x, self.center.z - cam_pos.z);
-        crate::model_fade::doodad_fade_alpha(self.radius, (dx * dx + dz * dz).sqrt())
+        crate::model_fade::doodad_fade_alpha_sq(self.radius, dx * dx + dz * dz)
     }
 
     /// Whether the owner is in the frame's scene worklist, so its emitters tick and draw. The
@@ -438,13 +454,34 @@ impl EmitterFade {
         exterior_admitted: bool,
         room_admitted: bool,
     ) -> bool {
+        self.in_draw_set_lazy(
+            cam_pos,
+            cam_fwd,
+            farclip,
+            || lateral_in_frustum,
+            || exterior_admitted,
+            || room_admitted,
+        )
+    }
+
+    /// Short-circuiting [`Self::in_draw_set`]: evaluates cheap distance fade and far-clip tests
+    /// before invoking frustum, exterior-gate, or portal-room ECS lookups.
+    #[inline]
+    pub fn in_draw_set_lazy(
+        &self,
+        cam_pos: Vec3,
+        cam_fwd: Vec3,
+        farclip: f32,
+        lateral_in_frustum: impl FnOnce() -> bool,
+        exterior_admitted: impl FnOnce() -> bool,
+        room_admitted: impl FnOnce() -> bool,
+    ) -> bool {
         let (dx, dz) = (self.center.x - cam_pos.x, self.center.z - cam_pos.z);
-        let horiz = (dx * dx + dz * dz).sqrt();
-        crate::model_fade::doodad_fade_alpha(self.radius, horiz) > 0.0
+        crate::model_fade::doodad_fade_alpha_sq(self.radius, dx * dx + dz * dz) > 0.0
             && crate::view::within_farclip(farclip, cam_pos, cam_fwd, self.center, self.radius)
-            && lateral_in_frustum
-            && exterior_admitted
-            && room_admitted
+            && lateral_in_frustum()
+            && exterior_admitted()
+            && room_admitted()
     }
 
     /// Term 5 ([`crate::wmo_portal::room_admits`], failing closed when the placement is gone).
@@ -521,6 +558,8 @@ pub fn spawn_emitter(
         ParticleEmitter {
             def,
             placement,
+            placement_affine: placement.compute_affine(),
+            placement_dirty: false,
             ride: crate::ride_frame::StoredFrame::default(),
             owner,
             on_owner_loss: frames.on_owner_loss,
@@ -548,13 +587,21 @@ pub fn spawn_emitter(
             recursion: emitter.recursion.clone(),
             children: Vec::new(),
             geometry: emitter.geometry.clone(),
+            model_orientations: Vec::new(),
             model_instances: Vec::new(),
             size_scale: 1.0,
+            gate_evaluated: false,
+            cached_fade_alpha: 1.0,
+            water_side_cache: None,
+            last_owner_gt: None,
             clip: None,
         },
     ));
     if emitter.recursion.is_some() {
         spawned.insert(PendingChildren);
+    }
+    if emitter.geometry.is_some() {
+        spawned.insert(ModelParticleEmitter);
     }
     if let Some(node) = lit_node {
         spawned.insert(crate::interior::EmitterLitBy(node));
@@ -575,6 +622,11 @@ pub(crate) fn owner_last_bias(reach: f32) -> f32 {
 /// An emitter whose recursion model has not resolved, the only kind [`wire_child_emitters`] visits.
 #[derive(Component)]
 pub(crate) struct PendingChildren;
+
+/// An emitter whose particles draw a geometry model, the only kind [`model::update_model_particles`]
+/// visits.
+#[derive(Component)]
+pub(crate) struct ModelParticleEmitter;
 
 /// Once a parent's recursion model resolves, make up to 4 of its emitters (`0x7b5dfe`) the
 /// parent's children, as the reference does at the model's async-load completion (`0x7b5dd0`).

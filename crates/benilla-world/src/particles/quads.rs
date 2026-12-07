@@ -79,17 +79,33 @@ fn stored_to_world(frame: &DrawFrame, placement: &Transform, v: Vec3) -> Vec3 {
 
 /// The view-depth column of the particle matrix (`0xcf5b68`, the stored frame then minus the eye
 /// then the view, `0x7b3e41`-`0x7b3fc7`): `m02`, `m12`, `m22` and `m32`, a stored point's depth
-/// along the view's forward axis.
-fn depth_column(frame: &DrawFrame, placement: &Transform, cam: &CamBasis) -> [f32; 4] {
+/// along the view's forward axis, computed directly from the already-built `model_to_world` affine
+/// without decomposing a quaternion or evaluating `stored_to_world` four times.
+fn depth_column(
+    frame: &DrawFrame,
+    model_to_world: Option<&bevy::math::Affine3A>,
+    cam: &CamBasis,
+) -> [f32; 4] {
     let forward = cam.up.cross(cam.right);
-    let origin = stored_to_world(frame, placement, Vec3::ZERO);
-    let axis = |v: Vec3| (stored_to_world(frame, placement, v) - origin).dot(forward);
-    [
-        axis(Vec3::X),
-        axis(Vec3::Y),
-        axis(Vec3::Z),
-        (origin - cam.pos).dot(forward),
-    ]
+    if let Some(m) = model_to_world {
+        let origin = Vec3::from(m.translation);
+        [
+            Vec3::from(m.matrix3.x_axis).dot(forward),
+            Vec3::from(m.matrix3.y_axis).dot(forward),
+            Vec3::from(m.matrix3.z_axis).dot(forward),
+            (origin - cam.pos).dot(forward),
+        ]
+    } else if let Some(m) = frame.ride.matrix() {
+        let origin = Vec3::from(m.translation);
+        [
+            Vec3::from(m.matrix3.x_axis).dot(forward),
+            Vec3::from(m.matrix3.y_axis).dot(forward),
+            Vec3::from(m.matrix3.z_axis).dot(forward),
+            (origin - cam.pos).dot(forward),
+        ]
+    } else {
+        [forward.x, forward.y, forward.z, (-cam.pos).dot(forward)]
+    }
 }
 
 /// The twinklePercent draw gate; must match [`expand_quads`]'s `0x7b2adc` skip.
@@ -115,15 +131,32 @@ pub(super) fn particle_half(
     def.over_life.sample(u_age).size * def.twinkle(noise) * scale
 }
 
+/// Reusable heap + output order buffers for sorted particle emitters (`expand_quads`).
+#[derive(Default)]
+struct DepthScratch {
+    heap: Vec<(f32, usize)>,
+    order: Vec<usize>,
+}
+
+thread_local! {
+    static DEPTH_SCRATCH: std::cell::RefCell<DepthScratch> =
+        std::cell::RefCell::new(DepthScratch::default());
+}
+
 /// The order `0x7b3a10` writes a sorted cloud in, given each particle's view depth in live-list
 /// order: pushed onto a 1-based binary heap, sifted up while not below its parent (`0x7b3ac2`),
 /// then popped root first, the last entry sifted down toward the larger child, the right one on a
 /// tie (`0x7b3b87`), while it is below that child (`0x7b3b9c`). So the farthest comes first. The
 /// x87 compares count an unordered pair as below (`test ah,1`).
-fn depth_order(depths: impl Iterator<Item = f32>) -> Vec<usize> {
+fn depth_order_into(
+    depths: impl Iterator<Item = f32>,
+    heap: &mut Vec<(f32, usize)>,
+    order: &mut Vec<usize>,
+) {
     let below = |a: f32, b: f32| a.partial_cmp(&b).is_none_or(std::cmp::Ordering::is_lt);
     // Slot 0 is the heap's unused root parent.
-    let mut heap: Vec<(f32, usize)> = vec![(0.0, usize::MAX)];
+    heap.clear();
+    heap.push((0.0, usize::MAX));
     for (i, depth) in depths.enumerate() {
         heap.push((depth, i));
         let mut at = heap.len() - 1;
@@ -133,7 +166,8 @@ fn depth_order(depths: impl Iterator<Item = f32>) -> Vec<usize> {
         }
         heap[at] = (depth, i);
     }
-    let mut order = Vec::with_capacity(heap.len() - 1);
+    order.clear();
+    order.reserve(heap.len() - 1);
     while heap.len() > 1 {
         order.push(heap[1].1);
         let last = heap.pop().expect("a heap entry");
@@ -155,6 +189,13 @@ fn depth_order(depths: impl Iterator<Item = f32>) -> Vec<usize> {
         }
         heap[at] = last;
     }
+}
+
+#[cfg(test)]
+fn depth_order(depths: impl Iterator<Item = f32>) -> Vec<usize> {
+    let mut heap = Vec::new();
+    let mut order = Vec::new();
+    depth_order_into(depths, &mut heap, &mut order);
     order
 }
 
@@ -164,99 +205,188 @@ pub(super) fn expand_quads(
     def: &ParticleEmitterDef,
     particles: &[Particle],
     frame: &DrawFrame,
+    placement_affine: &bevy::math::Affine3A,
     placement: &Transform,
     cam: &CamBasis,
     out: &mut Vec<EffectVertex>,
 ) {
     let anchored = frame.anchored;
     let (cam_right, cam_up) = (cam.right, cam.up);
+    // Pre-reserve vertices for this cloud to avoid growth reallocations inside the inner loop.
+    let quads_per_particle = if def.head_tail == 2 { 2 } else { 1 };
+    out.reserve(particles.len() * quads_per_particle * 4);
     // Size takes the instance scale only when flagged (`0x7b2a50`), else the lane's size unit.
     let scale = if def.scale_size_by_instance() {
-        placement.scale.x.max(1e-4)
+        placement_affine.matrix3.x_axis.length().max(1e-4)
     } else {
         frame.size_scale
     };
+    // Model-mode transform with `wow_to_bevy([x, y, z]) = (-y, z, -x)` folded into the basis
+    // columns once per emitter, avoiding per-particle quaternion multiplies and `compute_affine`.
+    let model_to_world = (!anchored).then(|| {
+        bevy::math::Affine3A::from_mat3_translation(
+            Mat3::from_cols(
+                (-placement_affine.matrix3.z_axis).into(),
+                (-placement_affine.matrix3.x_axis).into(),
+                placement_affine.matrix3.y_axis.into(),
+            ),
+            placement_affine.translation.into(),
+        )
+    });
     // XY quads (file flag 0x1000, `0x7b41a3`) lie flat in the emitter's XY plane under the live
     // model matrix, its scale included, in both modes. The basis carries the emitter frame's
     // R(+Z, 90°) (`0x719114`) itself, since births take it at emission: X̂ to Ŷ, Ŷ to −X̂.
-    let plane_basis = def.xy_quad().then(|| {
+    let (head_base_r, head_base_u) = if def.xy_quad() {
         let s = placement.scale.x.max(1e-4);
         (
             placement.rotation * (wow_to_bevy([0.0, 1.0, 0.0]) * s),
             placement.rotation * (wow_to_bevy([-1.0, 0.0, 0.0]) * s),
         )
-    });
+    } else {
+        (cam_right, cam_up)
+    };
     // Atlas cell (`0x7b2bd5` head, `0x7b304e` tail): `col = idx & (cols − 1)`, `row = idx >>
     // log2(cols)`, cols a power of two. The row is never clamped: past the last cell V ≥ 1 and
     // the repeat sampler wraps to row 0, which 553 emitters reach at a flipbook's tail.
     let (cols, rows) = (def.tile_cols, def.tile_rows);
     let (inv_cols, inv_rows) = (1.0 / cols as f32, 1.0 / rows as f32);
+    let col_mask = cols - 1;
+    let col_shift = cols.trailing_zeros();
     let cell_uv = |idx: u16| {
-        let cx = f32::from(idx & (cols - 1));
-        let cy = f32::from(idx >> cols.trailing_zeros());
+        let cx = f32::from(idx & col_mask);
+        let cy = f32::from(idx >> col_shift);
         (
             (cx * inv_cols, (cx + 1.0) * inv_cols),
             (cy * inv_rows, (cy + 1.0) * inv_rows),
         )
     };
+    let needs_twinkle_gate = def.twinkle_percent < 1.0;
+    let needs_twinkle_scale = (def.twinkle_max - def.twinkle_min).abs() >= 1e-6;
+    let twinkle_lut = (needs_twinkle_gate || needs_twinkle_scale).then(|| &*TWINKLE_LUT);
+    let over_life = def.over_life.stepper(def.head_tail != 1, def.head_tail != 0);
+    // Fast path for the common case: unsorted, head-only, unspun, non-twinkling cloud with no
+    // ride-frame transform (campfires, torches, ambient smoke/fire/spell glows).
+    if def.head_tail == 0
+        && def.spin == 0.0
+        && twinkle_lut.is_none()
+        && !def.sorted()
+        && (model_to_world.is_some() || frame.ride.matrix().is_none())
+    {
+        let r_scaled = head_base_r * scale;
+        let u_scaled = head_base_u * scale;
+        let frame_alpha = frame.alpha;
+        for p in particles {
+            let u_age = (p.age / p.life).clamp(0.0, 1.0);
+            let ol = over_life.sample(u_age);
+            let mut rgba = ol.color;
+            rgba[3] *= frame_alpha;
+            let center = match model_to_world {
+                Some(m) => m.transform_point3(p.pos),
+                None => p.pos,
+            };
+            let r = r_scaled * ol.size;
+            let u = u_scaled * ol.size;
+            let ((u0, u1), (v0, v1)) = cell_uv(ol.head_cell);
+            let c0 = center - r - u;
+            let c1 = center + r - u;
+            let c2 = center + r + u;
+            let c3 = center - r + u;
+            out.extend_from_slice(&[
+                EffectVertex {
+                    pos: c0.to_array(),
+                    uv: [u0, v1],
+                    color: rgba,
+                },
+                EffectVertex {
+                    pos: c1.to_array(),
+                    uv: [u1, v1],
+                    color: rgba,
+                },
+                EffectVertex {
+                    pos: c2.to_array(),
+                    uv: [u1, v0],
+                    color: rgba,
+                },
+                EffectVertex {
+                    pos: c3.to_array(),
+                    uv: [u0, v0],
+                    color: rgba,
+                },
+            ]);
+        }
+        return;
+    }
     // A sorted emitter writes its particles back to front (`0x7b3a1b`), every other one in its
     // live-list order (`0x7b3bf2`); between clouds, each draw record's anchor sorts it.
-    let (mut by_depth, mut in_pool);
-    let ordered: &mut dyn Iterator<Item = &Particle> = if def.sorted() {
-        // `0x7b3a5b`: `((m22·z + m12·y) + m02·x) + m32` over the stored position, in that order.
-        let [m02, m12, m22, m32] = depth_column(frame, placement, cam);
-        by_depth = depth_order(
-            particles
-                .iter()
-                .map(|p| m22 * p.pos.z + m12 * p.pos.y + m02 * p.pos.x + m32),
-        )
-        .into_iter()
-        .map(|i| &particles[i]);
-        &mut by_depth
-    } else {
-        in_pool = particles.iter();
-        &mut in_pool
-    };
-    for p in ordered {
-        let noise = twinkle_noise(def.twinkle_speed, p.age, p.phase);
-        // The twinklePercent gate (`0x7b2adc`): below 1, a sample above it draws no quad.
-        if def.twinkle_percent < 1.0 && noise > def.twinkle_percent {
-            continue;
-        }
+    let mut emit_particle = |p: &Particle| {
+        let twinkle_mul = if let Some(lut) = twinkle_lut {
+            let idx = ((def.twinkle_speed * p.age).clamp(0.0, 255.0) as u32)
+                .wrapping_add(p.phase) as usize
+                & 0x7f;
+            let noise = lut[idx];
+            // The twinklePercent gate (`0x7b2adc`): below 1, a sample above it draws no quad.
+            if needs_twinkle_gate && noise > def.twinkle_percent {
+                return;
+            }
+            if needs_twinkle_scale {
+                def.twinkle(noise)
+            } else {
+                1.0
+            }
+        } else {
+            1.0
+        };
         let u_age = (p.age / p.life).clamp(0.0, 1.0);
-        let ol = def.over_life.sample(u_age);
+        let ol = over_life.sample(u_age);
         let (mut rgba, size) = (ol.color, ol.size);
         // The model's render alpha scales alpha alone, never RGB (`0x7b9b10`, the `0x7b9b42` fmul).
         rgba[3] *= frame.alpha;
         // Raw authored gamma RGB: additive stacks sum in gamma like the reference's bytes, and
         // the FFX chain's scene reads apply their 255 saturation (`ffx_glow.wgsl`), not this.
-        let center = particle_center(frame, placement, p);
+        let center = match model_to_world {
+            Some(m) => m.transform_point3(p.pos),
+            None => frame.ride.to_world(p.pos),
+        };
         // `size` is the half-extent (corners ±1.0, `0x7b2d0c`), times the gated twinkle and the
         // flagged instance scale; a twinkle range with min == max burns steady.
-        let half = size * def.twinkle(noise) * scale;
+        let half = size * twinkle_mul * scale;
         let mut push_quad = |corners: [Vec3; 4], quv: [[f32; 2]; 4]| {
-            for (c, t) in corners.iter().zip(quv) {
-                out.push(EffectVertex {
-                    pos: c.to_array(),
-                    uv: t,
+            out.extend_from_slice(&[
+                EffectVertex {
+                    pos: corners[0].to_array(),
+                    uv: quv[0],
                     color: rgba,
-                });
-            }
+                },
+                EffectVertex {
+                    pos: corners[1].to_array(),
+                    uv: quv[1],
+                    color: rgba,
+                },
+                EffectVertex {
+                    pos: corners[2].to_array(),
+                    uv: quv[2],
+                    color: rgba,
+                },
+                EffectVertex {
+                    pos: corners[3].to_array(),
+                    uv: quv[3],
+                    color: rgba,
+                },
+            ]);
         };
         // Head quad (particleType 0 or 2), drawn first (`0x7b2bc9`): a billboard, or the XY plane.
         if def.head_tail != 1 {
             let ((u0, u1), (v0, v1)) = cell_uv(ol.head_cell);
-            let (base_r, base_u) = plane_basis.unwrap_or((cam_right, cam_up));
             // Spin (file +0x198): in-plane by [`spin_angle`] (`0x7b2ddc`); on an XY quad this
             // is the reference's Rodrigues about the plane normal, as `normal × base_r = base_u`.
             let (r, u) = if def.spin != 0.0 {
                 let (sa, ca) = spin_angle(def.spin, p.age, p.phase).sin_cos();
                 (
-                    (base_r * ca + base_u * sa) * half,
-                    (base_u * ca - base_r * sa) * half,
+                    (head_base_r * ca + head_base_u * sa) * half,
+                    (head_base_u * ca - head_base_r * sa) * half,
                 )
             } else {
-                (base_r * half, base_u * half)
+                (head_base_r * half, head_base_u * half)
             };
             push_quad(
                 [
@@ -273,10 +403,9 @@ pub(super) fn expand_quads(
         // the velocity is view-parallel; its own flipbook cell (file +0x174..+0x17b, `0x7b3054`).
         if def.head_tail >= 1 {
             let ((u0, u1), (v0, v1)) = cell_uv(ol.tail_cell);
-            let vel_world = if anchored {
-                frame.ride.dir_to_world(p.vel)
-            } else {
-                placement.rotation * (placement.scale * wow_to_bevy(p.vel.to_array()))
+            let vel_world = match model_to_world {
+                Some(m) => m.transform_vector3(p.vel),
+                None => frame.ride.dir_to_world(p.vel),
             };
             let t_eff = if def.tail_clamps_to_age() {
                 def.tail_time.min(p.age)
@@ -312,13 +441,39 @@ pub(super) fn expand_quads(
                 );
             }
         }
+    };
+    if def.sorted() {
+        // `0x7b3a5b`: `((m22·z + m12·y) + m02·x) + m32` over the stored position, in that order.
+        let [m02, m12, m22, m32] = depth_column(frame, model_to_world.as_ref(), cam);
+        DEPTH_SCRATCH.with(|cell| {
+            let mut fallback = None;
+            let mut guard = cell.try_borrow_mut().ok();
+            let sc = match guard.as_deref_mut() {
+                Some(sc) => sc,
+                None => fallback.get_or_insert_with(DepthScratch::default),
+            };
+            depth_order_into(
+                particles
+                    .iter()
+                    .map(|p| m22 * p.pos.z + m12 * p.pos.y + m02 * p.pos.x + m32),
+                &mut sc.heap,
+                &mut sc.order,
+            );
+            for &i in &sc.order {
+                emit_particle(&particles[i]);
+            }
+        });
+    } else {
+        for p in particles {
+            emit_particle(p);
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{depth_order, expand_quads, spin_angle, CamBasis, DrawFrame, Particle};
-    use bevy::prelude::{Quat, Transform, Vec3};
+    use bevy::prelude::{Transform, Vec3};
 
     /// The `0x7b2dda` negate: only a negative angle on a bit-5 particle flips.
     #[test]
@@ -355,8 +510,6 @@ mod tests {
             life: 1.0,
             phase: 0,
             fresh: false,
-            quat: Quat::IDENTITY,
-            angvel: Vec3::ZERO,
         };
         // The camera looks down -Z: -5 is the farthest.
         let pool = [at(-1.0), at(-5.0), at(-3.0)];
@@ -375,7 +528,15 @@ mod tests {
             let mut def = crate::particles::tests::plain_def();
             def.flags = flags;
             let mut out = Vec::new();
-            expand_quads(&def, &pool, &frame, &Transform::IDENTITY, &cam, &mut out);
+            expand_quads(
+                &def,
+                &pool,
+                &frame,
+                &bevy::math::Affine3A::IDENTITY,
+                &Transform::IDENTITY,
+                &cam,
+                &mut out,
+            );
             out.chunks(4).map(|q| q[0].pos[2]).collect::<Vec<_>>()
         };
         assert_eq!(depths(0x2), [-5.0, -3.0, -1.0], "back to front");
@@ -394,8 +555,6 @@ mod tests {
             life: 1.0,
             phase: 0,
             fresh: false,
-            quat: Quat::IDENTITY,
-            angvel: Vec3::ZERO,
         };
         let pool = [at(0.5), at(0.500_000_06)];
         let cam = CamBasis {
@@ -412,7 +571,15 @@ mod tests {
         let mut def = crate::particles::tests::plain_def();
         def.flags = 0x2;
         let mut out = Vec::new();
-        expand_quads(&def, &pool, &frame, &Transform::IDENTITY, &cam, &mut out);
+        expand_quads(
+                &def,
+                &pool,
+                &frame,
+                &bevy::math::Affine3A::IDENTITY,
+                &Transform::IDENTITY,
+                &cam,
+                &mut out,
+            );
         let z: Vec<f32> = out.chunks(4).map(|q| q[0].pos[2]).collect();
         assert_eq!(z, [0.500_000_06, 0.5]);
     }
@@ -430,8 +597,6 @@ mod tests {
             life: 1.0,
             phase: 0,
             fresh: false,
-            quat: Quat::IDENTITY,
-            angvel: Vec3::ZERO,
         }];
         let cam = CamBasis {
             right: Vec3::X,
@@ -446,7 +611,15 @@ mod tests {
                 size_scale: 1.0,
             };
             let mut out = Vec::new();
-            expand_quads(&def, &pool, &frame, &Transform::IDENTITY, &cam, &mut out);
+            expand_quads(
+                &def,
+                &pool,
+                &frame,
+                &bevy::math::Affine3A::IDENTITY,
+                &Transform::IDENTITY,
+                &cam,
+                &mut out,
+            );
             out[0].color
         };
 

@@ -16,15 +16,51 @@ use super::{
     EmitterFade, OwnerLoss, Particle, ParticleEmitter, ParticleTuning, MAX_PARTICLES,
 };
 
-/// The emitter-constant inputs of one integrator step ([`integrate_particle`]).
+/// The emitter-constant inputs of one integrator step ([`integrate_particle`]), with per-step
+/// gravity, drag, and follow/tumble flags hoisted once per emitter.
 struct StepEnv {
     dt: f32,
-    gravity: f32,
-    drag: f32,
-    anchored: bool,
+    grav_pos: Vec3,
+    grav_vel: Vec3,
+    drag_f: f32,
     kill_origin: Option<Vec3>,
     /// The frame's shared follow-delta vector, stored frame (zero when unauthored).
     follow: Vec3,
+    has_follow: bool,
+}
+
+impl StepEnv {
+    #[inline]
+    fn new(
+        dt: f32,
+        gravity: f32,
+        drag: f32,
+        anchored: bool,
+        kill_origin: Option<Vec3>,
+        follow: Vec3,
+    ) -> Self {
+        let gp = -0.5 * gravity * dt * dt;
+        let gv = -gravity * dt;
+        let (grav_pos, grav_vel) = if anchored {
+            (Vec3::new(0.0, gp, 0.0), Vec3::new(0.0, gv, 0.0))
+        } else {
+            (Vec3::new(0.0, 0.0, gp), Vec3::new(0.0, 0.0, gv))
+        };
+        let drag_f = if drag != 0.0 {
+            (dt * drag).min(1.0)
+        } else {
+            0.0
+        };
+        Self {
+            dt,
+            grav_pos,
+            grav_vel,
+            drag_f,
+            kill_origin,
+            follow,
+            has_follow: follow != Vec3::ZERO,
+        }
+    }
 }
 
 /// One step of the reference integrator (`0x7b2680`): age and kill; the follow-delta add, skipped
@@ -32,8 +68,9 @@ struct StepEnv {
 /// (`pos.up −= ½·g·dt²`, `v.up −= g·dt`); drag `v −= min(dt·drag, 1)·v`. A kill-outbound emitter
 /// (`rt 0x800`) kills once `dot(stepVelocity, pos − origin) > 0`, with the pre-gravity velocity
 /// and the emitter origin in the stored frame. False is dead.
+#[inline]
 fn integrate_particle(p: &mut Particle, env: &StepEnv) -> bool {
-    let (dt, g) = (env.dt, env.gravity);
+    let dt = env.dt;
     p.age += dt;
     // Its own birth-sampled lifetime: the reference feeds each spawn the current lifespan.
     if p.age >= p.life {
@@ -42,26 +79,14 @@ fn integrate_particle(p: &mut Particle, env: &StepEnv) -> bool {
     // Follow-delta (file 0x4000, `0x7b2744`), skipped on the first integrate (particle+0xd).
     if p.fresh {
         p.fresh = false;
-    } else {
+    } else if env.has_follow {
         p.pos += env.follow;
     }
-    // Model-particle tumble (`0x7b28e0`): a body-frame Rodrigues step, skipped under 1e-4.
-    let theta = p.angvel.length();
-    if theta > 1e-4 {
-        p.quat = (p.quat * Quat::from_axis_angle(p.angvel / theta, theta * dt)).normalize();
-    }
     let step_vel = p.vel;
-    p.pos += p.vel * dt;
-    if env.anchored {
-        p.pos.y -= 0.5 * g * dt * dt;
-        p.vel.y -= g * dt;
-    } else {
-        p.pos.z -= 0.5 * g * dt * dt;
-        p.vel.z -= g * dt;
-    }
-    if env.drag != 0.0 {
-        let f = (dt * env.drag).min(1.0);
-        p.vel -= f * p.vel;
+    p.pos += p.vel * dt + env.grav_pos;
+    p.vel += env.grav_vel;
+    if env.drag_f != 0.0 {
+        p.vel -= env.drag_f * p.vel;
     }
     if let Some(origin) = env.kill_origin {
         if step_vel.dot(p.pos - origin) > 0.0 {
@@ -150,8 +175,6 @@ fn drive_child(
                 life: now.lifespan,
                 phase,
                 fresh: true,
-                quat: Quat::IDENTITY,
-                angvel: Vec3::ZERO,
             });
         }
     }
@@ -172,22 +195,34 @@ fn birth_age(is_burst: bool, dt: f32, rng: &mut u32) -> f32 {
 /// rides. Never an emitter or child-draw entity, so disjoint from the emitters' transform writes.
 #[derive(bevy::ecs::system::SystemParam)]
 pub(crate) struct Owners<'w, 's> {
-    transforms:
-        Query<'w, 's, &'static GlobalTransform, (Without<ParticleEmitter>, Without<ChildDraw>)>,
-    visibility: Query<'w, 's, &'static InheritedVisibility>,
+    transforms: Query<
+        'w,
+        's,
+        Ref<'static, GlobalTransform>,
+        (Without<ParticleEmitter>, Without<ChildDraw>),
+    >,
+    visibility: Query<'w, 's, Ref<'static, InheritedVisibility>>,
     /// The transport the owner's model rides, if any: world-mode particles' stored frame.
     rides: crate::ride_frame::RideFrames<'w, 's>,
+    /// Quick emptiness check: skips the `ParentModel` chain walk when nobody rides a transport.
+    ride_holders: Query<'w, 's, (), With<crate::ride_frame::RideFrame>>,
 }
 
 impl Owners<'_, '_> {
-    /// The owner's live world position; a frozen emitter's stored anchor goes stale.
-    fn at(&self, owner: Entity) -> Option<Vec3> {
-        self.transforms.get(owner).ok().map(|gt| gt.translation())
+    /// The owner's live world transform and whether it changed this frame.
+    fn gt_with_changed(&self, owner: Entity) -> Option<(GlobalTransform, bool)> {
+        self.transforms
+            .get(owner)
+            .ok()
+            .map(|gt| (*gt, gt.is_changed()))
     }
 
-    /// Is the owner's model undrawn (last propagate's verdict)? An unreadable owner is not hidden.
-    fn hidden(&self, owner: Entity) -> bool {
-        matches!(self.visibility.get(owner), Ok(v) if !v.get())
+    /// Is the owner's model undrawn (last propagate's verdict) and did visibility change?
+    fn hidden_with_changed(&self, owner: Entity) -> (bool, bool) {
+        match self.visibility.get(owner) {
+            Ok(v) => (!v.get(), v.is_changed()),
+            Err(_) => (false, false),
+        }
     }
 }
 
@@ -242,6 +277,7 @@ pub(crate) struct WaterInterleave<'w, 's> {
     index: Res<'w, crate::liquid::WaterIndex>,
     underwater: Res<'w, crate::liquid::Underwater>,
     rooms: Query<'w, 's, &'static crate::wmo_portal::UnitWmoRoom>,
+    changed_rooms: Query<'w, 's, (), Changed<crate::wmo_portal::UnitWmoRoom>>,
     placements: crate::liquid::RoomPlacements<'w, 's>,
     parents: Query<'w, 's, &'static ChildOf>,
 }
@@ -255,6 +291,18 @@ impl WaterInterleave<'_, '_> {
     /// The loaded surfaces changed since this system last ran, so any verdict may have moved.
     pub(crate) fn surfaces_changed(&self) -> bool {
         self.index.is_changed()
+    }
+
+    /// Any entity's WMO room verdict changed this frame.
+    pub(crate) fn rooms_changed(&self) -> bool {
+        !self.changed_rooms.is_empty()
+    }
+
+    /// True when no water surface box overlaps `point_world`'s horizontal `(x, y)` column.
+    #[inline]
+    pub(crate) fn is_dry_at(&self, point_world: Vec3) -> bool {
+        let wow = benilla_assets::coords::bevy_to_wow(point_world);
+        self.index.over(wow[0], wow[1]).is_empty()
     }
 }
 
@@ -359,11 +407,82 @@ fn scene_frozen(booth: Option<(bool, bool)>, owner_frozen: bool, draining: bool)
         || (owner_frozen && !draining)
 }
 
+/// Per-worker reusable scratch for parallel [`simulate_particles`]: each worker thread accumulates
+/// its own expanded vertices, draw specs, deferred despawns, child-draw hides, and per-model water
+/// side cache with zero lock contention, then the main thread merges them into [`EffectQuads`].
+#[derive(Default)]
+pub(crate) struct ParticleWorker {
+    verts: Vec<EffectVertex>,
+    draws: Vec<(std::ops::Range<u32>, EffectDrawSpec)>,
+    despawns: Vec<Entity>,
+    hide_children: Vec<Entity>,
+    water_cache: bevy::platform::collections::HashMap<(Entity, u32), bool>,
+    host_cache: bevy::platform::collections::HashMap<Entity, Option<(usize, f32)>>,
+}
+
+/// Shared read-only frame inputs for [`step_emitter`].
+struct SimCtx<'a, 'w, 's> {
+    world_cam: Entity,
+    cam_tf: &'a GlobalTransform,
+    frustum: &'a Frustum,
+    camera: &'a Camera,
+    projection: &'a Projection,
+    dt: f32,
+    gate_inputs_still: bool,
+    cam_pos: Vec3,
+    density: f32,
+    snap_filter: avian3d::prelude::SpatialQueryFilter,
+    cam_right: Vec3,
+    cam_up: Vec3,
+    cam_fwd: Vec3,
+    farclip: f32,
+    exterior_gate: crate::exterior_cull::ExteriorGate,
+    camera_instance: Option<Entity>,
+    gates: &'a SceneGates<'w, 's>,
+    interleave: &'a WaterInterleave<'w, 's>,
+    eye_submerged: bool,
+    water_surfaces_changed: bool,
+    water_rooms_changed: bool,
+    owners: &'a Owners<'w, 's>,
+    has_ride_frames: bool,
+    images: &'a Assets<Image>,
+    spatial: &'a SpatialQuery<'w, 's>,
+    owner_mul: &'a OwnerMultipliers<'w, 's>,
+    booth_cams: &'a Query<
+        'w,
+        's,
+        (
+            Entity,
+            &'static GlobalTransform,
+            &'static RenderLayers,
+            &'static Camera,
+            Has<super::ViewThrottled>,
+        ),
+        (
+            With<Camera3d>,
+            Without<WorldCamera>,
+            Without<ParticleEmitter>,
+            Without<ChildDraw>,
+        ),
+    >,
+    hosts: &'a Query<'w, 's, (&'static AnimationPlayer, &'static benilla_assets::ModelAnimations)>,
+}
+
+type EmitterItem<'a> = (
+    Entity,
+    Mut<'a, ParticleEmitter>,
+    Mut<'a, Transform>,
+    Mut<'a, GlobalTransform>,
+    Option<Ref<'a, EmitterFade>>,
+    Option<&'a RenderLayers>,
+    Option<&'a EffectLightOverride>,
+    Option<&'a crate::interior::EmitterLitBy>,
+);
+
 /// Per frame: emit, integrate and expand each emitter's pool into the shared stream.
 #[allow(clippy::type_complexity)] // one Bevy system's full input set
 pub(super) fn simulate_particles(
-    time: Res<Time>,
-    tuning: Res<ParticleTuning>,
+    clock: (Res<Time>, Res<ParticleTuning>),
     // The draw-set gate's scene inputs: the far-clip wall, the exterior-window test (the camera's
     // own room exempt) and the portal PVS of the rooms inside a building.
     gates: SceneGates,
@@ -413,9 +532,9 @@ pub(super) fn simulate_particles(
     booth_cams: Query<
         (
             Entity,
-            &GlobalTransform,
-            &RenderLayers,
-            &Camera,
+            &'static GlobalTransform,
+            &'static RenderLayers,
+            &'static Camera,
             Has<super::ViewThrottled>,
         ),
         (
@@ -426,9 +545,11 @@ pub(super) fn simulate_particles(
         ),
     >,
     // A hosted emitter's sequence: its host's live `AnimationPlayer` slot and clip time.
-    hosts: Query<(&AnimationPlayer, &benilla_assets::ModelAnimations)>,
+    hosts: Query<(&'static AnimationPlayer, &'static benilla_assets::ModelAnimations)>,
     mut dumps: super::dumps::Dumps,
+    mut workers: Local<bevy::utils::Parallel<ParticleWorker>>,
 ) {
+    let (time, tuning) = clock;
     let Ok((world_cam, cam_tf, frustum, camera, projection, cam_local)) = cam.single() else {
         return;
     };
@@ -456,7 +577,94 @@ pub(super) fn simulate_particles(
     let dump_frame = dumps.depth_frame(time.elapsed_secs());
     let emit_dump = dumps.emit.due(time.elapsed_secs());
 
-    for (
+    let ctx = SimCtx {
+        world_cam,
+        cam_tf: &cam_tf,
+        frustum,
+        camera,
+        projection: &projection,
+        dt,
+        gate_inputs_still,
+        cam_pos,
+        density,
+        snap_filter,
+        cam_right,
+        cam_up,
+        cam_fwd,
+        farclip,
+        exterior_gate,
+        camera_instance,
+        gates: &gates,
+        interleave: &interleave,
+        eye_submerged: interleave.eye_submerged(),
+        water_surfaces_changed: interleave.surfaces_changed(),
+        water_rooms_changed: interleave.rooms_changed(),
+        owners: &owners,
+        has_ride_frames: !owners.ride_holders.is_empty(),
+        images: &images,
+        spatial: &spatial,
+        owner_mul: &owner_mul,
+        booth_cams: &booth_cams,
+        hosts: &hosts,
+    };
+
+    for w in workers.iter_mut() {
+        w.verts.clear();
+        w.draws.clear();
+        w.despawns.clear();
+        w.hide_children.clear();
+        w.water_cache.clear();
+        w.host_cache.clear();
+    }
+
+    if dump_frame.is_none() && !emit_dump {
+        emitters
+            .par_iter_mut()
+            .batching_strategy(bevy::ecs::batching::BatchingStrategy::fixed(32))
+            .for_each_init(
+                || workers.borrow_local_mut(),
+                |worker, item| {
+                    step_emitter(&ctx, worker, item, None);
+                },
+            );
+    } else {
+        let mut worker = workers.borrow_local_mut();
+        for item in &mut emitters {
+            step_emitter(&ctx, &mut worker, item, Some((&mut dumps, dump_frame, emit_dump)));
+        }
+    }
+
+    // Merge worker outputs back into the shared effect stream and apply deferred structural ops.
+    let (mut total_verts, mut total_draws) = (0usize, 0usize);
+    for w in workers.iter_mut() {
+        if !w.draws.is_empty() {
+            total_verts += w.verts.len();
+            total_draws += w.draws.len();
+        }
+    }
+    if total_draws > 0 {
+        quads.reserve_quad_batches(total_verts, total_draws);
+    }
+    for w in workers.iter_mut() {
+        if !w.draws.is_empty() {
+            quads.extend_quad_batch(&w.verts, w.draws.drain(..));
+        }
+        w.verts.clear();
+        for e in w.despawns.drain(..) {
+            commands.entity(e).despawn();
+        }
+        for e in w.hide_children.drain(..) {
+            if let Ok((_, _, mut cv)) = child_draws.get_mut(e) {
+                *cv = Visibility::Hidden;
+            }
+        }
+    }
+}
+
+fn step_emitter(
+    ctx: &SimCtx<'_, '_, '_>,
+    worker: &mut ParticleWorker,
+    (
         entity,
         mut emitter,
         mut entity_tf,
@@ -465,336 +673,454 @@ pub(super) fn simulate_particles(
         layers,
         light_override,
         lit_by,
-    ) in &mut emitters
-    {
-        // The camera the quads face, the LOD measures from and the draw targets: a booth-layered
-        // emitter's booth camera, else the world camera.
-        let booth = layers
-            .filter(|l| !l.intersects(&RenderLayers::default()))
-            .and_then(|l| booth_cams.iter().find(|(_, _, cl, ..)| cl.intersects(l)));
-        let is_booth = booth.is_some();
-        // A frozen scene holds pool and age, pushes no quads, and hides model instances once.
-        if scene_frozen(
-            booth.map(|(_, _, _, c, throttled)| (c.is_active, throttled)),
-            emitter.frozen,
-            emitter.draining,
-        ) {
-            if !emitter.gated {
-                emitter.gated = true;
-                for slot in &emitter.model_instances {
-                    for (e, _) in &slot.meshes {
-                        if let Ok((_, _, mut cv)) = child_draws.get_mut(*e) {
-                            *cv = Visibility::Hidden;
-                        }
-                    }
+    ): EmitterItem<'_>,
+    dump: Option<(&mut super::dumps::Dumps, Option<u32>, bool)>,
+) {
+    let dt = ctx.dt;
+    // The camera the quads face, the LOD measures from and the draw targets: a booth-layered
+    // emitter's booth camera, else the world camera.
+    let booth = layers
+        .filter(|l| !l.intersects(&RenderLayers::default()))
+        .and_then(|l| ctx.booth_cams.iter().find(|(_, _, cl, ..)| cl.intersects(l)));
+    let is_booth = booth.is_some();
+    // A frozen scene holds pool and age, pushes no quads, and hides model instances once.
+    if scene_frozen(
+        booth.map(|(_, _, _, c, throttled)| (c.is_active, throttled)),
+        emitter.frozen,
+        emitter.draining,
+    ) {
+        if !emitter.gated {
+            emitter.gated = true;
+            for slot in &emitter.model_instances {
+                for &(e, _) in &slot.meshes {
+                    worker.hide_children.push(e);
                 }
             }
-            continue;
         }
-        if is_booth {
-            emitter.gated = false;
+        return;
+    }
+    if is_booth {
+        emitter.gated = false;
+    }
+    let (draw_cam, e_cam_pos, e_right, e_up) = match booth {
+        Some((cam_entity, tf, ..)) => {
+            let (_, rot, _) = tf.to_scale_rotation_translation();
+            (cam_entity, tf.translation(), rot * Vec3::X, rot * Vec3::Y)
         }
-        let (draw_cam, e_cam_pos, e_right, e_up) = match booth {
-            Some((cam_entity, tf, ..)) => {
-                let (_, rot, _) = tf.to_scale_rotation_translation();
-                (cam_entity, tf.translation(), rot * Vec3::X, rot * Vec3::Y)
+        None => (ctx.world_cam, ctx.cam_pos, ctx.cam_right, ctx.cam_up),
+    };
+    // The draw-set gate: the reference ticks an emitter only while its owner doodad is in the
+    // frame's worklist, by frustum sphere and distance-fade cutoff (`0x683f80`; the sphere is
+    // `[rec+0x68]`). Outside it pool and age freeze (`[obj+0x88]` accumulates nothing) and
+    // resume with one frame's dt. The far-clip term is needed: our projection's far plane is
+    // past `farclip`, and owners over `NEVER_FADE_RADIUS` never fade.
+    let mut prefetched_owner_gt: Option<Option<GlobalTransform>> = None;
+    if let Some(f) = fade.as_ref() {
+        let fade_changed = f.is_changed();
+        if emitter.gate_evaluated && ctx.gate_inputs_still && !fade_changed {
+            if emitter.gated {
+                return;
             }
-            None => (world_cam, cam_pos, cam_right, cam_up),
-        };
-        // The draw-set gate: the reference ticks an emitter only while its owner doodad is in the
-        // frame's worklist, by frustum sphere and distance-fade cutoff (`0x683f80`; the sphere is
-        // `[rec+0x68]`). Outside it pool and age freeze (`[obj+0x88]` accumulates nothing) and
-        // resume with one frame's dt. The far-clip term is needed: our projection's far plane is
-        // past `farclip`, and owners over `NEVER_FADE_RADIUS` never fade.
-        if let Some(f) = fade.as_ref() {
-            if emitter.gated && gate_inputs_still && !f.is_changed() {
-                continue;
-            }
-            let in_set = f.in_draw_set(
-                cam_pos,
-                cam_fwd,
-                farclip,
+        } else {
+            let in_set = f.in_draw_set_lazy(
+                ctx.cam_pos,
+                ctx.cam_fwd,
+                ctx.farclip,
                 // Lateral planes only: the depth bound is the farclip term.
-                frustum.intersects_sphere(
-                    &CullSphere {
-                        center: f.center.into(),
-                        radius: f.radius,
-                    },
-                    false,
-                ),
+                || {
+                    ctx.frustum.intersects_sphere(
+                        &CullSphere {
+                            center: f.center.into(),
+                            radius: f.radius,
+                        },
+                        false,
+                    )
+                },
                 // From inside a WMO, a doodad outside is not in the worklist.
-                f.exterior_admitted(&exterior_gate, camera_instance),
+                || f.exterior_admitted(&ctx.exterior_gate, ctx.camera_instance),
                 // The window admits a whole building, not the sealed room the prop stands in.
-                gates.room_admits(f),
+                || ctx.gates.room_admits(f),
             );
+            emitter.gate_evaluated = true;
             if !in_set {
                 // Frozen: nothing pushed is nothing drawn; model instances hide once.
                 if !emitter.gated {
                     emitter.gated = true;
                     for slot in &emitter.model_instances {
-                        for (e, _) in &slot.meshes {
-                            if let Ok((_, _, mut cv)) = child_draws.get_mut(*e) {
-                                *cv = Visibility::Hidden;
-                            }
+                        for &(e, _) in &slot.meshes {
+                            worker.hide_children.push(e);
                         }
                     }
                 }
-                continue;
+                return;
             }
             emitter.gated = false;
-        } else if !is_booth && !emitter.draining {
-            // Entity-owned emitters carry no `EmitterFade`, and vmangos streams transports
-            // map-wide, so the far-clip wall applies to them too: the reference ticks particles
-            // only in the animate step of a model the frame draws. Exempt: booth emitters (their
-            // own camera), draining ones (a frozen pool never empties), a vanished owner (it
-            // drains). The subject is the owner's live position.
-            let subject = match emitter.owner {
-                Some(o) => owners.at(o),
-                None => Some(emitter.anchor_pos),
-            };
-            // And the owner's own draw verdict: an emitter is a world root, so a hide on its
-            // model's hierarchy never reaches it.
-            let owner_hidden = emitter.owner.is_some_and(|o| owners.hidden(o));
-            if let Some(at) = subject {
-                if owner_hidden || !crate::view::within_farclip(farclip, cam_pos, cam_fwd, at, 0.0)
-                {
+            emitter.cached_fade_alpha = f.distance_alpha(ctx.cam_pos);
+        }
+    } else if !is_booth && !emitter.draining {
+        // Entity-owned emitters carry no `EmitterFade`, and vmangos streams transports
+        // map-wide, so the far-clip wall applies to them too: the reference ticks particles
+        // only in the animate step of a model the frame draws. Exempt: booth emitters (their
+        // own camera), draining ones (a frozen pool never empties), a vanished owner (it
+        // drains). The subject is the owner's live position.
+        let subject = match emitter.owner {
+            Some(o) => match ctx.owners.gt_with_changed(o) {
+                Some((gt, changed)) => {
+                    prefetched_owner_gt = Some(Some(gt));
+                    Some((gt.translation(), changed))
+                }
+                None => {
+                    prefetched_owner_gt = Some(None);
+                    None
+                }
+            },
+            None => Some((emitter.anchor_pos, false)),
+        };
+        // And the owner's own draw verdict: an emitter is a world root, so a hide on its
+        // model's hierarchy never reaches it.
+        let (owner_hidden, vis_changed) = emitter
+            .owner
+            .map_or((false, false), |o| ctx.owners.hidden_with_changed(o));
+        if let Some((at, pos_changed)) = subject {
+            if emitter.gate_evaluated && ctx.gate_inputs_still && !pos_changed && !vis_changed {
+                if emitter.gated {
+                    return;
+                }
+            } else {
+                // Generous sphere radius (at least 12 yd) prevents pop-in on camera turns while
+                // freezing off-screen / behind-camera character and creature emitters.
+                let cull_radius = emitter.water_bound.1.max(12.0);
+                let out = owner_hidden
+                    || !crate::view::within_farclip(
+                        ctx.farclip,
+                        ctx.cam_pos,
+                        ctx.cam_fwd,
+                        at,
+                        cull_radius,
+                    )
+                    || !ctx.frustum.intersects_sphere(
+                        &CullSphere {
+                            center: at.into(),
+                            radius: cull_radius,
+                        },
+                        false,
+                    );
+                emitter.gate_evaluated = true;
+                if out {
                     if !emitter.gated {
                         emitter.gated = true;
                         for slot in &emitter.model_instances {
-                            for (e, _) in &slot.meshes {
-                                if let Ok((_, _, mut cv)) = child_draws.get_mut(*e) {
-                                    *cv = Visibility::Hidden;
-                                }
+                            for &(e, _) in &slot.meshes {
+                                worker.hide_children.push(e);
                             }
                         }
                     }
-                    continue;
+                    return;
                 }
                 emitter.gated = false;
             }
         }
-        let ParticleEmitter {
-            def,
-            ride,
-            placement,
-            owner,
-            on_owner_loss,
-            draining,
-            alpha_src,
-            alpha,
-            anchor,
-            anchor_pos,
-            particles,
-            accumulator,
-            emitter_prev,
-            inherit_accum,
-            inherit_vel,
-            gate_prev,
-            age,
-            host,
-            seq,
-            rng,
-            owner_reach,
-            size_scale,
-            water_bound,
-            texture,
-            recursion: _,
-            light_node: _,
-            children,
-            geometry: _,
-            model_instances,
-            gated: _,
-            frozen: _,
-            clip,
-        } = &mut *emitter;
-        // The water test's model frame, before `anchor` is shadowed: the instance root. A joint
-        // owner only seeds the room walk, as a joint's transform is not the instance matrix.
-        let water_model = (*anchor).or(*owner);
-        let water_gt = (*anchor).and_then(|e| owners.transforms.get(e).ok().copied());
-        let water_bound = *water_bound;
-        *age += dt;
-        let (clock_seq, elapsed_s) = match *host {
-            Some(h) => match hosts
-                .get(h)
-                .ok()
-                .and_then(|(p, a)| crate::doodad_anim::playing_seq(p, a))
-            {
+    }
+    let ParticleEmitter {
+        def,
+        ride,
+        placement,
+        placement_affine,
+        placement_dirty,
+        last_owner_gt,
+        owner,
+        on_owner_loss,
+        draining,
+        alpha_src,
+        alpha,
+        anchor,
+        anchor_pos,
+        particles,
+        accumulator,
+        emitter_prev,
+        inherit_accum,
+        inherit_vel,
+        gate_prev,
+        age,
+        host,
+        seq,
+        rng,
+        owner_reach,
+        size_scale,
+        water_bound,
+        texture,
+        recursion: _,
+        light_node: _,
+        children,
+        geometry: _,
+        model_orientations,
+        model_instances,
+        gated: _,
+        frozen: _,
+        gate_evaluated: _,
+        cached_fade_alpha,
+        water_side_cache,
+        clip,
+    } = &mut *emitter;
+    // The water test's model frame, before `anchor` is shadowed: the instance root. A joint
+    // owner only seeds the room walk, as a joint's transform is not the instance matrix.
+    let water_model = (*anchor).or(*owner);
+    let water_bound = *water_bound;
+    *age += dt;
+    let (clock_seq, elapsed_s) = match *host {
+        Some(h) => {
+            let live = *worker.host_cache.entry(h).or_insert_with(|| {
+                ctx.hosts
+                    .get(h)
+                    .ok()
+                    .and_then(|(p, a)| crate::doodad_anim::playing_seq(p, a))
+            });
+            match live {
                 Some((s, t)) => {
                     *seq = Some(s);
                     (Some(s), t)
                 }
                 None => (*seq, 0.0),
-            },
-            None => (*seq, *age),
-        };
-        // The global-sequence cursor: the spawn age is `sceneNow − attach`.
-        let gseq_now = f64::from(*age);
-        // `anchored` is world mode (file flag `0x10` clear); see [`Particle`].
-        let anchored = !def.model_space();
+            }
+        }
+        None => (*seq, *age),
+    };
+    // The global-sequence cursor: the spawn age is `sceneNow − attach`.
+    let gseq_now = f64::from(*age);
+    // `anchored` is world mode (file flag `0x10` clear); see [`Particle`].
+    let anchored = !def.model_space();
 
-        // 0. Track a streamed owner's transform; once it is gone, free or drain per
-        //    `on_owner_loss`.
-        if let Some(o) = *owner {
-            match owners.transforms.get(o) {
-                Ok(gt) => *placement = gt.compute_transform(),
-                Err(_) => {
-                    *owner = None;
-                    match *on_owner_loss {
-                        // The reference frees a model's emitters in its destructor: nothing drains.
-                        OwnerLoss::Free => {
-                            for slot in model_instances.iter() {
-                                for (e, _) in &slot.meshes {
-                                    commands.entity(*e).despawn();
-                                }
+    // 0. Check a streamed owner's liveness before the dormant gate; defer the expensive
+    //    `GlobalTransform::compute_transform()` decomposition until we know the emitter is
+    //    actually active this frame.
+    let owner_gt = if let Some(o) = *owner {
+        let fetched = match prefetched_owner_gt {
+            Some(gt) => gt,
+            None => ctx.owners.transforms.get(o).ok().map(|gt| *gt),
+        };
+        match fetched {
+            Some(gt) => Some(gt),
+            None => {
+                *owner = None;
+                match *on_owner_loss {
+                    // The reference frees a model's emitters in its destructor: nothing drains.
+                    OwnerLoss::Free => {
+                        for slot in model_instances.iter() {
+                            for &(e, _) in &slot.meshes {
+                                worker.despawns.push(e);
                             }
-                            commands.entity(entity).despawn();
-                            continue;
                         }
-                        OwnerLoss::Drain => {
-                            *draining = true;
-                            // The pool lives out its lifespans in place, like a missile's impact.
-                            if !particles.is_empty() {
-                                debug!(
-                                    "fx orphan: emitter {entity} ({}) lost its owner with {} \
-                                     live particles frozen at {:?}",
-                                    texture
-                                        .path()
-                                        .map_or_else(|| "<no path>".into(), |p| p.to_string()),
-                                    particles.len(),
-                                    *anchor_pos
-                                );
-                            }
+                        worker.despawns.push(entity);
+                        return;
+                    }
+                    OwnerLoss::Drain => {
+                        *draining = true;
+                        // The pool lives out its lifespans in place, like a missile's impact.
+                        if !particles.is_empty() {
+                            debug!(
+                                "fx orphan: emitter {entity} ({}) lost its owner with {} \
+                                 live particles frozen at {:?}",
+                                texture
+                                    .path()
+                                    .map_or_else(|| "<no path>".into(), |p| p.to_string()),
+                                particles.len(),
+                                *anchor_pos
+                            );
                         }
                     }
                 }
+                None
             }
         }
-        if *draining && particles.is_empty() && children.iter().all(|c| c.particles.is_empty()) {
-            for slot in model_instances.iter() {
-                for (e, _) in &slot.meshes {
-                    commands.entity(*e).despawn();
-                }
+    } else {
+        None
+    };
+    if *draining && particles.is_empty() && children.iter().all(|c| c.particles.is_empty()) {
+        for slot in model_instances.iter() {
+            for &(e, _) in &slot.meshes {
+                worker.despawns.push(e);
             }
-            commands.entity(entity).despawn();
-            continue;
         }
-        // Dormant: nothing live, nothing draining, not emitting at this clock. Judged after the
-        // owner-loss and drain blocks and the clock, which must run every frame.
-        if particles.is_empty()
-            && !*draining
-            && children.iter().all(|c| c.particles.is_empty())
-            && !def.timing.emitting(clock_seq, elapsed_s, gseq_now)
-        {
-            continue;
+        worker.despawns.push(entity);
+        return;
+    }
+    // Dormant: nothing live, nothing draining, not emitting at this clock. Judged after the
+    // owner-loss and drain blocks and the clock, which must run every frame.
+    let mut emitting_cached: Option<bool> = None;
+    if particles.is_empty()
+        && !*draining
+        && children.iter().all(|c| c.particles.is_empty())
+    {
+        let em = def.timing.emitting(clock_seq, elapsed_s, gseq_now);
+        if !em {
+            return;
         }
-        // The model's render alpha (`emitter+0x1a8 = Model+0x19c`, `0x718960` at `0x719073`): an
-        // entity cloud's composed model alpha, or a placed doodad's distance fade.
-        *alpha = alpha_src.map_or(1.0, |e| owner_mul.alpha(e))
-            * fade.as_ref().map_or(1.0, |f| f.distance_alpha(cam_pos));
-        // The model's live translation, or the last known while the pool drains.
-        match *anchor {
-            Some(a) => {
-                if let Ok(gt) = owners.transforms.get(a) {
-                    *anchor_pos = gt.translation();
-                }
+        emitting_cached = Some(true);
+    }
+    if let Some(gt) = owner_gt {
+        if *last_owner_gt != Some(gt) {
+            *placement_affine = gt.affine();
+            *placement_dirty = true;
+            *last_owner_gt = Some(gt);
+        }
+    }
+    let placement_pos = Vec3::from(placement_affine.translation);
+    // The model's render alpha (`emitter+0x1a8 = Model+0x19c`, `0x718960` at `0x719073`): an
+    // entity cloud's composed model alpha, or a placed doodad's distance fade.
+    let fade_alpha = if fade.is_some() {
+        *cached_fade_alpha
+    } else {
+        1.0
+    };
+    *alpha = alpha_src.map_or(1.0, |e| ctx.owner_mul.alpha(e)) * fade_alpha;
+    // The model's live translation, or the last known while the pool drains (reused as `water_gt`).
+    let water_gt = match *anchor {
+        Some(a) => match ctx.owners.transforms.get(a) {
+            Ok(gt) => {
+                let g = *gt;
+                *anchor_pos = g.translation();
+                Some(g)
             }
-            None if owner.is_none() => *anchor_pos = placement.translation,
-            None => {} // joint-owned, unanchored (placed doodads): the spawn placement stands
+            Err(_) => None,
+        },
+        None => {
+            if owner.is_none() {
+                *anchor_pos = placement_pos;
+            }
+            None
         }
-        // `$WOW_EMIT_DUMP`'s model, taken before `anchor` is shadowed below.
-        let dump_owner = (*host).or(*anchor);
+    };
+    // `$WOW_EMIT_DUMP`'s model, taken before `anchor` is shadowed below.
+    let dump_owner = (*host).or(*anchor);
 
-        // 0a. The ride frame (`[CM2Model+0x17c]`): the transport the model stands on, inherited
-        //     down the `ParentModel` chain; one that streamed out reads as none.
-        let deck = anchor
+    // 0a. The ride frame (`[CM2Model+0x17c]`): the transport the model stands on, inherited
+    //     down the `ParentModel` chain; one that streamed out reads as none.
+    let deck = if anchored && ctx.has_ride_frames {
+        anchor
             .or(*owner)
-            .and_then(|model| owners.rides.source(model))
+            .and_then(|model| ctx.owners.rides.source(model))
             .and_then(|t| {
-                owners
+                ctx.owners
                     .transforms
                     .get(t)
                     .ok()
-                    .map(|gt| (t, crate::ride_frame::ride_matrix(gt)))
+                    .map(|gt| (t, crate::ride_frame::ride_matrix(&gt)))
             })
-            // Model mode ignores the ride frame (`0x7b518e`, `0x7b3ef9`): it rides its host.
-            .filter(|_| anchored);
-        // Boarding and leaving re-express every live particle (`0x7187f0` → `0x7b5e60`); a
-        // moving deck folds nothing, the draw's live `A` carries it.
-        if let Some(fold) = ride.retarget(deck) {
-            let rot = Quat::from_mat3a(&fold.matrix3);
-            for p in particles
-                .iter_mut()
-                .chain(children.iter_mut().flat_map(|c| &mut c.particles))
-            {
-                p.pos = fold.transform_point3(p.pos);
-                p.vel = rot * p.vel;
-            }
-            // The emitter-motion state crosses too, or the frame change reads as motion; whether
-            // the reference's `0x7b5e60` re-expresses `rt+0x248` is untraced.
-            *emitter_prev = emitter_prev.map(|prev| fold.transform_point3(prev));
-            *inherit_vel = rot * *inherit_vel;
+    } else {
+        None
+    };
+    // Boarding and leaving re-express every live particle (`0x7187f0` → `0x7b5e60`); a
+    // moving deck folds nothing, the draw's live `A` carries it.
+    if let Some(fold) = ride.retarget(deck) {
+        let rot = Quat::from_mat3a(&fold.matrix3);
+        for p in particles
+            .iter_mut()
+            .chain(children.iter_mut().flat_map(|c| &mut c.particles))
+        {
+            p.pos = fold.transform_point3(p.pos);
+            p.vel = rot * p.vel;
         }
-        // Births bake through `rt+0x1fc = srcMx · A⁻¹` (`0x7b51b0`), so the stored-frame terms
-        // below are deck-relative; `placement` stays world for the LOD, water side and model draw.
-        let emit_place = match ride.matrix() {
-            Some(a) => {
-                let inv = a.inverse();
-                Transform {
-                    translation: inv.transform_point3(placement.translation),
-                    rotation: Quat::from_mat3a(&inv.matrix3) * placement.rotation,
-                    scale: placement.scale,
-                }
+        // The emitter-motion state crosses too, or the frame change reads as motion; whether
+        // the reference's `0x7b5e60` re-expresses `rt+0x248` is untraced.
+        *emitter_prev = emitter_prev.map(|prev| fold.transform_point3(prev));
+        *inherit_vel = rot * *inherit_vel;
+    }
+    // Lazily decompose `placement_affine -> placement` only when a feature actually needs
+    // quaternion rotation/scale (ride fold, follow/inherit, xy_quad, geometry models, child
+    // emitters, or dump). Normal quad births transform directly via `placement_affine`.
+    let needs_emitter_world = def.follow_emitter()
+        || def.inherits_emitter_motion()
+        || (def.kill_outbound() && anchored)
+        || dump.is_some();
+    let needs_decomposed_now = ride.matrix().is_some()
+        || def.follow_emitter()
+        || def.inherits_emitter_motion()
+        || def.xy_quad()
+        || def.geometry_model.is_some()
+        || !children.is_empty()
+        || dump.is_some();
+    if *placement_dirty && needs_decomposed_now {
+        *placement = GlobalTransform::from(*placement_affine).compute_transform();
+        *placement_dirty = false;
+    }
+    let make_emit_place = |ride: &crate::ride_frame::StoredFrame, placement: &Transform| match ride
+        .matrix()
+    {
+        Some(a) => {
+            let inv = a.inverse();
+            Transform {
+                translation: inv.transform_point3(placement.translation),
+                rotation: Quat::from_mat3a(&inv.matrix3) * placement.rotation,
+                scale: placement.scale,
             }
-            None => *placement,
-        };
+        }
+        None => *placement,
+    };
+    let emit_place = if needs_decomposed_now {
+        make_emit_place(ride, placement)
+    } else {
+        Transform::IDENTITY
+    };
 
-        // 0b. The emitter-motion terms feed off the origin's one-frame Δ in the stored frame
-        //     (`rt+0x22c`, the translation row of `rt+0x1fc`), refreshed every frame (`rt+0x248`,
-        //     `0x7b5265`). Deviation: in model mode the reference adds the raw world vector to
-        //     local coordinates; we fold it into the local frame, because our world axes are
-        //     Bevy's, not WoW's.
-        let emitter_world = emit_place.transform_point(wow_to_bevy(def.position));
-        let emitter_delta = emitter_prev.map_or(Vec3::ZERO, |prev| emitter_world - prev);
+    // 0b. The emitter-motion terms feed off the origin's one-frame Δ in the stored frame
+    //     (`rt+0x22c`, the translation row of `rt+0x1fc`), refreshed every frame (`rt+0x248`,
+    //     `0x7b5265`). Skip the transform and length/sqrt when no feature consumes `emitter_world`.
+    let emitter_world = if needs_emitter_world {
+        let local = wow_to_bevy(def.position);
+        if needs_decomposed_now {
+            emit_place.transform_point(local)
+        } else {
+            placement_affine.transform_point3(local)
+        }
+    } else {
+        Vec3::ZERO
+    };
+    let emitter_delta = if def.follow_emitter() || def.inherits_emitter_motion() {
+        let d = emitter_prev.map_or(Vec3::ZERO, |prev| emitter_world - prev);
         *emitter_prev = Some(emitter_world);
-        // R(+Z, 90°) is applied at emission, so stored vectors are post-R and these folds R-free;
-        // the reference folds it in its draw matrix, an equivalent composition.
-        // World to the stored frame: the identity in world mode.
-        let to_stored = |world: Vec3, placement: &Transform| {
-            if anchored {
-                world
-            } else {
-                Vec3::from(bevy_to_wow(
-                    (placement.rotation.inverse() * world) / placement.scale.max(Vec3::splat(1e-6)),
-                ))
-            }
-        };
+        d
+    } else {
+        Vec3::ZERO
+    };
+    // R(+Z, 90°) is applied at emission, so stored vectors are post-R and these folds R-free;
+    // the reference folds it in its draw matrix, an equivalent composition.
+    // World to the stored frame: the identity in world mode.
+    let to_stored = |world: Vec3, placement: &Transform| {
+        if anchored {
+            world
+        } else {
+            Vec3::from(bevy_to_wow(
+                (placement.rotation.inverse() * world) / placement.scale.max(Vec3::splat(1e-6)),
+            ))
+        }
+    };
+    let follow = if def.follow_emitter() && emitter_delta != Vec3::ZERO {
         let fraction = follow_fraction(def, emitter_delta.length() / dt);
-        let follow = if fraction == 0.0 || emitter_delta == Vec3::ZERO {
+        if fraction == 0.0 {
             Vec3::ZERO
         } else {
             to_stored(fraction * emitter_delta, &emit_place)
-        };
-        // Velocity inherit (file 0x40): the 30 Hz trigger, zeroed with nothing live (rt+0x64).
-        if def.inherits_emitter_motion() {
-            inherit_trigger(
-                inherit_accum,
-                inherit_vel,
-                dt,
-                emitter_delta,
-                !particles.is_empty(),
-                def.inherit_scale,
-            );
         }
+    } else {
+        Vec3::ZERO
+    };
+    // Velocity inherit (file 0x40): the 30 Hz trigger, zeroed with nothing live (rt+0x64).
+    if def.inherits_emitter_motion() {
+        inherit_trigger(
+            inherit_accum,
+            inherit_vel,
+            dt,
+            emitter_delta,
+            !particles.is_empty(),
+            def.inherit_scale,
+        );
+    }
 
-        // Every track samples per frame on the current sequence's clock (`0x714260`): a hosted
-        // emitter's host's playing sequence and clip time, else its slot on the spawn-age clock.
-        // Births read the frame's values (Frost Nova's radius grows with its ring).
-        let now = def.params.sample(clock_seq, elapsed_s, gseq_now);
-
-        // 1. Integrate the live pool ([`integrate_particle`]): up is WoW +Z in model mode and Bevy
-        //    +Y in world mode; gravity is read live each frame, as the reference does.
-        let g = now.gravity;
-        let drag = def.drag;
+    // 1. Integrate the live pool ([`integrate_particle`]): up is WoW +Z in model mode and Bevy
+    //    +Y in world mode; gravity is read live each frame, as the reference does. Sample only
+    //    gravity here and defer the other eight birth-only channels until a birth (or emit dump).
+    if !particles.is_empty() {
+        let g = def.params.sample_gravity(clock_seq, elapsed_s, gseq_now);
         // Kill-outbound: the emitter's live origin in the stored frame, composed like a birth.
         let kill_origin = def.kill_outbound().then(|| {
             if anchored {
@@ -803,51 +1129,91 @@ pub(super) fn simulate_particles(
                 Vec3::from(def.position)
             }
         });
-        let env = StepEnv {
+        let env = StepEnv::new(
             dt,
-            gravity: g,
-            drag,
+            g,
+            def.drag,
             anchored,
             kill_origin,
             follow,
-        };
-        particles.retain_mut(|p| integrate_particle(p, &env));
-
-        // 2. Emit: [`accumulate_emission`] owes births from a continuous pour or a burst's rising
-        //    edge (`0x718ec8`), at the rate track step-sampled on the clip clock; the enabled track
-        //    (file +0x1dc) gates new births only. The reference's one particle distance mechanism
-        //    is this emission LOD (`0x7b5550`): × clamp(1 − (camDist − 50)·0.02, 0.25, 1), then
-        //    × `particleDensity`.
-        let emitting = !*draining && def.timing.emitting(clock_seq, elapsed_s, gseq_now);
-        let rate = def.timing.rate(clock_seq, elapsed_s, gseq_now);
-        let dist_lod =
-            (1.0 - (placement.translation.distance(e_cam_pos) - 50.0) * 0.02).clamp(0.25, 1.0);
-        let burst = accumulate_emission(
-            def.burst(),
-            rate,
-            emitting,
-            density * dist_lod,
-            dt,
-            accumulator,
-            gate_prev,
         );
-        if burst > 0.0 && benilla_assets::trace::enabled() {
-            benilla_assets::trace::line("fx", &format!("burst n={burst} t={elapsed_s:.2}s"));
+        if def.geometry_model.is_none() {
+            particles.retain_mut(|p| integrate_particle(p, &env));
+        } else {
+            let mut write = 0usize;
+            for read in 0..particles.len() {
+                if !integrate_particle(&mut particles[read], &env) {
+                    continue;
+                }
+                if let Some(orient) = model_orientations.get_mut(read) {
+                    if orient.1 != Vec3::ZERO {
+                        let theta = orient.1.length();
+                        if theta > 1e-4 {
+                            orient.0 = (orient.0
+                                * Quat::from_axis_angle(orient.1 / theta, theta * dt))
+                            .normalize();
+                        }
+                    }
+                    if write != read {
+                        model_orientations[write] = *orient;
+                    }
+                }
+                if write != read {
+                    particles.swap(write, read);
+                }
+                write += 1;
+            }
+            particles.truncate(write);
+            model_orientations.truncate(write);
         }
+    }
+
+    // 2. Emit: [`accumulate_emission`] owes births from a continuous pour or a burst's rising
+    //    edge (`0x718ec8`), at the rate track step-sampled on the clip clock; the enabled track
+    //    (file +0x1dc) gates new births only. The reference's one particle distance mechanism
+    //    is this emission LOD (`0x7b5550`): × clamp(1 − (camDist − 50)·0.02, 0.25, 1), then
+    //    × `particleDensity`.
+    let emitting = !*draining
+        && emitting_cached.unwrap_or_else(|| def.timing.emitting(clock_seq, elapsed_s, gseq_now));
+    let rate = def.timing.rate(clock_seq, elapsed_s, gseq_now);
+    let dist_lod =
+        (1.0 - (placement_pos.distance(e_cam_pos) - 50.0) * 0.02).clamp(0.25, 1.0);
+    let burst = accumulate_emission(
+        def.burst(),
+        rate,
+        emitting,
+        ctx.density * dist_lod,
+        dt,
+        accumulator,
+        gate_prev,
+    );
+    if burst > 0.0 && benilla_assets::trace::enabled() {
+        benilla_assets::trace::line("fx", &format!("burst n={burst} t={elapsed_s:.2}s"));
+    }
+    let mut now_sampled: Option<benilla_formats::ParamsNow> = None;
+    if *accumulator >= 1.0 && particles.len() < MAX_PARTICLES {
+        let now = now_sampled.get_or_insert_with(|| def.params.sample(clock_seq, elapsed_s, gseq_now));
         while *accumulator >= 1.0 && particles.len() < MAX_PARTICLES {
             *accumulator -= 1.0;
-            let (base, dir) = emit_local(def, &now, rng);
+            let (base, dir) = emit_local(def, now, rng);
             let speed =
                 now.emission_speed * (1.0 + now.speed_variation * (rand01(rng) * 2.0 - 1.0));
             // World mode (`0x10` clear) bakes a birth into world through the live emitter matrix
             // (`0x7b8b0f` → `0x7bca80`, `0x7b8acf` → `0x7bcb40`); model mode stores it local and
             // the draw re-applies the matrix (`0x7b8aa5`, `0x7b3efb`).
             let (mut pos, vel) = if anchored {
-                (
-                    emit_place.transform_point(wow_to_bevy(base.to_array())),
-                    emit_place.rotation
-                        * (emit_place.scale * wow_to_bevy((dir * speed).to_array())),
-                )
+                if needs_decomposed_now {
+                    (
+                        emit_place.transform_point(wow_to_bevy(base.to_array())),
+                        emit_place.rotation
+                            * (emit_place.scale * wow_to_bevy((dir * speed).to_array())),
+                    )
+                } else {
+                    (
+                        placement_affine.transform_point3(wow_to_bevy(base.to_array())),
+                        placement_affine.transform_vector3(wow_to_bevy((dir * speed).to_array())),
+                    )
+                }
             } else {
                 (base, dir * speed)
             };
@@ -857,7 +1223,10 @@ pub(super) fn simulate_particles(
             if anchored && def.ground_snap() {
                 // Probed at the world point and stored back; a yaw-only `A` keeps world down.
                 let world = ride.to_world(pos);
-                if let Some(hit) = spatial.cast_ray(world, Dir3::NEG_Y, 20.0, true, &snap_filter) {
+                if let Some(hit) = ctx
+                    .spatial
+                    .cast_ray(world, Dir3::NEG_Y, 20.0, true, &ctx.snap_filter)
+                {
                     pos = ride.to_stored(
                         world.with_y(world.y - hit.distance + def.over_life.sample(0.0).size),
                     );
@@ -873,7 +1242,7 @@ pub(super) fn simulate_particles(
             // Model particles (`0x7b2420`): orientation from the birth basis; the tumble's X is
             // `min + u·range`, but Y and Z are a [1, 2) mantissa times the range, their min
             // unused, as the reference rolls them.
-            let (quat, angvel) = if def.geometry_model.is_some() {
+            if def.geometry_model.is_some() {
                 let amin = def.angular_velocity_min;
                 let amax = def.angular_velocity_max;
                 let mut w = [
@@ -895,10 +1264,8 @@ pub(super) fn simulate_particles(
                 } else {
                     r90
                 };
-                (quat, wow_to_bevy(w))
-            } else {
-                (Quat::IDENTITY, Vec3::ZERO)
-            };
+                model_orientations.push((quat, wow_to_bevy(w)));
+            }
             let phase = next_u32(rng);
             particles.push(Particle {
                 pos,
@@ -907,98 +1274,181 @@ pub(super) fn simulate_particles(
                 life: now.lifespan,
                 phase,
                 fresh: true,
-                quat,
-                angvel,
             });
         }
+    }
 
-        // 2b. Children (`0x7b5550`) drive off the post-birth pool on their own tracks, slot 0 on
-        //     the parent's age; a draining parent stops driving them.
-        for child in children.iter_mut() {
-            // A child cloud is its own fresh instance: its gseq cursor is its own age.
-            let c_emitting = !*draining && child.def.timing.emitting(None, *age, f64::from(*age));
-            let c_rate = child.def.timing.rate(None, *age, f64::from(*age));
-            let c_now = child.def.params.sample(None, *age, f64::from(*age));
-            drive_child(
-                child,
-                &c_now,
-                particles,
-                c_rate,
-                c_emitting,
-                density * dist_lod,
-                dt,
-                anchored,
-                &emit_place,
-            );
-            let c_env = StepEnv {
-                dt,
-                gravity: c_now.gravity,
-                drag: child.def.drag,
-                anchored,
-                kill_origin: None,
-                follow: Vec3::ZERO,
-            };
-            child
-                .particles
-                .retain_mut(|p| integrate_particle(p, &c_env));
-        }
-
-        // 3. Expand each pool once its texture is resident, never the fallback. The anchor is
-        //    the draw's sort point, also published on the entity for the instruments.
-        let anchor = if anchored {
-            *anchor_pos
-        } else {
-            placement.translation
-        };
-        entity_tf.translation = anchor;
-        // Written directly for same-frame readers: we run after propagation, at the world root.
-        *entity_global = GlobalTransform::from(*entity_tf);
-        let frame = DrawFrame {
+    // 2b. Children (`0x7b5550`) drive off the post-birth pool on their own tracks, slot 0 on
+    //     the parent's age; a draining parent stops driving them.
+    for child in children.iter_mut() {
+        // A child cloud is its own fresh instance: its gseq cursor is its own age.
+        let c_emitting = !*draining && child.def.timing.emitting(None, *age, f64::from(*age));
+        let c_rate = child.def.timing.rate(None, *age, f64::from(*age));
+        let c_now = child.def.params.sample(None, *age, f64::from(*age));
+        drive_child(
+            child,
+            &c_now,
+            particles,
+            c_rate,
+            c_emitting,
+            ctx.density * dist_lod,
+            dt,
             anchored,
-            alpha: *alpha,
-            ride: *ride,
-            size_scale: *size_scale,
-        };
-        let cam = CamBasis {
-            right: e_right,
-            up: e_up,
-            pos: e_cam_pos,
-        };
-        // A geometry emitter draws instances ([`super::model`]), never quads.
-        let want_quads = def.geometry_model.is_none() && images.contains(&*texture);
-        // One rung for every effect of a model, plus the water interleave: a cloud on the eye's
-        // far side sorts under the water pass, classified once per model (`0x7084a0`).
-        let far = !is_booth
-            && model_far_side(
-                &interleave,
-                water_model,
-                water_gt.as_ref(),
-                water_bound,
-                placement.translation,
-            );
-        // Trace tag `fx`: which clouds sorted under the water pass this frame.
-        if far && !particles.is_empty() && benilla_assets::trace::enabled() {
-            benilla_assets::trace::line(
-                "fx",
-                &format!(
-                    "far-side cloud at=[{:.1},{:.1},{:.1}] n={}",
-                    placement.translation.x,
-                    placement.translation.y,
-                    placement.translation.z,
-                    particles.len()
-                ),
-            );
+            &emit_place,
+        );
+        let c_env = StepEnv::new(
+            dt,
+            c_now.gravity,
+            child.def.drag,
+            anchored,
+            None,
+            Vec3::ZERO,
+        );
+        child
+            .particles
+            .retain_mut(|p| integrate_particle(p, &c_env));
+    }
+
+    // 3. Expand each pool once its texture is resident, never the fallback. The anchor is
+    //    the draw's sort point, also published on the entity for the instruments.
+    let anchor = if anchored {
+        *anchor_pos
+    } else {
+        placement_pos
+    };
+    if entity_tf.as_ref().translation != anchor || entity_global.as_ref().translation() != anchor {
+        if entity_tf.as_ref().translation != anchor {
+            entity_tf.translation = anchor;
         }
-        let bias = super::owner_last_bias(*owner_reach)
-            + if far {
-                crate::sky_order::FAR_SIDE_BIAS
+        // Written directly for same-frame readers: we run after propagation, at the world root.
+        let next_global = GlobalTransform::from(*entity_tf.as_ref());
+        if *entity_global.as_ref() != next_global {
+            *entity_global = next_global;
+        }
+    }
+    let frame = DrawFrame {
+        anchored,
+        alpha: *alpha,
+        ride: *ride,
+        size_scale: *size_scale,
+    };
+    let cam = CamBasis {
+        right: e_right,
+        up: e_up,
+        pos: e_cam_pos,
+    };
+    // A geometry emitter draws instances ([`super::model`]), never quads.
+    let want_quads = def.geometry_model.is_none() && ctx.images.contains(&*texture);
+    let any_quads = (want_quads && !particles.is_empty())
+        || children
+            .iter()
+            .any(|c| !c.particles.is_empty() && ctx.images.contains(&c.texture));
+    // One rung for every effect of a model, plus the water interleave: a cloud on the eye's
+    // far side sorts under the water pass, classified once per model (`0x7084a0`).
+    let far = if !any_quads || is_booth {
+        false
+    } else {
+        let test_pos = match water_gt.as_ref() {
+            Some(gt) => gt.transform_point(water_bound.0),
+            None => placement_pos,
+        };
+        let rooms_dirty = water_model.is_some() && ctx.water_rooms_changed;
+        if let Some((cached_pos, cached_eye, cached_far)) = *water_side_cache {
+            if !ctx.water_surfaces_changed
+                && !rooms_dirty
+                && cached_eye == ctx.eye_submerged
+                && cached_pos.distance_squared(test_pos) < 1e-4
+            {
+                cached_far
             } else {
-                0.0
+                let v = if let (Some(anchor_e), Some(_)) = (water_model, water_gt) {
+                    let key = (anchor_e, water_bound.1.to_bits());
+                    if let Some(&c) = worker.water_cache.get(&key) {
+                        c
+                    } else {
+                        let v = model_far_side(
+                            ctx.interleave,
+                            water_model,
+                            water_gt.as_ref(),
+                            water_bound,
+                            placement_pos,
+                        );
+                        worker.water_cache.insert(key, v);
+                        v
+                    }
+                } else {
+                    model_far_side(
+                        ctx.interleave,
+                        water_model,
+                        water_gt.as_ref(),
+                        water_bound,
+                        placement_pos,
+                    )
+                };
+                *water_side_cache = Some((test_pos, ctx.eye_submerged, v));
+                v
+            }
+        } else {
+            let v = if let (Some(anchor_e), Some(_)) = (water_model, water_gt) {
+                let key = (anchor_e, water_bound.1.to_bits());
+                if let Some(&c) = worker.water_cache.get(&key) {
+                    c
+                } else {
+                    let v = model_far_side(
+                        ctx.interleave,
+                        water_model,
+                        water_gt.as_ref(),
+                        water_bound,
+                        placement_pos,
+                    );
+                    worker.water_cache.insert(key, v);
+                    v
+                }
+            } else {
+                model_far_side(
+                    ctx.interleave,
+                    water_model,
+                    water_gt.as_ref(),
+                    water_bound,
+                    placement_pos,
+                )
             };
-        let start = quads.begin();
-        if want_quads && !particles.is_empty() {
-            expand_quads(def, particles, &frame, placement, &cam, &mut quads.verts);
+            *water_side_cache = Some((test_pos, ctx.eye_submerged, v));
+            v
         }
+    };
+    // Trace tag `fx`: which clouds sorted under the water pass this frame.
+    if far && !particles.is_empty() && benilla_assets::trace::enabled() {
+        benilla_assets::trace::line(
+            "fx",
+            &format!(
+                "far-side cloud at=[{:.1},{:.1},{:.1}] n={}",
+                placement_pos.x,
+                placement_pos.y,
+                placement_pos.z,
+                particles.len()
+            ),
+        );
+    }
+    let bias = super::owner_last_bias(*owner_reach)
+        + if far {
+            crate::sky_order::FAR_SIDE_BIAS
+        } else {
+            0.0
+        };
+    let start = worker.verts.len() as u32;
+    if want_quads && !particles.is_empty() {
+        expand_quads(
+            def,
+            particles,
+            &frame,
+            placement_affine,
+            placement,
+            &cam,
+            &mut worker.verts,
+        );
+    }
+    if let Some((dumps, dump_frame, emit_dump)) = dump {
         // `$WOW_PARTICLE_DEPTHDUMP` over the quads just written; booths draw to their own target.
         if let Some(fidx) = dump_frame {
             if !is_booth
@@ -1015,16 +1465,18 @@ pub(super) fn simulate_particles(
                     // The world point: `emitter_world` is in the stored frame.
                     ride.to_world(emitter_world),
                     &cam,
-                    &cam_tf,
-                    camera,
-                    &projection,
-                    images.contains(&*texture),
-                    &quads.verts[start as usize..],
+                    ctx.cam_tf,
+                    ctx.camera,
+                    ctx.projection,
+                    ctx.images.contains(&*texture),
+                    &worker.verts[start as usize..],
                 );
             }
         }
         // `$WOW_EMIT_DUMP`, here so `live` counts this frame's births.
         if emit_dump {
+            let now = now_sampled
+                .get_or_insert_with(|| def.params.sample(clock_seq, elapsed_s, gseq_now));
             dumps.emit.dump(
                 dump_owner,
                 &super::emitdump::Decision {
@@ -1034,16 +1486,20 @@ pub(super) fn simulate_particles(
                     rate,
                     emitting,
                     live: particles.len(),
-                    now: &now,
+                    now,
                     at: emitter_world,
                 },
             );
         }
-        // The model's committed light, shared by its child draws: one light node per model.
-        let committed = owner_mul.committed_light(lit_by);
-        let lighting = fold_committed_light(&mut quads.verts[start as usize..], def.lit, committed);
-        quads.commit_quads(
-            start,
+    }
+    // The model's committed light, shared by its child draws: one light node per model.
+    let committed = ctx.owner_mul.committed_light(lit_by);
+    let end = worker.verts.len() as u32;
+    if end > start {
+        let lighting =
+            fold_committed_light(&mut worker.verts[start as usize..end as usize], def.lit, committed);
+        worker.draws.push((
+            start..end,
             EffectDrawSpec {
                 cam: draw_cam,
                 texture: texture.id(),
@@ -1061,28 +1517,32 @@ pub(super) fn simulate_particles(
                 // A UI model tile's pane cell (`set_clip`); `None` in the world.
                 clip: *clip,
             },
+        ));
+    }
+    // Child pools: their own texture, blend and fog, the parent's anchor and rung.
+    for child in children.iter() {
+        if child.particles.is_empty() || !ctx.images.contains(&child.texture) {
+            continue;
+        }
+        let cstart = worker.verts.len() as u32;
+        expand_quads(
+            &child.def,
+            &child.particles,
+            &frame,
+            placement_affine,
+            placement,
+            &cam,
+            &mut worker.verts,
         );
-        // Child pools: their own texture, blend and fog, the parent's anchor and rung.
-        for child in children.iter() {
-            if child.particles.is_empty() || !images.contains(&child.texture) {
-                continue;
-            }
-            let cstart = quads.begin();
-            expand_quads(
-                &child.def,
-                &child.particles,
-                &frame,
-                placement,
-                &cam,
-                &mut quads.verts,
-            );
+        let cend = worker.verts.len() as u32;
+        if cend > cstart {
             let child_lighting = fold_committed_light(
-                &mut quads.verts[cstart as usize..],
+                &mut worker.verts[cstart as usize..cend as usize],
                 child.def.lit,
                 committed,
             );
-            quads.commit_quads(
-                cstart,
+            worker.draws.push((
+                cstart..cend,
                 EffectDrawSpec {
                     cam: draw_cam,
                     texture: child.texture.id(),
@@ -1101,7 +1561,7 @@ pub(super) fn simulate_particles(
                     // The parent's cell and clip.
                     clip: *clip,
                 },
-            );
+            ));
         }
     }
 }
@@ -1293,20 +1753,11 @@ mod tests {
             life: 10.0,
             phase: 0,
             fresh: false,
-            quat: Quat::IDENTITY,
-            angvel: Vec3::ZERO,
         }
     }
 
     fn env(kill_origin: Option<Vec3>, follow: Vec3) -> StepEnv {
-        StepEnv {
-            dt: 0.1,
-            gravity: 0.0,
-            drag: 0.0,
-            anchored: true,
-            kill_origin,
-            follow,
-        }
+        StepEnv::new(0.1, 0.0, 0.0, true, kill_origin, follow)
     }
 
     /// `0x7b2680`: the pre-drag step velocity against the updated position.

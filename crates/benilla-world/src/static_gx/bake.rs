@@ -68,7 +68,9 @@ pub(super) fn flush_static_gx(mut gx: ResMut<StaticGx>, mut meshes: ResMut<Asset
         }
         state.dirty = false;
         if state.items.is_empty() {
-            world.cells.remove(&cell);
+            if world.cells.contains_key(&cell) {
+                std::sync::Arc::make_mut(&mut world.cells).remove(&cell);
+            }
             continue;
         }
         // Sorted by (bucket, texture) so the node draws one range per run, not one per item.
@@ -84,7 +86,7 @@ pub(super) fn flush_static_gx(mut gx: ResMut<StaticGx>, mut meshes: ResMut<Asset
             state.items.len(),
             baked.draws.last().map_or(0, |d| d.vertex_range.end),
         );
-        world.cells.insert(cell, std::sync::Arc::new(baked));
+        std::sync::Arc::make_mut(&mut world.cells).insert(cell, std::sync::Arc::new(baked));
     }
     for (&instance, state) in wmos.iter_mut() {
         if !bake_due(state, world.wmos.contains_key(&instance), frame, now) {
@@ -92,7 +94,9 @@ pub(super) fn flush_static_gx(mut gx: ResMut<StaticGx>, mut meshes: ResMut<Asset
         }
         state.dirty = false;
         if state.items.is_empty() {
-            world.wmos.remove(&instance);
+            if world.wmos.contains_key(&instance) {
+                std::sync::Arc::make_mut(&mut world.wmos).remove(&instance);
+            }
             continue;
         }
         // The group joins the key: the PVS selects per group, so a run must not cross one.
@@ -110,7 +114,7 @@ pub(super) fn flush_static_gx(mut gx: ResMut<StaticGx>, mut meshes: ResMut<Asset
             baked.groups.len(),
             baked.draws.last().map_or(0, |d| d.vertex_range.end),
         );
-        world.wmos.insert(instance, std::sync::Arc::new(baked));
+        std::sync::Arc::make_mut(&mut world.wmos).insert(instance, std::sync::Arc::new(baked));
     }
     // Prop regions: the referrer set is the selection key, and the draw carries the set list.
     for (&instance, state) in props.iter_mut() {
@@ -119,7 +123,9 @@ pub(super) fn flush_static_gx(mut gx: ResMut<StaticGx>, mut meshes: ResMut<Asset
         }
         state.dirty = false;
         if state.items.is_empty() {
-            world.props.remove(&instance);
+            if world.props.contains_key(&instance) {
+                std::sync::Arc::make_mut(&mut world.props).remove(&instance);
+            }
             continue;
         }
         state.items.sort_by_key(|i| {
@@ -137,7 +143,7 @@ pub(super) fn flush_static_gx(mut gx: ResMut<StaticGx>, mut meshes: ResMut<Asset
             baked.sets.len(),
             baked.draws.last().map_or(0, |d| d.vertex_range.end),
         );
-        world.props.insert(instance, std::sync::Arc::new(baked));
+        std::sync::Arc::make_mut(&mut world.props).insert(instance, std::sync::Arc::new(baked));
     }
 }
 

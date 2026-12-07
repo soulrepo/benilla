@@ -137,10 +137,8 @@ pub struct SharedLightBuffer(pub Buffer);
 /// Registers the light pack, the probe publish, their extracts and the render-world uploads.
 pub(super) fn register(app: &mut App) {
     app.init_resource::<WowLightData>()
-        .init_resource::<super::prop_probes::PropProbeExtract>()
         .add_plugins(ExtractResourcePlugin::<WowLightData>::default())
         .add_plugins(ExtractResourcePlugin::<SharedLightBuffer>::default())
-        .add_plugins(ExtractResourcePlugin::<super::prop_probes::PropProbeExtract>::default())
         // After transform propagation: a carried light (a torch in a hand) is a child of a moving
         // joint, so its `GlobalTransform` is this frame's only once `Propagate` has run.
         .add_systems(
@@ -149,15 +147,21 @@ pub(super) fn register(app: &mut App) {
                 .after(bevy::transform::TransformSystems::Propagate)
                 .after(super::update_time_lighting),
         )
-        // After the spawners (PostUpdate): publish the probe table for extraction on change.
+        // After the spawners (PostUpdate): snapshot the probe table's dirty span for extraction.
         .add_systems(PostUpdate, super::prop_probes::publish_prop_probes);
     // A headless build (no GPU, `backends: None`), as the schedule tests use, has no render app.
     if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
-        render_app.add_systems(
-            Render,
-            (upload_light, super::prop_probes::upload_prop_probes)
-                .in_set(RenderSystems::PrepareResources),
-        );
+        render_app
+            .init_resource::<super::prop_probes::PropProbeExtract>()
+            .add_systems(
+                bevy::render::ExtractSchedule,
+                super::prop_probes::extract_prop_probes,
+            )
+            .add_systems(
+                Render,
+                (upload_light, super::prop_probes::upload_prop_probes)
+                    .in_set(RenderSystems::PrepareResources),
+            );
     }
 }
 
@@ -189,20 +193,54 @@ pub(super) fn per_frame_blob_bytes() -> u64 {
 
 /// Packs the resolved [`WowLighting`], the fog toggle, the farclip and the nearest point lights
 /// into the std430 blob.
-#[allow(clippy::type_complexity)]
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
 fn build_light_data(
     light: Res<WowLighting>,
     debug: Res<DebugState>,
     view: Res<ViewDistance>,
     cam: Query<&GlobalTransform, With<WorldCamera>>,
     lights_q: Query<(&WorldPointLight, &GlobalTransform, Option<&LightRooms>)>,
+    changed_lights: Query<
+        (),
+        (
+            With<WorldPointLight>,
+            Or<(
+                Changed<WorldPointLight>,
+                Changed<GlobalTransform>,
+                Changed<LightRooms>,
+            )>,
+        ),
+    >,
+    mut removed_lights: RemovedComponents<WorldPointLight>,
     // The per-frame portal PVS, for the rooms term.
     portals: Query<&crate::wmo_portal::WmoPortalInstance>,
+    changed_portals: Query<(), Changed<crate::wmo_portal::WmoPortalInstance>>,
     mut data: ResMut<WowLightData>,
     time: Res<Time>,
     mut last_dump: Local<f64>,
     mut last_rows_dump: Local<f64>,
+    mut last_cam: Local<Option<Vec3>>,
+    mut pts: Local<Vec<(f32, Vec3, f32, [f32; 3])>>,
 ) {
+    static POINTS_DUMP: std::sync::OnceLock<Option<std::ffi::OsString>> =
+        std::sync::OnceLock::new();
+    static LIGHT_DUMP: std::sync::OnceLock<Option<std::ffi::OsString>> = std::sync::OnceLock::new();
+    let points_dump = POINTS_DUMP.get_or_init(|| std::env::var_os("WOW_POINTS_DUMP"));
+    let light_dump = LIGHT_DUMP.get_or_init(|| std::env::var_os("WOW_LIGHT_DUMP"));
+
+    let cam_pos = cam.single().map(|t| t.translation()).unwrap_or(Vec3::ZERO);
+    let removed_any = removed_lights.read().next().is_some();
+    let points_dirty = *last_cam != Some(cam_pos)
+        || !changed_lights.is_empty()
+        || removed_any
+        || !changed_portals.is_empty();
+    let header_dirty =
+        last_cam.is_none() || light.is_changed() || debug.is_changed() || view.is_changed();
+    if !header_dirty && !points_dirty && points_dump.is_none() && light_dump.is_none() {
+        return;
+    }
+    *last_cam = Some(cam_pos);
+
     let l = &*light;
     let fog_enable = if debug.lighting.disable_fog { 0.0 } else { 1.0 };
     let farclip = view.farclip;
@@ -212,6 +250,7 @@ fn build_light_data(
     // Built in a scratch copy and written through `ResMut` only when a row moved: the extract
     // clones this 8.5 KB blob every frame it reads as changed.
     let mut fresh = data.0;
+    let prev_count = fresh.rows[20];
     fresh.rows = [[0.0; 4]; LIGHT_HEADER_ROWS];
     let rows = &mut fresh.rows;
     rows[3] = [l.spec[0], l.spec[1], l.spec[2], 20.0]; // 3 light_spec (w=terrain shininess 20)
@@ -236,40 +275,39 @@ fn build_light_data(
     // The point table: lights within [`POINT_PACK_RADIUS`], nearest first past capacity. Dividing
     // by 4π undoes the spawn's premultiply, so the colour is the authored `colour × intensity`,
     // committed raw. Entries past the count stay stale; the count row guards every reader.
-    let cam_pos = cam.single().map(|t| t.translation()).unwrap_or(Vec3::ZERO);
-    let mut pts: Vec<(f32, Vec3, f32, [f32; 3])> = lights_q
-        .iter()
-        .filter(|(_, _, rooms)| {
+    if points_dirty {
+        pts.clear();
+        for (pl, gt, rooms) in &lights_q {
             // A culled room's light registers nothing in the reference ([`LightRooms`]); a light
             // that names no rooms always passes.
-            crate::wmo_portal::room_admits(
+            if !crate::wmo_portal::room_admits(
                 rooms.map(|r| &r.0),
                 rooms.and_then(|r| portals.get(r.0.instance).ok()),
-            )
-        })
-        .filter_map(|(pl, gt, _)| {
+            ) {
+                continue;
+            }
             let p = gt.translation();
             let d2 = p.distance_squared(cam_pos);
-            (d2 < POINT_PACK_RADIUS * POINT_PACK_RADIUS).then(|| {
+            if d2 < POINT_PACK_RADIUS * POINT_PACK_RADIUS {
                 let c = pl.color;
                 let s = pl.intensity / (4.0 * std::f32::consts::PI);
                 let rgb = commit_raw([c[0] * s, c[1] * s, c[2] * s]);
-                (d2, p, pl.range, rgb)
-            })
-        })
-        .collect();
-    pts.sort_by(|a, b| a.0.total_cmp(&b.0));
-    pts.truncate(MAX_POINT_LIGHTS);
-    fresh.rows[20] = [pts.len() as f32, 0.0, 0.0, 0.0];
-    for (i, (_, p, range, rgb)) in pts.iter().enumerate() {
-        fresh.points[2 * i] = [p.x, p.y, p.z, *range];
-        fresh.points[2 * i + 1] = [rgb[0], rgb[1], rgb[2], 0.0];
+                pts.push((d2, p, pl.range, rgb));
+            }
+        }
+        pts.sort_by(|a, b| a.0.total_cmp(&b.0));
+        pts.truncate(MAX_POINT_LIGHTS);
+        fresh.rows[20] = [pts.len() as f32, 0.0, 0.0, 0.0];
+        for (i, (_, p, range, rgb)) in pts.iter().enumerate() {
+            fresh.points[2 * i] = [p.x, p.y, p.z, *range];
+            fresh.points[2 * i + 1] = [rgb[0], rgb[1], rgb[2], 0.0];
+        }
+    } else {
+        fresh.rows[20] = prev_count;
     }
     // `WOW_POINTS_DUMP=1` prints the nearest 8 packed lights once a second; `=frame` every frame,
     // which a pool that changes frame to frame needs.
-    static POINTS_DUMP: std::sync::OnceLock<Option<std::ffi::OsString>> =
-        std::sync::OnceLock::new();
-    if let Some(mode) = POINTS_DUMP.get_or_init(|| std::env::var_os("WOW_POINTS_DUMP")) {
+    if let Some(mode) = points_dump {
         let every = if mode.as_os_str() == "frame" {
             0.0
         } else {
@@ -310,8 +348,7 @@ fn build_light_data(
     }
     // `WOW_LIGHT_DUMP=frame` (or `=1` for once a second) prints every packed header row as raw f32
     // bits, so a change below a printed decimal still shows.
-    static LIGHT_DUMP: std::sync::OnceLock<Option<std::ffi::OsString>> = std::sync::OnceLock::new();
-    if let Some(mode) = LIGHT_DUMP.get_or_init(|| std::env::var_os("WOW_LIGHT_DUMP")) {
+    if let Some(mode) = light_dump {
         let every = if mode.as_os_str() == "frame" {
             0.0
         } else {

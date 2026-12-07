@@ -4,13 +4,12 @@
 //! carries its slot, which the [`PropProbeSlot`] hook frees on despawn.
 
 use std::collections::HashMap;
-use std::sync::Arc;
 
 use bevy::ecs::lifecycle::HookContext;
 use bevy::ecs::world::DeferredWorld;
 use bevy::math::Vec4;
 use bevy::prelude::*;
-use bevy::render::extract_resource::ExtractResource;
+use bevy::render::Extract;
 
 /// Capacity of the probe table, mirrored by `wow_model.wgsl`'s `prop_probes` array (keep in sync):
 /// a city WMO streams in thousands of lit interior props at once.
@@ -27,11 +26,12 @@ impl ProbeKey {
 }
 
 /// The main-world slot table: a slab whose freed slots recycle first, with identical probes sharing
-/// a refcounted slot (without it a login scene's prop WMOs overflow the table). The rows sit behind
-/// an `Arc`: the render extract is a pointer bump, and `make_mut` copies when a change races it.
+/// a refcounted slot (without it a login scene's prop WMOs overflow the table). Writes mutate the
+/// backing `Vec` directly in place; `extract_prop_probes` copies only the frame's dirty span into
+/// the render-world staging buffer.
 #[derive(Resource)]
 pub struct PropProbes {
-    rows: Arc<Vec<[[f32; 4]; 7]>>,
+    rows: Vec<[[f32; 4]; 7]>,
     free: Vec<u16>,
     high: usize,
     /// Probe bits to live slot, for as long as the slot's refcount lasts.
@@ -44,12 +44,19 @@ pub struct PropProbes {
     peak: usize,
     /// Slots written since the last publish, `[lo, hi)`: the upload writes only this span.
     dirty: Option<(usize, usize)>,
+    /// Previous `staged_gen` before the last publish, so extract knows whether `staged_dirty`
+    /// covers everything since the last GPU upload.
+    prev_staged_gen: u64,
+    /// Generation snapped by the last [`publish_prop_probes`].
+    staged_gen: u64,
+    /// Dirty span `[lo, hi)` snapped by the last [`publish_prop_probes`].
+    staged_dirty: Option<(usize, usize)>,
 }
 
 impl Default for PropProbes {
     fn default() -> Self {
         Self {
-            rows: Arc::new(vec![[[0.0; 4]; 7]; MAX_PROP_PROBES]),
+            rows: vec![[[0.0; 4]; 7]; MAX_PROP_PROBES],
             free: Vec::new(),
             high: 0,
             by_key: HashMap::new(),
@@ -57,6 +64,9 @@ impl Default for PropProbes {
             generation: 0,
             peak: 0,
             dirty: None,
+            prev_staged_gen: 0,
+            staged_gen: 0,
+            staged_dirty: None,
         }
     }
 }
@@ -73,7 +83,7 @@ impl PropProbes {
             }
         }
         let slot = self.take_free_slot()?;
-        Arc::make_mut(&mut self.rows)[slot as usize] = coeffs.map(|v| v.to_array());
+        self.rows[slot as usize] = coeffs.map(|v| v.to_array());
         self.by_key.insert(key.clone(), slot);
         self.slots[slot as usize] = Some((1, Some(key)));
         self.touch(slot);
@@ -85,7 +95,7 @@ impl PropProbes {
     /// ramp independently; the holder rewrites it with [`Self::update_owned`].
     pub(crate) fn alloc_owned(&mut self, coeffs: [Vec4; 7]) -> Option<u16> {
         let slot = self.take_free_slot()?;
-        Arc::make_mut(&mut self.rows)[slot as usize] = coeffs.map(|v| v.to_array());
+        self.rows[slot as usize] = coeffs.map(|v| v.to_array());
         self.slots[slot as usize] = Some((1, None));
         self.touch(slot);
         self.peak = self.peak.max(self.high - self.free.len());
@@ -99,7 +109,16 @@ impl PropProbes {
             warn_once!("update_owned({slot}) on a non-owned slot — the holder's slot is stale");
             return;
         }
-        Arc::make_mut(&mut self.rows)[slot as usize] = coeffs.map(|v| v.to_array());
+        let next = coeffs.map(|v| v.to_array());
+        let cur = &self.rows[slot as usize];
+        if cur
+            .iter()
+            .zip(&next)
+            .all(|(a, b)| a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits()))
+        {
+            return;
+        }
+        self.rows[slot as usize] = next;
         self.touch(slot);
     }
 
@@ -148,51 +167,72 @@ impl PropProbes {
             self.by_key.remove(&key);
         }
         // Zeroed, so a stale `MeshTag` in a frame of despawn skew reads black.
-        Arc::make_mut(&mut self.rows)[slot as usize] = [[0.0; 4]; 7];
+        self.rows[slot as usize] = [[0.0; 4]; 7];
         self.touch(slot);
         self.free.push(slot);
     }
 }
 
-/// The render-world mirror of the probe table, an `Arc` bump per frame.
-#[derive(Resource, Clone, ExtractResource)]
+/// Render-world staging buffer for the probe table: copies only the changed span during
+/// `ExtractSchedule` (reusing its allocation), avoiding a 917 KB copy-on-write clone on the main
+/// thread whenever a moving unit updates its probe.
+#[derive(Resource)]
 pub(crate) struct PropProbeExtract {
-    rows: Arc<Vec<[[f32; 4]; 7]>>,
-    high: usize,
+    rows: Vec<[[f32; 4]; 7]>,
+    lo: usize,
     generation: u64,
-    /// The rows this generation changed, `[lo, hi)`; `None` means everything up to `high`.
-    dirty: Option<(usize, usize)>,
+    /// Last generation actually written to the GPU buffer.
+    uploaded_gen: Option<u64>,
 }
 
 impl Default for PropProbeExtract {
     fn default() -> Self {
         Self {
-            rows: Arc::new(Vec::new()),
-            high: 0,
-            // Not `PropProbes`' initial 0, so the first publish sends even an empty table.
+            rows: Vec::new(),
+            lo: 0,
+            // Not `PropProbes`' initial 0, so the first extract runs even on an empty table.
             generation: u64::MAX,
-            dirty: None,
+            uploaded_gen: None,
         }
     }
 }
 
-/// Main world, after the spawners: publishes the table for extraction when it changed.
-pub(super) fn publish_prop_probes(
-    mut probes: ResMut<PropProbes>,
-    mut out: ResMut<PropProbeExtract>,
-) {
-    if out.generation != probes.generation {
-        // After a skipped generation the whole allocated span goes, not just the last change.
-        let consecutive = out.generation.wrapping_add(1) == probes.generation
-            || out
-                .dirty
-                .is_some_and(|_| out.generation != u64::MAX && probes.generation > out.generation);
-        let dirty = probes.dirty.take();
-        out.dirty = if consecutive { dirty } else { None };
-        out.rows = Arc::clone(&probes.rows);
-        out.high = probes.high;
-        out.generation = probes.generation;
+/// Main world, after the spawners: snapshots the frame's dirty span for extraction.
+pub(super) fn publish_prop_probes(mut probes: ResMut<PropProbes>) {
+    if probes.generation != probes.staged_gen {
+        probes.prev_staged_gen = probes.staged_gen;
+        probes.staged_gen = probes.generation;
+        probes.staged_dirty = probes.dirty.take();
     }
+}
+
+/// Render world, in `ExtractSchedule`: copies only the dirty probe span (or the whole allocated
+/// span on first upload / after a skipped frame) into the reused staging buffer.
+pub(super) fn extract_prop_probes(
+    src: Extract<Option<Res<PropProbes>>>,
+    mut dst: ResMut<PropProbeExtract>,
+) {
+    let Some(src) = src.as_deref() else {
+        return;
+    };
+    if dst.uploaded_gen == Some(src.generation) {
+        return;
+    }
+    let high = src.high.min(src.rows.len());
+    let (lo, hi) = match src.staged_dirty {
+        Some((lo, hi))
+            if src.staged_gen == src.generation
+                && src.dirty.is_none()
+                && dst.uploaded_gen == Some(src.prev_staged_gen) =>
+        {
+            (lo.min(high), hi.min(high))
+        }
+        _ => (0, high),
+    };
+    dst.rows.clear();
+    dst.rows.extend_from_slice(&src.rows[lo..hi]);
+    dst.lo = lo;
+    dst.generation = src.generation;
 }
 
 /// Byte offset of the probe region in the shared light buffer, right after the per-frame blob.
@@ -200,36 +240,25 @@ pub fn prop_probe_region_offset() -> u64 {
     super::global_light::per_frame_blob_bytes()
 }
 
-/// Render world, in `PrepareResources`: writes the probe region when the table changed; the
+/// Render world, in `PrepareResources`: writes the staged probe span when the table changed; the
 /// per-frame upload writes only the prefix, so the region persists between changes.
 pub(super) fn upload_prop_probes(
     queue: Res<bevy::render::renderer::RenderQueue>,
     buffer: Option<Res<super::SharedLightBuffer>>,
-    data: Option<Res<PropProbeExtract>>,
-    mut last: Local<Option<u64>>,
+    mut data: Option<ResMut<PropProbeExtract>>,
 ) {
-    let (Some(buffer), Some(data)) = (buffer, data) else {
+    let (Some(buffer), Some(data)) = (buffer, data.as_deref_mut()) else {
         return;
     };
-    if *last == Some(data.generation) {
+    if data.uploaded_gen == Some(data.generation) {
         return;
     }
-    // Only the changed span when this follows the last upload; the whole allocated span on the
-    // first upload and after an unseen generation, so the GPU never keeps a rewritten row.
-    let high = data.high.min(data.rows.len());
-    let (lo, hi) = match (data.dirty, *last) {
-        (Some((lo, hi)), Some(seen)) if seen.wrapping_add(1) == data.generation => {
-            (lo.min(high), hi.min(high))
-        }
-        _ => (0, high),
-    };
-    *last = Some(data.generation);
-    let rows = &data.rows[lo..hi];
-    if !rows.is_empty() {
+    data.uploaded_gen = Some(data.generation);
+    if !data.rows.is_empty() {
         queue.write_buffer(
             &buffer.0,
-            prop_probe_region_offset() + (lo * std::mem::size_of::<[[f32; 4]; 7]>()) as u64,
-            bytemuck::cast_slice(rows),
+            prop_probe_region_offset() + (data.lo * std::mem::size_of::<[[f32; 4]; 7]>()) as u64,
+            bytemuck::cast_slice(&data.rows),
         );
     }
 }
@@ -327,12 +356,24 @@ mod tests {
     }
 
     #[test]
-    fn extracted_rows_are_copy_on_write() {
+    fn incremental_dirty_span_stages_without_cloning_whole_table() {
         let mut t = PropProbes::default();
         let a = t.alloc([Vec4::splat(0.5); 7]).unwrap();
-        let extracted = Arc::clone(&t.rows);
+        let b = t.alloc_owned([Vec4::splat(0.25); 7]).unwrap();
+        assert_eq!(t.dirty, Some((a as usize, b as usize + 1)));
+        // Simulate publish + upload of the initial span.
+        t.prev_staged_gen = t.staged_gen;
+        t.staged_gen = t.generation;
+        t.staged_dirty = t.dirty.take();
+        let uploaded = t.generation;
+        // Updating a single owned slot marks only that 1-row span dirty.
+        t.update_owned(b, [Vec4::splat(0.75); 7]);
+        t.prev_staged_gen = t.staged_gen;
+        t.staged_gen = t.generation;
+        t.staged_dirty = t.dirty.take();
+        assert_eq!(t.prev_staged_gen, uploaded);
+        assert_eq!(t.staged_dirty, Some((b as usize, b as usize + 1)));
         t.release(a);
-        assert_eq!(extracted[a as usize], [[0.5; 4]; 7]); // the render copy is untouched
         assert_eq!(t.rows[a as usize], [[0.0; 4]; 7]);
     }
 }

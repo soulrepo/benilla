@@ -377,7 +377,12 @@ fn build_chunk_clutter(
             );
             out.push(
                 commands
-                    .spawn((Mesh3d(mesh), MeshMaterial3d(material), Transform::IDENTITY))
+                    .spawn((
+                        Mesh3d(mesh),
+                        MeshMaterial3d(material),
+                        Transform::IDENTITY,
+                        crate::model_render::NeverWaterBlend,
+                    ))
                     .id(),
             );
         }
@@ -422,38 +427,45 @@ fn frustum_corner_reach(fov_y: f32, aspect: f32) -> f32 {
 /// (`[0x867958]`), by the nearest view depth of the chunk's bounding sphere. With world flag
 /// 0x100000 clear (`showDetailDoodads`) every chunk takes the far leg (`0x6847c9`, `0x6847fc`):
 /// nothing builds, and the built tufts stop drawing but keep their meshes.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(crate) fn stream_chunk_clutter(
     mut commands: Commands,
     flags: Option<Res<crate::world_flags::WorldFlags>>,
     mut shown: Local<Option<bool>>,
     cam: Query<(&GlobalTransform, Option<&Projection>), With<WorldCamera>>,
-    mut chunks: Query<(Entity, &mut ClutterChunk)>,
+    mut chunks_set: ParamSet<(
+        Query<(Entity, &mut ClutterChunk)>,
+        Query<(), Added<ClutterChunk>>,
+    )>,
     cfg: Res<ClutterConfig>,
     geometry: Option<ResMut<ClutterGeometry>>,
     assets: Option<ResMut<WorldAssets>>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut images: ResMut<Assets<Image>>,
     mut materials: ResMut<Assets<WowModelMaterial>>,
+    mut last_scan: Local<Option<(Vec3, f32, bool)>>,
+    mut wanted: Local<Vec<(f32, Entity)>>,
 ) {
     let show = flags
         .as_deref()
         .copied()
         .unwrap_or_default()
         .has(crate::world_flags::WorldFlags::DETAIL_DOODADS);
-    if shown.replace(show) != Some(show) {
+    let toggled = shown.replace(show) != Some(show);
+    if toggled {
         let vis = if show {
             Visibility::Inherited
         } else {
             Visibility::Hidden
         };
-        for (_, cc) in &chunks {
+        for (_, cc) in &chunks_set.p0() {
             for &e in &cc.built {
                 commands.entity(e).try_insert(vis);
             }
         }
     }
     if !show {
+        *last_scan = None;
         return;
     }
     // Both are absent without an install, and a hard `ResMut` would fail validation and panic.
@@ -474,13 +486,26 @@ pub(crate) fn stream_chunk_clutter(
                 frustum_corner_reach(d.fov, d.aspect_ratio)
             }
         };
+    // Skip the ~2,300-chunk scan when the camera moved less than 0.5 yd (well inside the build
+    // margin & teardown hysteresis), reach/config did not change, no new chunks streamed in, and
+    // the previous scan left no per-frame build backlog.
+    if !toggled
+        && chunks_set.p1().is_empty()
+        && !cfg.is_changed()
+        && last_scan.is_some_and(|(lp, lr, backlog)| {
+            !backlog && (lr - reach).abs() < 1e-3 && lp.distance_squared(cam_pos) < 0.25
+        })
+    {
+        return;
+    }
     let build_d2 = (reach + CLUTTER_BUILD_MARGIN).powi(2);
     let drop_d2 = (reach + CLUTTER_BUILD_MARGIN + CLUTTER_TEARDOWN_HYSTERESIS).powi(2);
     // The late-build tripwire: a chunk built already inside the horizon pops in where it is seen.
     let visible_d2 = cfg.fade_far.powi(2);
 
     // Pass 1: tear down what has left; collect the rest nearest first, for the per-frame cap.
-    let mut wanted: Vec<(f32, Entity)> = Vec::new();
+    wanted.clear();
+    let mut chunks = chunks_set.p0();
     for (ent, mut cc) in &mut chunks {
         let d2 = box_distance_squared(cam_pos, cc.bounds);
         if cc.built.is_empty() {
@@ -495,6 +520,7 @@ pub(crate) fn stream_chunk_clutter(
     }
     wanted.sort_by(|a, b| a.0.total_cmp(&b.0));
     let backlog = wanted.len().saturating_sub(CLUTTER_BUILDS_PER_FRAME);
+    *last_scan = Some((cam_pos, reach, backlog > 0));
 
     // Pass 2: spend the frame's budget on the nearest of them.
     let (mut late, mut late_nearest) = (0usize, f32::MAX);

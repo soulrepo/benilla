@@ -4,8 +4,14 @@
 use bevy::prelude::*;
 
 /// Whether this is a deterministic capture run (`$WOW_CAPTURE`): wall-time variation freezes.
+/// `$WOW_CAPTURE_LIVE=1` keeps the live clocks and doodad rigs inside a capture, so a perf probe
+/// prices what a session pays (a live Ironforge holds ~2000 doodad rigs a capture never has).
 pub fn deterministic_run() -> bool {
-    std::env::var("WOW_CAPTURE").is_ok()
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("WOW_CAPTURE").is_some()
+            && std::env::var("WOW_CAPTURE_LIVE").map_or(true, |v| v != "1")
+    })
 }
 
 /// Frames each still-frame input has read as changed since startup: `[camera transform,

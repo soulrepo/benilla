@@ -8,16 +8,241 @@ use bevy::prelude::*;
 
 use super::{blend_index, kind_index, ModelKind, ModelPart};
 use crate::dev_state::DebugState;
-use crate::model_fade::{doodad_fade_alpha, DoodadFade};
+use crate::model_fade::{doodad_fade_alpha_sq, DoodadFade, NEVER_FADE_RADIUS};
 use crate::view::ViewDistance;
 use crate::view::WorldCamera;
 use crate::wmo_portal::{WmoGroupVis, WmoPortalInstance};
 use benilla_assets::materials::WowModelMaterial;
 
+type PartRow<'a> = (
+    &'a ModelPart,
+    &'a GlobalTransform,
+    &'a mut Visibility,
+    Option<&'a DoodadFade>,
+    Option<&'a mut MeshTag>,
+    Option<&'a mut MeshMaterial3d<WowModelMaterial>>,
+    Option<&'a Aabb>,
+    Option<&'a WmoGroupVis>,
+    Option<&'a crate::doodad_anim::MatAnim>,
+    Has<crate::exterior_cull::ExteriorScene>,
+    Has<super::FarSideOfWater>,
+    Option<&'a crate::billboard::BillboardCard>,
+);
+
+type PartItem<'w> = (
+    &'w ModelPart,
+    &'w GlobalTransform,
+    Mut<'w, Visibility>,
+    Option<&'w DoodadFade>,
+    Option<Mut<'w, MeshTag>>,
+    Option<Mut<'w, MeshMaterial3d<WowModelMaterial>>>,
+    Option<&'w Aabb>,
+    Option<&'w WmoGroupVis>,
+    Option<&'w crate::doodad_anim::MatAnim>,
+    bool,
+    bool,
+    Option<&'w crate::billboard::BillboardCard>,
+);
+
+// `WmoGroupVis` and `DoodadFade` are immutable after spawn, so `Added<ModelPart>` already covers
+// them; `FarSideOfWater` is a ZST marker inserted/removed (removals are drained via `unmarked`).
+// Static world parts (`StaticWorldVisPart`) never move or animate `MatAnim`/`BillboardCard` and
+// enter via `Add` observers into [`VisDirtyParts`], excluding tens of thousands of static meshes
+// from per-frame tick scans on `scene_still` frames.
+type ReactivePartFilter = (
+    Without<super::StaticWorldVisPart>,
+    Or<(
+        Added<ModelPart>,
+        Added<Aabb>,
+        Changed<GlobalTransform>,
+        Changed<crate::doodad_anim::MatAnim>,
+        Added<super::FarSideOfWater>,
+        Changed<crate::billboard::BillboardCard>,
+    )>,
+);
+
+/// Static world parts newly added or receiving `Aabb`/`FarSideOfWater`, queued by observers so
+/// [`apply_model_visibility`] evaluates them on `scene_still` frames without scanning all static
+/// archetypes.
+#[derive(Resource, Default)]
+pub(super) struct VisDirtyParts(Vec<Entity>);
+
+pub(super) fn on_add_static_vis_part(
+    trigger: On<Add, super::StaticWorldVisPart>,
+    mut dirty: ResMut<VisDirtyParts>,
+) {
+    dirty.0.push(trigger.entity);
+}
+
+pub(super) fn on_add_static_aabb(
+    trigger: On<Add, Aabb>,
+    statics: Query<(), With<super::StaticWorldVisPart>>,
+    mut dirty: ResMut<VisDirtyParts>,
+) {
+    if statics.contains(trigger.entity) {
+        dirty.0.push(trigger.entity);
+    }
+}
+
+pub(super) fn on_add_static_far_side(
+    trigger: On<Add, super::FarSideOfWater>,
+    statics: Query<(), With<super::StaticWorldVisPart>>,
+    mut dirty: ResMut<VisDirtyParts>,
+) {
+    if statics.contains(trigger.entity) {
+        dirty.0.push(trigger.entity);
+    }
+}
+
+struct EvalCtx<'a, 'w, 's> {
+    m: &'a crate::dev_state::ModelDebug,
+    farclip: f32,
+    cam_pos: Option<Vec3>,
+    cam_fwd: Option<Vec3>,
+    gate: &'a crate::exterior_cull::ExteriorGate,
+    own_instance: Option<Entity>,
+    instances: &'a Query<'w, 's, &'static WmoPortalInstance>,
+    far_twins: &'a super::FarSideTwins,
+    card_owners: &'a Query<'w, 's, &'static InheritedVisibility>,
+}
+
+#[inline]
+fn eval_part(
+    ctx: &EvalCtx<'_, '_, '_>,
+    (part, xf, mut vis, fade, tag, mat, aabb, group_vis, mat_anim, exterior, far_side, card): PartItem<'_>,
+) {
+    let toggled_on =
+        ctx.m.kind_visible[kind_index(part.kind)] && ctx.m.blend_visible[blend_index(part.blend)];
+    // `farclip` culls doodads and WMOs only: units and GameObjects come range-limited from
+    // the server's visibility stream.
+    let distance_culled = matches!(part.kind, ModelKind::Doodad | ModelKind::Wmo);
+    // By the bounding sphere's nearest point, so a straddler stays drawn for the per-pixel
+    // wall to dissolve. No `Aabb` for a frame after spawn: the origin stands in.
+    let in_range = match (distance_culled, ctx.cam_pos, ctx.cam_fwd) {
+        (false, _, _) | (_, None, _) | (_, _, None) => true,
+        (true, Some(c), Some(fwd)) => match aabb {
+            Some(a) => {
+                let center = xf.transform_point(Vec3::from(a.center));
+                let depth = (center - c).dot(fwd);
+                if depth <= ctx.farclip {
+                    true
+                } else {
+                    let excess = depth - ctx.farclip;
+                    let radius_sq = Vec3::from(a.half_extents).length_squared()
+                        * xf.affine().matrix3.x_axis.length_squared();
+                    excess * excess <= radius_sq
+                }
+            }
+            None => (xf.translation() - c).dot(fwd) <= ctx.farclip,
+        },
+    };
+
+    // The size-bucketed distance fade (reference `0x683f80`), measured to the bounding
+    // sphere's centre in the horizontal plane (`0x6952a0`, `0x683f80`).
+    let fade_alpha = match (fade, ctx.cam_pos) {
+        (Some(f), Some(c)) if f.radius <= NEVER_FADE_RADIUS => {
+            let center = xf.transform_point(f.local_center);
+            let (dx, dz) = (center.x - c.x, center.z - c.z);
+            doodad_fade_alpha_sq(f.radius, dx * dx + dz * dz)
+        }
+        _ => 1.0,
+    };
+
+    // Look up the WMO placement once for both PVS visibility and interior fog.
+    let inst = group_vis.and_then(|gv| ctx.instances.get(gv.instance).ok());
+
+    // A WMO group no portal reaches is hidden; a part with no `WmoGroupVis` never is.
+    let portal_visible = !ctx.m.portal_cull
+        || group_vis.is_none_or(|gv| inst.is_none_or(|i| gv.drawn_by(i)));
+
+    // The same flood picks the fog: the group drawer `0x6b5190` and the group-doodad drawer
+    // `0x6b62e0` push the interior triple only under the per-group `[0xca7f00]`. `None`
+    // off-WMO leaves the bit to the entity classifier.
+    let room_fog = group_vis.map(|gv| inst.is_some_and(|i| gv.interior_fogged_by(i)));
+
+    // The animated colour-alpha × transparency-weight factor, into the tag below and the
+    // cull here: the reference skips a batch whose alpha is ≤ 0 (`0x707b3a`).
+    let mat_factor = mat_anim.map_or(1.0, |m| m.current);
+
+    let mut visible =
+        toggled_on && in_range && fade_alpha > 0.0 && mat_factor > 0.0 && portal_visible;
+
+    // Inside a WMO, exterior content draws only through a portal window; untagged content
+    // (units, GameObjects) and the camera's own building are exempt.
+    if visible && exterior {
+        let own_building = group_vis.is_some_and(|gv| Some(gv.instance) == ctx.own_instance);
+        if !own_building && !ctx.gate.admits(xf, aabb) {
+            visible = false;
+        }
+    }
+
+    // A billboard card draws only while its model does, by the owner's last-frame verdict.
+    // Entity-lane cards only: a placement's card is `ExteriorScene` and gated above. An
+    // unreadable owner fails open, as that is `face_billboards`' despawn case.
+    if visible
+        && !exterior
+        && card
+            .and_then(crate::billboard::BillboardCard::follows)
+            .is_some_and(|o| matches!(ctx.card_owners.get(o), Ok(v) if !v.get()))
+    {
+        visible = false;
+    }
+
+    // `Inherited`, not `Visible`, so a hidden parent root still hides its children.
+    let desired = if visible {
+        Visibility::Inherited
+    } else {
+        Visibility::Hidden
+    };
+    if *vis != desired {
+        *vis = desired;
+    }
+
+    // The two tag fields this system owns, in one read-modify-write: the alpha (fade ×
+    // material factor) for `DoodadFade` holders and every non-unit `MatAnim`, lit interior
+    // props included (their probe payload keeps bits 0..=15 as alpha), and the room's
+    // interior-fog bit. The unit lane's alpha is `entities::apply_unit_mat_alpha`'s.
+    if let Some(mut tag) = tag {
+        let mut bits = tag.0;
+        if fade.is_some() || mat_anim.is_some_and(|m| !m.composes_unit_tag()) {
+            let alpha = fade_alpha * mat_factor;
+            // `with_alpha` keeps a visible card dimmed to 0 off the `MeshTag == 0` opaque
+            // sentinel.
+            bits = crate::mesh_tag::with_alpha(bits, alpha);
+        }
+        if let Some(on) = room_fog {
+            bits = crate::mesh_tag::with_interior_fog(bits, on);
+        }
+        if tag.0 != bits {
+            tag.0 = bits;
+        }
+    }
+    if let Some(f) = fade {
+        if let Some(mut mat) = mat {
+            let base = if fade_alpha < 1.0 {
+                &f.blend
+            } else {
+                &f.cutout
+            };
+            // A feathering doodad beyond the water plane takes its pick's far twin
+            // (`sky_order::FAR_SIDE_BIAS`); an opaque draw settles by depth. A twin not
+            // built yet keeps the base until next frame.
+            let want = if far_side && fade_alpha < 1.0 {
+                ctx.far_twins.far_of(base).unwrap_or(base)
+            } else {
+                base
+            };
+            if mat.0 != *want {
+                mat.0 = want.clone();
+            }
+        }
+    }
+}
+
 /// Shows or hides each model submesh. A doodad or WMO part is culled once its bound lies wholly
 /// past the far-clip wall ([`crate::view::within_farclip`]), so a straddler dissolves through the
 /// per-pixel wall. Writes only on a flip.
-#[allow(clippy::type_complexity)]
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
 pub(super) fn apply_model_visibility(
     debug: Res<DebugState>,
     view: Res<ViewDistance>,
@@ -30,12 +255,13 @@ pub(super) fn apply_model_visibility(
         With<WorldCamera>,
     >,
     // Scene edges the per-part skip cannot read off its own row: a portal set changing (a
-    // building's asset lands frames after its spawn) and any owner's inherited verdict flipping.
+    // building's asset lands frames after its spawn). Non-exterior billboard cards (`p2`) are small
+    // and checked directly on still frames so we avoid scanning all ~100k `InheritedVisibility`
+    // entities just to detect owner flips.
     new_portals: Query<(), Changed<WmoPortalInstance>>,
-    owner_flips: Query<(), Changed<InheritedVisibility>>,
     // A far-side mark the classifier strips under a still camera must un-skip its part.
     mut unmarked: RemovedComponents<super::FarSideOfWater>,
-    instances: Query<&WmoPortalInstance>,
+    instances: Query<&'static WmoPortalInstance>,
     windows: Res<crate::wmo_portal::ExteriorWindows>,
     // The camera's own building is not exterior scene: the reference draws it through the
     // interior portal walk, never the per-window exterior populate (`[0xc7b748]` is the branch).
@@ -44,35 +270,38 @@ pub(super) fn apply_model_visibility(
     far_twins: Res<super::FarSideTwins>,
     // Billboard card owners (a model root or a rig joint): a card is a world root, so nothing
     // else carries its owner's hide to it.
-    card_owners: Query<&InheritedVisibility>,
-    mut q: Query<(
-        Entity,
-        &ModelPart,
-        Ref<GlobalTransform>,
-        &mut Visibility,
-        Option<&DoodadFade>,
-        Option<&mut MeshTag>,
-        Option<&mut MeshMaterial3d<WowModelMaterial>>,
-        Option<&Aabb>,
-        Option<Ref<WmoGroupVis>>,
-        Option<Ref<crate::doodad_anim::MatAnim>>,
-        Has<crate::exterior_cull::ExteriorScene>,
-        Option<Ref<super::FarSideOfWater>>,
-        Option<&crate::billboard::BillboardCard>,
+    card_owners: Query<&'static InheritedVisibility>,
+    // - p0: full parallel walk when scene-wide inputs moved/changed, plus random-access fallback
+    //   for `unmarked` parts under a still scene.
+    // - p1: reactive walk when `scene_still == true` (only touches changed/added parts instead of
+    //   all ~8k-100k resident submeshes).
+    // - p2: non-exterior billboard cards whose owner's `InheritedVisibility` may have flipped.
+    mut parts: ParamSet<(
+        Query<PartRow>,
+        Query<PartRow, ReactivePartFilter>,
+        Query<
+            PartRow,
+            (
+                With<crate::billboard::BillboardCard>,
+                Without<crate::exterior_cull::ExteriorScene>,
+            ),
+        >,
     )>,
     // A building's MLIQ surfaces: a `WmoGroupVis` but no `ModelPart`, so none of the submesh
     // rules. A query here rather than a second writer, so a culled room's water goes with it.
     mut group_only: Query<
         (
-            &WmoGroupVis,
+            Ref<WmoGroupVis>,
             &mut Visibility,
-            &GlobalTransform,
+            Ref<GlobalTransform>,
             Option<&Aabb>,
             Has<crate::exterior_cull::ExteriorScene>,
             Option<&mut MeshTag>,
         ),
         Without<ModelPart>,
     >,
+    mut unmarked_scratch: Local<Vec<Entity>>,
+    mut vis_dirty: Option<ResMut<VisDirtyParts>>,
 ) {
     let m = &debug.models;
     let cam_view = cam.iter().next();
@@ -80,6 +309,8 @@ pub(super) fn apply_model_visibility(
     // Every whole-scene input still since last frame: a part whose own row is still too would
     // come out unchanged, so it skips the walk. The camera's local `Transform` counts too: this
     // runs before propagation, so a teleport's move shows only there.
+    // `owner_flips` is handled separately on the small `BillboardCard` set (`p2`) so unrelated
+    // UI/particle/nameplate visibility changes never force a full ~100k-part sweep.
     let scene_still = cam_view.as_ref().is_some_and(|(t, p, l)| {
         !t.is_changed() && !p.is_changed() && !l.as_ref().is_some_and(|l| l.is_changed())
     }) && !debug.is_changed()
@@ -87,8 +318,7 @@ pub(super) fn apply_model_visibility(
         && !windows.is_changed()
         && !claim.is_changed()
         && !far_twins.is_changed()
-        && new_portals.is_empty()
-        && owner_flips.is_empty();
+        && new_portals.is_empty();
     let cam_pos = cam_t.map(|t| t.translation());
     let cam_fwd = cam_t.map(|t| Vec3::from(t.forward()));
     let gate = crate::exterior_cull::ExteriorGate::build(
@@ -97,177 +327,64 @@ pub(super) fn apply_model_visibility(
     );
     // The placement the camera stands in, exempt from its own window gate.
     let own_instance = claim.0.map(|c| c.room.instance);
-    // Parallel over every resident model submesh (~100k in a city); every write is change-gated.
-    let unmarked: bevy::platform::collections::HashSet<Entity> = unmarked.read().collect();
-    let unmarked = &unmarked;
-    q.par_iter_mut().for_each(
-        |(
-            entity,
-            part,
-            xf,
-            mut vis,
-            fade,
-            tag,
-            mat,
-            aabb,
-            group_vis,
-            mat_anim,
-            exterior,
-            far_side,
-            card,
-        )| {
-            if scene_still
-                && !unmarked.contains(&entity)
-                && !xf.is_changed()
-                && !group_vis.as_ref().is_some_and(|g| g.is_changed())
-                && !mat_anim.as_ref().is_some_and(|a| a.is_changed())
-                && !far_side.as_ref().is_some_and(|f| f.is_changed())
-            {
-                return;
+    let ctx = EvalCtx {
+        m,
+        farclip: view.farclip,
+        cam_pos,
+        cam_fwd,
+        gate: &gate,
+        own_instance,
+        instances: &instances,
+        far_twins: &far_twins,
+        card_owners: &card_owners,
+    };
+
+    if scene_still {
+        unmarked_scratch.clear();
+        unmarked_scratch.extend(unmarked.read());
+        if let Some(ref mut dirty) = vis_dirty {
+            if !dirty.0.is_empty() {
+                unmarked_scratch.append(&mut dirty.0);
             }
-            let far_side = far_side.is_some();
-            let (group_vis, mat_anim) = (group_vis.as_deref(), mat_anim.as_deref());
-            let toggled_on =
-                m.kind_visible[kind_index(part.kind)] && m.blend_visible[blend_index(part.blend)];
-            // `farclip` culls doodads and WMOs only: units and GameObjects come range-limited from
-            // the server's visibility stream.
-            let distance_culled = matches!(part.kind, ModelKind::Doodad | ModelKind::Wmo);
-            let pos = xf.translation();
-            // By the bounding sphere's nearest point, so a straddler stays drawn for the per-pixel
-            // wall to dissolve. No `Aabb` for a frame after spawn: the origin stands in.
-            let in_range = match (distance_culled, cam_pos, cam_fwd) {
-                (false, _, _) | (_, None, _) | (_, _, None) => true,
-                (true, Some(c), Some(fwd)) => {
-                    let (center, radius) = match aabb {
-                        Some(a) => (
-                            xf.transform_point(Vec3::from(a.center)),
-                            Vec3::from(a.half_extents).length()
-                                * xf.affine().matrix3.x_axis.length(),
-                        ),
-                        None => (pos, 0.0),
-                    };
-                    // The particle draw-set gate reads the same rule, so no emitter outlives its
-                    // doodad past the wall.
-                    crate::view::within_farclip(view.farclip, c, fwd, center, radius)
-                }
-            };
-
-            // The size-bucketed distance fade (reference `0x683f80`), measured to the bounding
-            // sphere's centre in the horizontal plane (`0x6952a0`, `0x683f80`).
-            let fade_alpha = match (fade, cam_pos) {
-                (Some(f), Some(c)) => {
-                    let center = xf.transform_point(f.local_center);
-                    let (dx, dz) = (center.x - c.x, center.z - c.z);
-                    doodad_fade_alpha(f.radius, (dx * dx + dz * dz).sqrt())
-                }
-                _ => 1.0,
-            };
-
-            // A WMO group no portal reaches is hidden; a part with no `WmoGroupVis` never is.
-            let portal_visible = !m.portal_cull
-                || group_vis.is_none_or(|gv| {
-                    instances
-                        .get(gv.instance)
-                        .ok()
-                        .is_none_or(|inst| gv.drawn_by(inst))
-                });
-
-            // The same flood picks the fog: the group drawer `0x6b5190` and the group-doodad drawer
-            // `0x6b62e0` push the interior triple only under the per-group `[0xca7f00]`. `None`
-            // off-WMO leaves the bit to the entity classifier.
-            let room_fog = group_vis.map(|gv| {
-                instances
-                    .get(gv.instance)
-                    .is_ok_and(|inst| gv.interior_fogged_by(inst))
-            });
-
-            // The animated colour-alpha × transparency-weight factor, into the tag below and the
-            // cull here: the reference skips a batch whose alpha is ≤ 0 (`0x707b3a`).
-            let mat_factor = mat_anim.map_or(1.0, |m| m.current);
-
-            // Inside a WMO, exterior content draws only through a portal window; untagged content
-            // (units, GameObjects) and the camera's own building are exempt.
-            let own_building = group_vis.is_some_and(|gv| Some(gv.instance) == own_instance);
-            let exterior_ok = !exterior || own_building || gate.admits(&xf, aabb);
-
-            // A billboard card draws only while its model does, by the owner's last-frame verdict.
-            // Entity-lane cards only: a placement's card is `ExteriorScene` and gated above. An
-            // unreadable owner fails open, as that is `face_billboards`' despawn case.
-            let owner_hidden = !exterior
-                && card
-                    .and_then(crate::billboard::BillboardCard::follows)
-                    .is_some_and(|o| matches!(card_owners.get(o), Ok(v) if !v.get()));
-
-            // `Inherited`, not `Visible`, so a hidden parent root still hides its children.
-            let desired = if toggled_on
-                && in_range
-                && fade_alpha > 0.0
-                && mat_factor > 0.0
-                && portal_visible
-                && exterior_ok
-                && !owner_hidden
-            {
-                Visibility::Inherited
-            } else {
-                Visibility::Hidden
-            };
-            if *vis != desired {
-                *vis = desired;
-            }
-
-            // The two tag fields this system owns, in one read-modify-write: the alpha (fade ×
-            // material factor) for `DoodadFade` holders and every non-unit `MatAnim`, lit interior
-            // props included (their probe payload keeps bits 0..=15 as alpha), and the room's
-            // interior-fog bit. The unit lane's alpha is `entities::apply_unit_mat_alpha`'s.
-            if let Some(mut tag) = tag {
-                let mut bits = tag.0;
-                if fade.is_some() || mat_anim.is_some_and(|m| !m.composes_unit_tag()) {
-                    let alpha = fade_alpha * mat_factor;
-                    // `with_alpha` keeps a visible card dimmed to 0 off the `MeshTag == 0` opaque
-                    // sentinel.
-                    bits = crate::mesh_tag::with_alpha(bits, alpha);
-                }
-                if let Some(on) = room_fog {
-                    bits = crate::mesh_tag::with_interior_fog(bits, on);
-                }
-                if tag.0 != bits {
-                    tag.0 = bits;
+        }
+        for item in parts.p1().iter_mut() {
+            eval_part(&ctx, item);
+        }
+        for item in parts.p2().iter_mut() {
+            eval_part(&ctx, item);
+        }
+        if !unmarked_scratch.is_empty() {
+            let mut all = parts.p0();
+            for &e in unmarked_scratch.iter() {
+                if let Ok(item) = all.get_mut(e) {
+                    eval_part(&ctx, item);
                 }
             }
-            if let Some(f) = fade {
-                if let Some(mut mat) = mat {
-                    let base = if fade_alpha < 1.0 {
-                        &f.blend
-                    } else {
-                        &f.cutout
-                    };
-                    // A feathering doodad beyond the water plane takes its pick's far twin
-                    // (`sky_order::FAR_SIDE_BIAS`); an opaque draw settles by depth. A twin not
-                    // built yet keeps the base until next frame.
-                    let want = if far_side && fade_alpha < 1.0 {
-                        far_twins.far_of(base).unwrap_or(base)
-                    } else {
-                        base
-                    };
-                    if mat.0 != *want {
-                        mat.0 = want.clone();
-                    }
-                }
-            }
-        },
-    );
+        }
+    } else {
+        // Drain `unmarked` and `vis_dirty` so stale entries don't queue up for the next still frame.
+        let _ = unmarked.read().last();
+        if let Some(ref mut dirty) = vis_dirty {
+            dirty.0.clear();
+        }
+        // Parallel over every resident model submesh (~100k in a city); every write is change-gated.
+        parts.p0().par_iter_mut().for_each(|item| {
+            eval_part(&ctx, item);
+        });
+    }
 
     // A building's MLIQ surfaces, on this frame's PVS: the flood's visit callback links a visited
     // group into the liquid list `0xc7cafc` (`0x685f66`), and the liquid pass unlinks each one it
     // draws (`0x684e21`), so a pool draws only in a frame its group is visited.
     for (gv, mut vis, xf, aabb, exterior, tag) in &mut group_only {
-        let portal_ok = !m.portal_cull
-            || instances
-                .get(gv.instance)
-                .ok()
-                .is_none_or(|inst| gv.drawn_by(inst));
+        if scene_still && !gv.is_changed() && !xf.is_changed() {
+            continue;
+        }
+        let inst = instances.get(gv.instance).ok();
+        let portal_ok = !m.portal_cull || inst.is_none_or(|i| gv.drawn_by(i));
         // The same exterior-window term as the submesh walk.
-        let exterior_ok = !exterior || Some(gv.instance) == own_instance || gate.admits(xf, aabb);
+        let exterior_ok =
+            !exterior || Some(gv.instance) == own_instance || gate.admits(&xf, aabb);
         // A building's water rides the building's toggle: the reference's WMO liquid drain
         // `0x684cd0` gates on the "Map objects" bit `[0xc7b2a4] & 0x100`, while the three ADT
         // drains test the "Water" bit `0x1000000`. ADT liquid must not take this toggle.
@@ -283,9 +400,7 @@ pub(super) fn apply_model_visibility(
         // The reference's WMO liquid pass pushes interior fog under the same `[0xca7f00]` as the
         // geometry. `liquid.wgsl` ANDs it with the surface's own class.
         if let Some(mut tag) = tag {
-            let on = instances
-                .get(gv.instance)
-                .is_ok_and(|inst| gv.interior_fogged_by(inst));
+            let on = inst.is_some_and(|i| gv.interior_fogged_by(i));
             let bits = crate::mesh_tag::with_interior_fog(tag.0, on);
             if tag.0 != bits {
                 tag.0 = bits;

@@ -154,6 +154,17 @@ pub fn spawn_anim_host(
     spawn_anim_host_inner(commands, m, transform, false)
 }
 
+/// Spawn a [`DoodadAnimHost`] root born already parked (`AnimParked`, `ParkedGraph`, stopped
+/// `AnimationPlayer`, paused `GlobalSeqDrive`) so off-screen/culled terrain-stream doodads never
+/// run animation, global sequences, or rig passes until `gate_doodad_anim` sees them drawn.
+pub(crate) fn spawn_anim_host_parked(
+    commands: &mut Commands,
+    m: &M2Model,
+    transform: Transform,
+) -> Option<AnimHostSpawn> {
+    spawn_anim_host_inner(commands, m, transform, true)
+}
+
 fn spawn_anim_host_inner(
     commands: &mut Commands,
     m: &M2Model,
@@ -660,13 +671,13 @@ fn gate_doodad_anim(
             // admitted on its fade sphere like its emitters, through the same `in_draw_set`.
             let fade = &host.fade;
             world_cam.as_ref().is_some_and(|(cam_tf, frustum, _, _)| {
-                fade.in_draw_set(
+                fade.in_draw_set_lazy(
                     cam_tf.translation(),
                     Vec3::from(cam_tf.forward()),
                     farclip,
-                    in_frustum(frustum, fade),
-                    fade.exterior_admitted(&exterior_gate, camera_instance),
-                    scene.room_admits(fade),
+                    || in_frustum(frustum, fade),
+                    || fade.exterior_admitted(&exterior_gate, camera_instance),
+                    || scene.room_admits(fade),
                 )
             })
         } else {

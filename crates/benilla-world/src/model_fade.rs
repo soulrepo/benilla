@@ -52,6 +52,31 @@ pub fn doodad_fade_alpha(radius: f32, horiz_dist: f32) -> f32 {
     (1.0 - (d - start) / range).clamp(0.0, 1.0)
 }
 
+/// Squared-distance twin of [`doodad_fade_alpha`]: avoids `sqrt` for the vast majority of doodads
+/// that sit strictly inside (`1.0`) or strictly past (`0.0`) the feathering band.
+#[inline]
+pub fn doodad_fade_alpha_sq(radius: f32, horiz_dist_sq: f32) -> f32 {
+    if radius > NEVER_FADE_RADIUS {
+        return 1.0;
+    }
+    let (_, start, range) = BUCKETS
+        .iter()
+        .copied()
+        .find(|(max_r, _, _)| radius <= *max_r)
+        // Unreached: the last row's bound is `NEVER_FADE_RADIUS`.
+        .unwrap_or((NEVER_FADE_RADIUS, 150.0, 50.0));
+    let near = start + radius;
+    if horiz_dist_sq <= near * near {
+        return 1.0;
+    }
+    let far = near + range;
+    if horiz_dist_sq >= far * far {
+        return 0.0;
+    }
+    let d = horiz_dist_sq.sqrt() - radius;
+    (1.0 - (d - start) / range).clamp(0.0, 1.0)
+}
+
 /// The `(near, far)` centre distances between which [`doodad_fade_alpha`] feathers, from the same
 /// `BUCKETS` rows, so the retained static pass that rings its cells on them cannot disagree.
 pub fn fade_band(radius: f32) -> Option<(f32, f32)> {

@@ -7,12 +7,10 @@
 //! the rig-origin table and the straddle clip table, the palette last; `wow_model.wgsl`'s struct
 //! mirrors this order.
 
-use std::sync::Arc;
-
 use bevy::prelude::*;
 use bevy::render::extract_resource::{ExtractResource, ExtractResourcePlugin};
 use bevy::render::renderer::RenderQueue;
-use bevy::render::{Render, RenderApp, RenderSystems};
+use bevy::render::{Extract, ExtractSchedule, Render, RenderApp, RenderSystems};
 
 /// Slots in the table, row 0 included. A batch whose loop differs by sequence takes a row per
 /// placement (about 145 within half a second of entering Upper Blackrock Spire), and exhaustion
@@ -37,24 +35,33 @@ pub struct MatAnimMirrors(
     pub std::collections::HashMap<&'static str, bevy::render::render_resource::Buffer>,
 );
 
-/// The live delta table, `Arc`-shared for a cheap extract and generation-stamped so an unchanged
-/// table uploads nothing.
-#[derive(Resource, Clone, ExtractResource)]
+/// The live delta table, mutated in place on the main world and incrementally copied into
+/// [`RenderMatAnimTable`] during `ExtractSchedule` so animated frames never clone the 32 KB table.
+#[derive(Resource)]
 pub struct MatAnimTable {
-    rows: Arc<Vec<[f32; 4]>>,
+    rows: Vec<[f32; 4]>,
     generation: u64,
     /// The next never-used slot and the freed ones; slot 0 is never handed out.
     next: u16,
     free: Vec<u16>,
+    /// Dirty slot span `[lo, hi)` since the last publish.
+    dirty: Option<(usize, usize)>,
+    prev_staged_gen: u64,
+    staged_gen: u64,
+    staged_dirty: Option<(usize, usize)>,
 }
 
 impl Default for MatAnimTable {
     fn default() -> Self {
         Self {
-            rows: Arc::new(vec![[0.0; 4]; MAX_MAT_ANIM_SLOTS]),
+            rows: vec![[0.0; 4]; MAX_MAT_ANIM_SLOTS],
             generation: 0,
             next: 1,
             free: Vec::new(),
+            dirty: None,
+            prev_staged_gen: 0,
+            staged_gen: 0,
+            staged_dirty: None,
         }
     }
 }
@@ -93,7 +100,11 @@ impl MatAnimTable {
         if i == 0 || i >= MAX_MAT_ANIM_SLOTS || self.rows[i] == row {
             return;
         }
-        Arc::make_mut(&mut self.rows)[i] = row;
+        self.rows[i] = row;
+        self.dirty = Some(match self.dirty {
+            Some((lo, hi)) => (lo.min(i), hi.max(i + 1)),
+            None => (i, i + 1),
+        });
         self.generation += 1;
     }
 
@@ -111,41 +122,128 @@ pub fn affine_row(q: [f32; 4], scale: [f32; 2]) -> [f32; 4] {
     [c - 1.0, s, scale[0] - 1.0, scale[1] - 1.0]
 }
 
-/// Render world (`PrepareResources`): write the whole region to every carrying buffer when the
-/// generation moved.
+/// Main world (`PostUpdate`): snapshot this frame's dirty span for extraction.
+fn publish_mat_anim(mut table: ResMut<MatAnimTable>) {
+    if table.generation != table.staged_gen {
+        table.prev_staged_gen = table.staged_gen;
+        table.staged_gen = table.generation;
+        table.staged_dirty = table.dirty.take();
+    }
+}
+
+/// Render-world mirror of [`MatAnimTable`]: retains the full backing array so a newly-registered
+/// mirror buffer can be filled whole while steady-state frames copy and upload only the dirty span.
+#[derive(Resource)]
+struct RenderMatAnimTable {
+    rows: Vec<[f32; 4]>,
+    generation: u64,
+    /// Span `[lo, hi)` dirty for the next upload (`None` means no pending upload).
+    pending_span: Option<(usize, usize)>,
+    uploaded_gen: Option<u64>,
+    uploaded_mirrors: usize,
+    uploaded_shared: bool,
+}
+
+impl Default for RenderMatAnimTable {
+    fn default() -> Self {
+        Self {
+            rows: vec![[0.0; 4]; MAX_MAT_ANIM_SLOTS],
+            generation: 0,
+            pending_span: None,
+            uploaded_gen: None,
+            uploaded_mirrors: 0,
+            uploaded_shared: false,
+        }
+    }
+}
+
+/// Render world (`ExtractSchedule`): copies only the dirty rows from the main-world table.
+fn extract_mat_anim(
+    src: Extract<Option<Res<MatAnimTable>>>,
+    mut dst: ResMut<RenderMatAnimTable>,
+) {
+    let Some(src) = src.as_deref() else {
+        return;
+    };
+    if dst.uploaded_gen == Some(src.generation) {
+        return;
+    }
+    let high = (src.next as usize).min(MAX_MAT_ANIM_SLOTS);
+    let (lo, hi) = match src.staged_dirty {
+        Some((lo, hi))
+            if src.staged_gen == src.generation
+                && src.dirty.is_none()
+                && dst.uploaded_gen == Some(src.prev_staged_gen) =>
+        {
+            (lo.min(high), hi.min(high))
+        }
+        _ => (0, high),
+    };
+    if lo < hi {
+        dst.rows[lo..hi].copy_from_slice(&src.rows[lo..hi]);
+        dst.pending_span = Some(match dst.pending_span {
+            Some((plo, phi)) => (plo.min(lo), phi.max(hi)),
+            None => (lo, hi),
+        });
+    }
+    dst.generation = src.generation;
+}
+
+/// Render world (`PrepareResources`): write the dirty span (or full region when a new mirror
+/// buffer appears) to every carrying buffer.
 fn upload_mat_anim(
     queue: Res<RenderQueue>,
     shared: Option<Res<crate::lighting::SharedLightBuffer>>,
     mirrors: Option<Res<MatAnimMirrors>>,
-    table: Option<Res<MatAnimTable>>,
-    mut last: Local<Option<u64>>,
+    mut table: ResMut<RenderMatAnimTable>,
 ) {
-    let Some(table) = table else { return };
-    // The gate folds in the mirror count, so a mirror registered after the last write gets rows.
-    let mirrors = mirrors
-        .map(|m| m.0.values().cloned().collect::<Vec<_>>())
-        .unwrap_or_default();
-    let gate = table.generation ^ ((mirrors.len() as u64) << 40);
-    if *last == Some(gate) {
+    let mirror_count = mirrors.as_ref().map_or(0, |m| m.0.len());
+    let has_shared = shared.is_some();
+    if !has_shared && mirror_count == 0 {
         return;
     }
-    *last = Some(gate);
-    let rows = bytemuck::cast_slice(table.rows.as_slice());
-    for buffer in shared.iter().map(|s| &s.0).chain(mirrors.iter()) {
-        queue.write_buffer(buffer, region_offset(), rows);
+    let targets_changed =
+        table.uploaded_mirrors != mirror_count || table.uploaded_shared != has_shared;
+    if table.uploaded_gen == Some(table.generation) && !targets_changed {
+        return;
+    }
+    let span = if targets_changed || table.uploaded_gen.is_none() {
+        Some((0, MAX_MAT_ANIM_SLOTS))
+    } else {
+        table.pending_span
+    };
+    table.uploaded_gen = Some(table.generation);
+    table.uploaded_mirrors = mirror_count;
+    table.uploaded_shared = has_shared;
+    table.pending_span = None;
+    let Some((lo, hi)) = span.filter(|&(lo, hi)| lo < hi) else {
+        return;
+    };
+    let offset = region_offset() + (lo * std::mem::size_of::<[f32; 4]>()) as u64;
+    let bytes = bytemuck::cast_slice(&table.rows[lo..hi]);
+    if let Some(shared) = shared.as_deref() {
+        queue.write_buffer(&shared.0, offset, bytes);
+    }
+    if let Some(mirrors) = mirrors.as_deref() {
+        for buffer in mirrors.0.values() {
+            queue.write_buffer(buffer, offset, bytes);
+        }
     }
 }
 
 pub fn plugin(app: &mut App) {
     app.init_resource::<MatAnimTable>()
         .init_resource::<MatAnimMirrors>()
-        .add_plugins(ExtractResourcePlugin::<MatAnimTable>::default())
-        .add_plugins(ExtractResourcePlugin::<MatAnimMirrors>::default());
+        .add_plugins(ExtractResourcePlugin::<MatAnimMirrors>::default())
+        .add_systems(PostUpdate, publish_mat_anim);
     if let Some(render) = app.get_sub_app_mut(RenderApp) {
-        render.add_systems(
-            Render,
-            upload_mat_anim.in_set(RenderSystems::PrepareResources),
-        );
+        render
+            .init_resource::<RenderMatAnimTable>()
+            .add_systems(ExtractSchedule, extract_mat_anim)
+            .add_systems(
+                Render,
+                upload_mat_anim.in_set(RenderSystems::PrepareResources),
+            );
     }
 }
 

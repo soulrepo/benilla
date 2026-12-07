@@ -25,7 +25,7 @@ use crate::interact::WorldObject;
 use crate::lighting::SharedLightBuffer;
 use crate::lighting::{PropProbeSlot, PropProbes};
 use crate::liquid::{spawn_wmo_liquids, LiquidAssets};
-use crate::model_forms::{FormSlices, ModelForms, ModelKey, WANT_SKINNED, WANT_STATIC};
+use crate::model_forms::{FormSlices, ModelForms, ModelKey, WANT_SKINNED, WANT_SLOTS, WANT_STATIC};
 use crate::model_render::ModelKind;
 use crate::model_render::ShadeSel;
 use crate::wmo_portal::{WmoGroupVis, WmoPortalInstance, WmoRoom};
@@ -143,6 +143,7 @@ pub(super) fn spawn_loaded_placements(
         by_id,
         materials: mat_cache,
         pending_spawns,
+        wmos_changed,
         ..
     } = placements;
 
@@ -302,10 +303,18 @@ pub(super) fn spawn_loaded_placements(
                     // Static forms only: WMO group geometry never skins.
                     let key = ModelKey::from(h);
                     let prio = placement_priority(&streamer, p.transform.translation);
-                    if !forms.require(key, WANT_STATIC, prio) {
+                    let has_portals = !m.portal_refs.is_empty() && !m.portal_infos.is_empty();
+                    // The retained pass keys a region on the portal-cull instance, below.
+                    let takes_instance = has_portals || m.wmo_id != 0;
+                    // A batch the retained pass takes draws from its bake, never from a mesh:
+                    // ask for bare slots, and fill the few it refuses once they have spawned.
+                    let retained = takes_instance
+                        && staticgx.is_some()
+                        && !crate::static_gx::wmo_lane_disabled();
+                    let kinds = if retained { WANT_SLOTS } else { WANT_STATIC };
+                    if !forms.require(key, kinds, prio) {
                         continue;
                     }
-                    let has_portals = !m.portal_refs.is_empty() && !m.portal_infos.is_empty();
                     // No authored bounds, so a WMO never size-fades; the far clip bounds it.
                     let fade = emitter_fade(p.transform, (f32::INFINITY, Vec3::ZERO), None, None);
                     let object = Arc::new(WorldObject {
@@ -316,7 +325,7 @@ pub(super) fn spawn_loaded_placements(
                     });
                     // The portal-cull instance, spawned before the batches: the retained pass keys
                     // its region on it, and the region lives as long as it does.
-                    let instance = (has_portals || m.wmo_id != 0).then(|| {
+                    let instance = takes_instance.then(|| {
                         commands
                             .spawn(WmoPortalInstance {
                                 handle: h.clone(),
@@ -391,6 +400,9 @@ pub(super) fn spawn_loaded_placements(
                             })
                         }),
                     );
+                    for (idx, _) in by_batch.iter().enumerate().filter(|(_, e)| e.is_some()) {
+                        forms.fill_static(key, idx, &m.submeshes, &mut meshes);
+                    }
                     if let Some((target, r)) = fade_near_target() {
                         let pos = p.transform.translation;
                         let d = bevy::math::Vec2::new(pos.x, pos.z).distance(target);
@@ -534,6 +546,7 @@ pub(super) fn spawn_loaded_placements(
                 }
             };
             p.spawned = true;
+            *wmos_changed |= matches!(p.model, ModelHandle::Wmo(_));
             p.entities = entities;
             p.root_entities = p.entities.len();
             // The model landed; a WMO's just-resolved props join the pending count.

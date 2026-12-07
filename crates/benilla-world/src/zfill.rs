@@ -34,9 +34,9 @@ impl ZfillTwinOf {
     }
 }
 
-/// One fadeable part as [`sync_zfill_twins`] sees it: twin material, live tag, mesh, and its twin
-/// if it has one.
-type ZfillParts<'w, 's> = Query<
+/// One fadeable part whose tag or fade set changed this frame: twin material, live tag, mesh, and
+/// its twin if it has one.
+type DirtyZfillParts<'w, 's> = Query<
     'w,
     's,
     (
@@ -48,15 +48,19 @@ type ZfillParts<'w, 's> = Query<
         // A booth part's own render layer, which its twin must copy to prime the booth's view.
         Option<&'static RenderLayers>,
     ),
-    Without<ZfillTwinOf>,
+    (
+        Without<ZfillTwinOf>,
+        Or<(Changed<MeshTag>, Added<FadeMaterials>, Changed<Mesh3d>)>,
+    ),
 >;
 
 pub(crate) fn sync_zfill_twins(
     mut commands: Commands,
-    parts: ZfillParts,
+    dirty_parts: DirtyZfillParts,
+    all_parts: Query<(&MeshTag, &Mesh3d), (With<FadeMaterials>, Without<ZfillTwinOf>)>,
     mut twins: Query<(&ZfillTwinOf, &mut MeshTag, &mut Mesh3d), Without<FadeMaterials>>,
 ) {
-    for (part, fm, tag, mesh, twin, layers) in &parts {
+    for (part, fm, tag, mesh, twin, layers) in &dirty_parts {
         let Some(mat) = fm.zfill.as_ref() else {
             continue; // no-z-write, Mod or Mod2x batch: the reference's own twin gate
         };
@@ -88,7 +92,7 @@ pub(crate) fn sync_zfill_twins(
     }
     for (of, mut tag, mut mesh) in &mut twins {
         // Mirroring the part's tag and mesh keeps the rig slot right across a redress or reslot.
-        let Ok((_, _, ptag, pmesh, _, _)) = parts.get(of.0) else {
+        let Ok((ptag, pmesh)) = all_parts.get(of.0) else {
             continue; // the part is going away; the child despawns with it
         };
         if tag.0 != ptag.0 {

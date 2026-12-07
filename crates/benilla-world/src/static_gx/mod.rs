@@ -78,7 +78,7 @@ fn wmo_bias_disabled() -> bool {
 }
 
 /// `WOW_STATIC_GX_WMO=0`: WMO group batches fall back to the entity path; cells are unaffected.
-fn wmo_lane_disabled() -> bool {
+pub(crate) fn wmo_lane_disabled() -> bool {
     static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *OFF.get_or_init(|| matches!(std::env::var("WOW_STATIC_GX_WMO").as_deref(), Ok("0")))
 }
@@ -665,9 +665,15 @@ impl StaticGx {
         self.cells.clear();
         self.wmos.clear();
         self.props.clear();
-        self.world.cells.clear();
-        self.world.wmos.clear();
-        self.world.props.clear();
+        if !self.world.cells.is_empty() {
+            std::sync::Arc::make_mut(&mut self.world.cells).clear();
+        }
+        if !self.world.wmos.is_empty() {
+            std::sync::Arc::make_mut(&mut self.world.wmos).clear();
+        }
+        if !self.world.props.is_empty() {
+            std::sync::Arc::make_mut(&mut self.world.props).clear();
+        }
         self.world.visible.clear();
         self.world.visible_wmos.clear();
         // The census counts this world only; carried across a map change it reads as a leak.

@@ -28,10 +28,15 @@ mod seed;
 use fog::select_wmo_fog;
 pub use fog::{CameraWmoFog, WmoFogTarget};
 pub use interior::{
-    indoor_verdict_at, indoors_at, seat_wmo_areas, terrain_z_local, IndoorVerdict, LightAttach,
+    indoor_verdict_at, indoor_verdict_at_slice, indoors_at, seat_wmo_areas, terrain_z_local,
+    IndoorVerdict, LightAttach, PreparedWmoCache,
     INTERIOR_PROBE_HEIGHT,
 };
-pub(crate) use interior::{surface_terrain_sample, WmoAreas, POSITION_PROBE_LIFT};
+pub(crate) use interior::{
+    indoor_verdict_at_prepared, prepare_wmo_placements_cached, surface_terrain_sample,
+    PreparedVerdict,
+    WmoAreas, POSITION_PROBE_LIFT,
+};
 use interior::{track_area_interior, track_current_interior, track_unit_interiors};
 pub use interior::{
     CurrentAreaInterior, CurrentWmoInterior, EntityOutdoors, PlayerWmoRoom, UnitWmoRoom,
@@ -269,34 +274,64 @@ const MAX_FLOOR_DROP: f32 = 1760.0;
 
 /// Recompute each resident WMO's per-group visible set from the camera; a portal-less prop stays
 /// all-visible.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(crate) fn compute_wmo_pvs(
     wmos: Res<Assets<WmoModel>>,
     cam: Query<(&GlobalTransform, &Projection), With<WorldCamera>>,
-    mut instances: Query<(Entity, &mut WmoPortalInstance)>,
+    mut instances_set: ParamSet<(
+        Query<(Entity, &mut WmoPortalInstance)>,
+        Query<(), Changed<WmoPortalInstance>>,
+    )>,
+    mut wmo_events: Option<MessageReader<bevy::asset::AssetEvent<WmoModel>>>,
+    mut adt_events: Option<MessageReader<bevy::asset::AssetEvent<AdtTile>>>,
     streamer: Res<TerrainStreamer>,
     adt_tiles: Res<Assets<AdtTile>>,
     mut probe: ResMut<WmoCullProbe>,
     mut camera_fog: ResMut<CameraWmoFog>,
     mut camera_claim: ResMut<CameraInteriorClaim>,
     mut camera_windows: ResMut<ExteriorWindows>,
+    mut last_state: Local<Option<(Mat4, Mat4, usize)>>,
 ) {
     // No world camera yet: keep last frame's sets, all visible.
     let Some((cam_t, proj)) = cam.iter().next() else {
         return;
     };
-    let clip_from_world = proj.get_clip_from_view() * cam_t.to_matrix().inverse();
+    let cam_mat = cam_t.to_matrix();
+    let clip_from_world = proj.get_clip_from_view() * cam_mat.inverse();
     let eye_world = cam_t.translation();
-    probe.eye = eye_world;
-    // The seed's terrain leg, sampled once for the camera's column (`0x6821f0`).
-    let terrain = terrain_height_under(&streamer, &adt_tiles, eye_world);
     // `WOW_CULLDUMP=<path>` re-requests the dump every frame, last writer wins: a headless run has
     // no panel button, and a one-shot request at startup would catch an empty world.
     static ENV_DUMP: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
-    let dump_to = probe.dump_to.take().or_else(|| {
-        ENV_DUMP
-            .get_or_init(|| std::env::var_os("WOW_CULLDUMP").map(std::path::PathBuf::from))
-            .clone()
-    });
+    let env_dump = ENV_DUMP
+        .get_or_init(|| std::env::var_os("WOW_CULLDUMP").map(std::path::PathBuf::from))
+        .as_ref();
+    let want_dump = probe.dump_to.is_some() || env_dump.is_some();
+    let wmo_changed = wmo_events
+        .as_mut()
+        .map_or(true, |r| r.read().next().is_some());
+    let adt_changed = adt_events
+        .as_mut()
+        .map_or(true, |r| r.read().next().is_some());
+    let instances_changed = !instances_set.p1().is_empty();
+    let mut instances = instances_set.p0();
+    let instance_count = instances.iter().count();
+    let same_cam = *last_state == Some((cam_mat, clip_from_world, instance_count));
+    if !want_dump
+        && same_cam
+        && !wmo_changed
+        && !adt_changed
+        && !instances_changed
+        && !streamer.is_changed()
+    {
+        return;
+    }
+    *last_state = Some((cam_mat, clip_from_world, instance_count));
+    if probe.eye != eye_world {
+        probe.eye = eye_world;
+    }
+    // The seed's terrain leg, sampled once for the camera's column (`0x6821f0`).
+    let terrain = terrain_height_under(&streamer, &adt_tiles, eye_world);
+    let dump_to = probe.dump_to.take().or_else(|| env_dump.cloned());
     // The full camera pose: replaying a dump needs forward, fov and aspect, not just the eye.
     let mut dump_text = dump_to.is_some().then(|| {
         let fwd = cam_t.forward();

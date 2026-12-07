@@ -227,6 +227,9 @@ pub(crate) struct Placements {
     /// The placements not yet latched collidable, which the residency publish looks at each frame
     /// and drops once ready; every register and respawn site adds to it.
     unsettled: bevy::platform::collections::HashSet<u32>,
+    /// The spawned WMO set may have changed: a WMO placement spawned, or was dropped. Kept by
+    /// those sites and taken by [`sync_interior_volumes`], which walks [`Self::by_id`] only then.
+    wmos_changed: bool,
 }
 
 impl Placements {
@@ -1459,9 +1462,16 @@ fn rescatter_clutter(
     }
 }
 
-/// Mirror the spawned WMO placements into [`WmoResidency`] each frame, so the interior classifier
-/// re-tests when a building streams in or out; rebuilt whole, as few WMOs are resident.
-fn sync_interior_volumes(placements: Res<Placements>, mut vols: ResMut<WmoResidency>) {
+/// Mirror the spawned WMO placements into [`WmoResidency`], so the interior classifier re-tests
+/// when a building streams in or out; rebuilt whole, as few WMOs are resident. The walk to find
+/// them visits every placement, so it runs on [`Placements::wmos_changed`] alone; a debug build
+/// walks every frame and holds the flag to it.
+fn sync_interior_volumes(mut placements: ResMut<Placements>, mut vols: ResMut<WmoResidency>) {
+    let changed = std::mem::take(&mut placements.wmos_changed);
+    if !changed && !cfg!(debug_assertions) {
+        return;
+    }
+    let before = vols.generation();
     vols.update(
         placements
             .by_id
@@ -1470,6 +1480,10 @@ fn sync_interior_volumes(placements: Res<Placements>, mut vols: ResMut<WmoReside
                 (ModelHandle::Wmo(h), true) => Some(h.id()),
                 _ => None,
             }),
+    );
+    debug_assert!(
+        changed || vols.generation() == before,
+        "the spawned WMO set changed at a site that does not set `wmos_changed`"
     );
 }
 
@@ -1549,6 +1563,8 @@ fn handoff_straddlers(
                 commands.entity(e).try_despawn();
             }
             p.spawned = false;
+            let was_wmo = matches!(p.model, ModelHandle::Wmo(_));
+            placements.wmos_changed |= was_wmo;
             placements.pending_spawns += 1;
             placements.unsettled.insert(uid);
         }
@@ -1578,6 +1594,7 @@ fn release_placement(
     };
     if drop_it {
         if let Some(p) = placements.by_id.remove(&uid) {
+            placements.wmos_changed |= matches!(p.model, ModelHandle::Wmo(_));
             // Its unspawned model and props leave the pending count with it.
             placements.pending_spawns -=
                 usize::from(!p.spawned) + p.doodads.iter().filter(|d| !d.spawned).count();

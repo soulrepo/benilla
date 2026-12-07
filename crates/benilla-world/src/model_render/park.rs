@@ -27,54 +27,82 @@ pub struct ParkedMesh(pub Handle<Mesh>);
 pub struct HiddenFrames(pub u16);
 
 /// Counts hidden frames, parks the long-hidden and unparks the shown, by last `PostUpdate`'s
-/// propagated `InheritedVisibility`.
+/// propagated `InheritedVisibility`. Split into three narrow queries so steady visible parts and
+/// already-parked parts do zero per-frame work and zero `HiddenFrames` change churn.
 #[allow(clippy::type_complexity)]
 pub(super) fn park_hidden_parts(
     mut commands: Commands,
-    mut parts: Query<
+    newly_hidden: Query<
+        (Entity, &InheritedVisibility),
+        (
+            With<ModelPart>,
+            Without<bevy::camera::visibility::RenderLayers>,
+            Without<HiddenFrames>,
+            Without<ParkedMesh>,
+            Changed<InheritedVisibility>,
+        ),
+    >,
+    mut counting: Query<
+        (Entity, &InheritedVisibility, &mut HiddenFrames, Option<&Mesh3d>),
+        (
+            With<ModelPart>,
+            Without<bevy::camera::visibility::RenderLayers>,
+            Without<ParkedMesh>,
+        ),
+    >,
+    mut parked: Query<
         (
             Entity,
             &InheritedVisibility,
+            &ParkedMesh,
             Option<&mut HiddenFrames>,
-            Option<&Mesh3d>,
-            Option<&ParkedMesh>,
         ),
         (
             With<ModelPart>,
             Without<bevy::camera::visibility::RenderLayers>,
+            Changed<InheritedVisibility>,
         ),
     >,
 ) {
-    for (entity, inherited, frames, mesh, parked) in &mut parts {
+    for (entity, inherited) in &newly_hidden {
+        if !inherited.get() {
+            commands.entity(entity).insert(HiddenFrames(1));
+        }
+    }
+    for (entity, inherited, mut frames, mesh) in &mut counting {
         if inherited.get() {
-            if let Some(parked) = parked {
-                commands
-                    .entity(entity)
-                    .insert(Mesh3d(parked.0.clone()))
-                    .remove::<ParkedMesh>()
-                    // Bevy's `Mesh3d` add hook pushes a `VisibilityClass` entry on every re-add
-                    // and `check_visibility` queues an entity once per entry, so each cycle would
-                    // draw the part once more; dedup after the hook has run.
-                    .queue(dedup_visibility_class);
-            }
-            if let Some(mut f) = frames {
-                if f.0 != 0 {
-                    f.0 = 0;
-                }
+            if frames.0 != 0 {
+                frames.0 = 0;
             }
             continue;
         }
-        let Some(mut frames) = frames else {
-            commands.entity(entity).insert(HiddenFrames(1));
+        if frames.0 < PARK_AFTER_FRAMES {
+            frames.0 += 1;
+            if frames.0 == PARK_AFTER_FRAMES {
+                if let Some(mesh) = mesh {
+                    commands
+                        .entity(entity)
+                        .insert(ParkedMesh(mesh.0.clone()))
+                        .remove::<Mesh3d>();
+                }
+            }
+        }
+    }
+    for (entity, inherited, parked_mesh, frames) in &mut parked {
+        if !inherited.get() {
             continue;
-        };
-        frames.0 = frames.0.saturating_add(1);
-        if frames.0 == PARK_AFTER_FRAMES {
-            if let Some(mesh) = mesh {
-                commands
-                    .entity(entity)
-                    .insert(ParkedMesh(mesh.0.clone()))
-                    .remove::<Mesh3d>();
+        }
+        commands
+            .entity(entity)
+            .insert(Mesh3d(parked_mesh.0.clone()))
+            .remove::<ParkedMesh>()
+            // Bevy's `Mesh3d` add hook pushes a `VisibilityClass` entry on every re-add
+            // and `check_visibility` queues an entity once per entry, so each cycle would
+            // draw the part once more; dedup after the hook has run.
+            .queue(dedup_visibility_class);
+        if let Some(mut f) = frames {
+            if f.0 != 0 {
+                f.0 = 0;
             }
         }
     }

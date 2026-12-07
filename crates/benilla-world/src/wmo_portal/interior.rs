@@ -262,6 +262,7 @@ const UNIT_ROOM_RESAMPLE_DIST_SQ: f32 = 0.25 * 0.25;
 /// claim, cast from the unit's own position as the client casts its position legs (`0x6a8a20`).
 /// Which leg the reference's per-unit liquid depth uses, and whether it scopes to the group rather
 /// than the placement, is untraced.
+#[allow(clippy::type_complexity)]
 pub(super) fn track_unit_interiors(
     mut commands: Commands,
     wmos: Res<Assets<WmoModel>>,
@@ -269,26 +270,58 @@ pub(super) fn track_unit_interiors(
     streamer: Res<TerrainStreamer>,
     adt_tiles: Res<Assets<AdtTile>>,
     residency: Res<crate::interior::WmoResidency>,
-    mut units: Query<(
-        Entity,
-        &GlobalTransform,
-        &crate::world_unit::WorldUnit,
-        Option<&mut UnitWmoRoom>,
+    mut last_gen: Local<Option<u32>>,
+    mut wmo_cache: Local<PreparedWmoCache>,
+    mut unparked: RemovedComponents<crate::rig_anim::AnimParked>,
+    mut units: ParamSet<(
+        Query<(
+            Entity,
+            &GlobalTransform,
+            &crate::world_unit::WorldUnit,
+            Option<&mut UnitWmoRoom>,
+            Has<crate::rig_anim::AnimParked>,
+        )>,
+        Query<
+            (
+                Entity,
+                &GlobalTransform,
+                &crate::world_unit::WorldUnit,
+                Option<&mut UnitWmoRoom>,
+                Has<crate::rig_anim::AnimParked>,
+            ),
+            Or<(
+                Changed<GlobalTransform>,
+                Added<crate::world_unit::WorldUnit>,
+                Without<UnitWmoRoom>,
+            )>,
+        >,
     )>,
 ) {
     let generation = residency.generation();
-    for (entity, transform, body, claim) in &mut units {
+    let gen_changed = *last_gen != Some(generation);
+    *last_gen = Some(generation);
+    // Lazily prepare WMO placements (asset lookup + inverse + world AABB) only when at least one
+    // unit actually moved or needs re-claiming this frame.
+    let mut prepared: Option<Vec<PreparedWmoPlacement<'_, '_, Entity>>> = None;
+    let mut process = |entity: Entity,
+                       transform: &GlobalTransform,
+                       body: &crate::world_unit::WorldUnit,
+                       claim: Option<Mut<'_, UnitWmoRoom>>,
+                       parked: bool| {
         // World position, not the local one: a mounted unit's `Transform` is seat-relative.
         let pos = transform.translation();
-        // A settled unit keeps its room; the generation leg re-claims one a building streamed in
-        // under, or it would read the lake overhead forever.
+        // A settled unit keeps its room; offscreen `AnimParked` units with a current-generation
+        // claim also skip re-raying (leaving `at` stale so un-parking re-rays immediately).
         if let Some(claim) = claim.as_ref() {
             if claim.generation == generation
-                && pos.distance_squared(claim.at) < UNIT_ROOM_RESAMPLE_DIST_SQ
+                && (parked || pos.distance_squared(claim.at) < UNIT_ROOM_RESAMPLE_DIST_SQ)
             {
-                continue;
+                return;
             }
         }
+        let placements = prepared.get_or_insert_with(|| {
+            prepare_wmo_placements_cached(&mut wmo_cache, generation, &wmos, instances.iter())
+        });
         // The under-floor fallback reaches the body's bound centre, at least the tolerance: a
         // point the body occupies, so it finds no floor the body does not straddle.
         let reach = body
@@ -296,7 +329,7 @@ pub(super) fn track_unit_interiors(
             .map(|b| transform.transform_point(Vec3::from(b.center)).y - pos.y)
             .unwrap_or(0.0)
             .max(ROOM_UNDER_FLOOR_TOLERANCE);
-        let room = room_at(&wmos, &instances, &streamer, &adt_tiles, pos, reach);
+        let room = room_at_prepared(placements, &streamer, &adt_tiles, pos, reach);
         let next = UnitWmoRoom {
             room,
             at: pos,
@@ -313,16 +346,33 @@ pub(super) fn track_unit_interiors(
                 commands.entity(entity).try_insert(next);
             }
         }
+    };
+    if gen_changed {
+        let _ = unparked.read().last();
+        for (entity, transform, body, claim, parked) in units.p0().iter_mut() {
+            process(entity, transform, body, claim, parked);
+        }
+    } else {
+        for (entity, transform, body, claim, parked) in units.p1().iter_mut() {
+            process(entity, transform, body, claim, parked);
+        }
+        let mut all = units.p0();
+        for entity in unparked.read() {
+            if let Ok((e, transform, body, claim, parked)) = all.get_mut(entity) {
+                process(e, transform, body, claim, parked);
+            }
+        }
     }
 }
 
-/// The least reach (yd) of [`room_at`]'s second pass above a body's origin. A planted object's
-/// origin can sit under its floor (Orgrimmar's props, 0.45 to 1.16 yd); two yards covers that and
-/// reaches no storey above.
+/// The least reach (yd) of [`room_at_prepared`]'s second pass above a body's origin. A planted
+/// object's origin can sit under its floor (Orgrimmar's props, 0.45 to 1.16 yd); two yards covers
+/// that and reaches no storey above.
 pub(crate) const ROOM_UNDER_FLOOR_TOLERANCE: f32 = 2.0;
 
 /// The WMO room a world position stands in, by the faces-only ray; only on a miss, a second pass
 /// from `reach` higher finds a body whose origin sits below its floor.
+#[cfg(test)]
 fn room_at(
     wmos: &Assets<WmoModel>,
     instances: &Query<(Entity, &WmoPortalInstance)>,
@@ -331,25 +381,47 @@ fn room_at(
     feet_world: Vec3,
     reach: f32,
 ) -> Option<WmoRoom> {
-    room_cast(wmos, instances, streamer, adt_tiles, feet_world, 0.0)
-        .or_else(|| room_cast(wmos, instances, streamer, adt_tiles, feet_world, reach))
+    let placements = prepare_wmo_placements(wmos, instances.iter());
+    room_at_prepared(&placements, streamer, adt_tiles, feet_world, reach)
+}
+
+/// The WMO room a world position stands in, over pre-prepared placements.
+fn room_at_prepared(
+    placements: &[PreparedWmoPlacement<'_, '_, Entity>],
+    streamer: &TerrainStreamer,
+    adt_tiles: &Assets<AdtTile>,
+    feet_world: Vec3,
+    reach: f32,
+) -> Option<WmoRoom> {
+    room_cast_prepared(placements, streamer, adt_tiles, feet_world, 0.0).or_else(|| {
+        // Skip the `+reach` retry when no WMO placement's world XZ column can possibly hold a
+        // floor below `feet_world.y + POSITION_PROBE_LIFT + reach`.
+        let top_y = feet_world.y + POSITION_PROBE_LIFT + reach;
+        let any_wmo = placements.iter().any(|p| {
+            feet_world.x >= p.world_min.x
+                && feet_world.x <= p.world_max.x
+                && feet_world.z >= p.world_min.z
+                && feet_world.z <= p.world_max.z
+                && p.world_min.y <= top_y
+        });
+        any_wmo
+            .then(|| room_cast_prepared(placements, streamer, adt_tiles, feet_world, reach))
+            .flatten()
+    })
 }
 
 /// One faces-only room cast from `feet_world + rise`: the nearest hit across every placement
-/// ([`nearest_claim`]), a room when its group is not exterior.
-fn room_cast(
-    wmos: &Assets<WmoModel>,
-    instances: &Query<(Entity, &WmoPortalInstance)>,
+/// ([`nearest_claim_prepared`]), a room when its group is not exterior.
+fn room_cast_prepared(
+    placements: &[PreparedWmoPlacement<'_, '_, Entity>],
     streamer: &TerrainStreamer,
     adt_tiles: &Assets<AdtTile>,
     feet_world: Vec3,
     rise: f32,
 ) -> Option<WmoRoom> {
     let probe_world = feet_world + Vec3::Y * (POSITION_PROBE_LIFT + rise);
-    let placements: Vec<(Entity, &WmoPortalInstance)> = instances.iter().collect();
-    nearest_claim(
-        wmos,
-        &placements,
+    nearest_claim_prepared(
+        placements,
         streamer,
         adt_tiles,
         probe_world,
@@ -427,7 +499,7 @@ pub enum IndoorVerdict {
 /// `anchor_world` is the attach's anchor ([`LightAttach`]). Also returns the winning room as
 /// `(key, group)`, or `None` outdoors: the per-(instance, group) render record the attach creates
 /// (`0x685f85`, `[P+0x98]`), where the interior-fog gate is asked. Pass `()` as the key to skip it.
-pub fn indoor_verdict_at<'a, K: Copy>(
+pub fn indoor_verdict_at<'a, K: Copy + PartialEq>(
     wmos: &Assets<WmoModel>,
     instances: impl IntoIterator<Item = (K, &'a WmoPortalInstance)>,
     streamer: &TerrainStreamer,
@@ -435,21 +507,212 @@ pub fn indoor_verdict_at<'a, K: Copy>(
     anchor_world: Vec3,
     attach: LightAttach,
 ) -> (IndoorVerdict, Option<(K, usize)>) {
-    let probe_world = anchor_world + Vec3::Y * POSITION_PROBE_LIFT;
     let instances: Vec<(K, &WmoPortalInstance)> = instances.into_iter().collect();
-    let Some((claim, model, inst, probe_local, key)) = nearest_claim(
-        wmos,
-        &instances,
+    indoor_verdict_at_slice(wmos, &instances, streamer, adt_tiles, anchor_world, attach)
+}
+
+/// Precomputed WMO placement data shared across a batch of anchor/unit interior queries: resolves
+/// `Assets<WmoModel>`, computes `world_from_local.inverse()`, and derives the world-space AABB
+/// once per frame instead of `anchors × placements` times.
+pub(crate) struct PreparedWmoPlacement<'m, 'a, K> {
+    key: K,
+    inst: &'a WmoPortalInstance,
+    model: &'m WmoModel,
+    local_from_world: Affine3A,
+    world_min: Vec3,
+    world_max: Vec3,
+    /// True when the placement's local vertical (+Y in Bevy) aligns with world +Y (all yaw-only
+    /// placements), allowing exact world-space AABB column rejection before transforming the probe.
+    upright: bool,
+}
+
+/// Cached per-instance WMO inverse and world AABB metadata, rebuilt only when `WmoResidency`
+/// changes or a placement's transform moves (never on steady frames).
+#[derive(Default)]
+pub struct PreparedWmoCache {
+    generation: Option<u32>,
+    entries: bevy::platform::collections::HashMap<Entity, CachedWmoMeta>,
+}
+
+struct CachedWmoMeta {
+    world_from_local: Affine3A,
+    local_from_world: Affine3A,
+    world_min: Vec3,
+    world_max: Vec3,
+    upright: bool,
+}
+
+/// Build [`PreparedWmoPlacement`] slices while reusing cached inverses and world AABBs across
+/// frames; invalidates automatically on `residency_generation` change or transform mismatch.
+pub(crate) fn prepare_wmo_placements_cached<'m, 'a>(
+    cache: &mut PreparedWmoCache,
+    residency_generation: u32,
+    wmos: &'m Assets<WmoModel>,
+    instances: impl IntoIterator<Item = (Entity, &'a WmoPortalInstance)>,
+) -> Vec<PreparedWmoPlacement<'m, 'a, Entity>> {
+    if cache.generation != Some(residency_generation) {
+        cache.entries.clear();
+        cache.generation = Some(residency_generation);
+    }
+    let mut out = Vec::new();
+    for (key, inst) in instances {
+        let Some(model) = wmos.get(&inst.handle) else {
+            continue;
+        };
+        if let Some(meta) = cache
+            .entries
+            .get(&key)
+            .filter(|m| m.world_from_local == inst.world_from_local)
+        {
+            out.push(PreparedWmoPlacement {
+                key,
+                inst,
+                model,
+                local_from_world: meta.local_from_world,
+                world_min: meta.world_min,
+                world_max: meta.world_max,
+                upright: meta.upright,
+            });
+            continue;
+        }
+        let Some((min_wow, max_wow)) = model.collision_bounds else {
+            continue;
+        };
+        let local_from_world = inst.world_from_local.inverse();
+        let a = wow_to_bevy(min_wow);
+        let b = wow_to_bevy(max_wow);
+        let bmin = a.min(b);
+        let bmax = a.max(b);
+        let local_center = (bmin + bmax) * 0.5;
+        let local_half = (bmax - bmin) * 0.5;
+        let world_center = inst.world_from_local.transform_point3(local_center);
+        let m = inst.world_from_local.matrix3;
+        let world_half = Vec3::new(
+            m.x_axis.x.abs() * local_half.x
+                + m.y_axis.x.abs() * local_half.y
+                + m.z_axis.x.abs() * local_half.z,
+            m.x_axis.y.abs() * local_half.x
+                + m.y_axis.y.abs() * local_half.y
+                + m.z_axis.y.abs() * local_half.z,
+            m.x_axis.z.abs() * local_half.x
+                + m.y_axis.z.abs() * local_half.y
+                + m.z_axis.z.abs() * local_half.z,
+        );
+        let pad = Vec3::splat(1e-2);
+        let upright = m.y_axis.x.abs() <= 1e-4 && m.y_axis.z.abs() <= 1e-4 && m.y_axis.y > 0.0;
+        let world_min = world_center - world_half - pad;
+        let world_max = world_center + world_half + pad;
+        cache.entries.insert(
+            key,
+            CachedWmoMeta {
+                world_from_local: inst.world_from_local,
+                local_from_world,
+                world_min,
+                world_max,
+                upright,
+            },
+        );
+        out.push(PreparedWmoPlacement {
+            key,
+            inst,
+            model,
+            local_from_world,
+            world_min,
+            world_max,
+            upright,
+        });
+    }
+    out
+}
+
+/// Build the precomputed placement list once for a batch of queries, skipping unresolved models or
+/// models with no collision bounds.
+pub(crate) fn prepare_wmo_placements<'m, 'a, K: Copy>(
+    wmos: &'m Assets<WmoModel>,
+    instances: impl IntoIterator<Item = (K, &'a WmoPortalInstance)>,
+) -> Vec<PreparedWmoPlacement<'m, 'a, K>> {
+    let mut out = Vec::new();
+    for (key, inst) in instances {
+        let Some(model) = wmos.get(&inst.handle) else {
+            continue;
+        };
+        let Some((min_wow, max_wow)) = model.collision_bounds else {
+            continue;
+        };
+        let local_from_world = inst.world_from_local.inverse();
+        let a = wow_to_bevy(min_wow);
+        let b = wow_to_bevy(max_wow);
+        let bmin = a.min(b);
+        let bmax = a.max(b);
+        let local_center = (bmin + bmax) * 0.5;
+        let local_half = (bmax - bmin) * 0.5;
+        let world_center = inst.world_from_local.transform_point3(local_center);
+        let m = inst.world_from_local.matrix3;
+        let world_half = Vec3::new(
+            m.x_axis.x.abs() * local_half.x
+                + m.y_axis.x.abs() * local_half.y
+                + m.z_axis.x.abs() * local_half.z,
+            m.x_axis.y.abs() * local_half.x
+                + m.y_axis.y.abs() * local_half.y
+                + m.z_axis.y.abs() * local_half.z,
+            m.x_axis.z.abs() * local_half.x
+                + m.y_axis.z.abs() * local_half.y
+                + m.z_axis.z.abs() * local_half.z,
+        );
+        // Small epsilon pad so boundary probes never disagree with `column_in_collision_bounds`.
+        let pad = Vec3::splat(1e-2);
+        let upright = m.y_axis.x.abs() <= 1e-4 && m.y_axis.z.abs() <= 1e-4 && m.y_axis.y > 0.0;
+        out.push(PreparedWmoPlacement {
+            key,
+            inst,
+            model,
+            local_from_world,
+            world_min: world_center - world_half - pad,
+            world_max: world_center + world_half + pad,
+            upright,
+        });
+    }
+    out
+}
+
+/// Internal batch verdict for [`crate::interior::classify_entity_interior`]: when a moving indoor
+/// anchor stays on the same `(instance, footprint_group)` as its existing `BakeState`, `lobes` is
+/// `None` so the caller reuses the cached `Vec<PropLobeLight>` without allocating.
+pub(crate) enum PreparedVerdict<K> {
+    Outdoors,
+    OutdoorsOnWmo,
+    DayNight,
+    Baked {
+        mocv: [u8; 3],
+        footprint_group: (K, usize),
+        /// `None` when `footprint_group` matched `cached_lobe_group` (caller reuses existing lobes).
+        lobes: Option<Vec<PropLobeLight>>,
+    },
+}
+
+/// [`indoor_verdict_at`] over pre-prepared placements, optionally skipping `Vec<PropLobeLight>`
+/// construction when the winning `(key, footprint_group)` matches `cached_lobe_group`.
+pub(crate) fn indoor_verdict_at_prepared<K: Copy + PartialEq>(
+    placements: &[PreparedWmoPlacement<'_, '_, K>],
+    streamer: &TerrainStreamer,
+    adt_tiles: &Assets<AdtTile>,
+    anchor_world: Vec3,
+    attach: LightAttach,
+    cached_lobe_group: Option<(K, usize)>,
+) -> (PreparedVerdict<K>, Option<(K, usize)>) {
+    let probe_world = anchor_world + Vec3::Y * POSITION_PROBE_LIFT;
+    let Some((claim, model, inst, probe_local, key)) = nearest_claim_prepared(
+        placements,
         streamer,
         adt_tiles,
         probe_world,
         attach,
         EXTERIOR | EXTERIOR_LIT,
     ) else {
-        return (IndoorVerdict::Outdoors, None);
+        return (PreparedVerdict::Outdoors, None);
     };
     if claim.outdoor {
-        return (IndoorVerdict::OutdoorsOnWmo, None);
+        return (PreparedVerdict::OutdoorsOnWmo, None);
     }
     // The room is the attach ray's group (`0x6a8a20`), not the footprint sample's: the render
     // record hangs off the attach, and the footprint ray only picks the bake colours.
@@ -462,32 +725,71 @@ pub fn indoor_verdict_at<'a, K: Copy>(
             .flatten()
     });
     let Some((gi, mocv, mopy_daynight)) = sample else {
-        return (IndoorVerdict::DayNight, room);
+        return (PreparedVerdict::DayNight, room);
     };
     if mopy_daynight {
-        return (IndoorVerdict::DayNight, room);
+        return (PreparedVerdict::DayNight, room);
     }
-    let lobes = model
-        .group_light_refs
-        .get(gi)
-        .into_iter()
-        .flatten()
-        .filter_map(|&li| model.lights.get(li as usize))
-        .filter(|l| l.is_omni())
-        .map(|l| PropLobeLight {
-            pos: inst
-                .world_from_local
-                .transform_point3(wow_to_bevy(l.position)),
-            color_i: l.color.map(|c| c * l.intensity.max(0.0)),
-            atten_start: l.attenuation_start,
-            atten_end: l.attenuation_end,
-        })
-        .collect();
-    (IndoorVerdict::Baked { mocv, lobes }, room)
+    let footprint_group = (key, gi);
+    let lobes = if cached_lobe_group == Some(footprint_group) {
+        None
+    } else {
+        Some(
+            model
+                .group_light_refs
+                .get(gi)
+                .into_iter()
+                .flatten()
+                .filter_map(|&li| model.lights.get(li as usize))
+                .filter(|l| l.is_omni())
+                .map(|l| PropLobeLight {
+                    pos: inst
+                        .world_from_local
+                        .transform_point3(wow_to_bevy(l.position)),
+                    color_i: l.color.map(|c| c * l.intensity.max(0.0)),
+                    atten_start: l.attenuation_start,
+                    atten_end: l.attenuation_end,
+                })
+                .collect(),
+        )
+    };
+    (
+        PreparedVerdict::Baked {
+            mocv,
+            footprint_group,
+            lobes,
+        },
+        room,
+    )
 }
 
-/// The winning claim of [`nearest_claim`], with its model, its placement and the probe in the
-/// model's space.
+/// [`indoor_verdict_at`] over a pre-collected placement slice, avoiding per-anchor `Vec`
+/// allocations and enabling parallel batch queries across moving anchors.
+pub fn indoor_verdict_at_slice<'a, K: Copy + PartialEq>(
+    wmos: &Assets<WmoModel>,
+    instances: &[(K, &'a WmoPortalInstance)],
+    streamer: &TerrainStreamer,
+    adt_tiles: &Assets<AdtTile>,
+    anchor_world: Vec3,
+    attach: LightAttach,
+) -> (IndoorVerdict, Option<(K, usize)>) {
+    let placements = prepare_wmo_placements(wmos, instances.iter().copied());
+    let (v, room) =
+        indoor_verdict_at_prepared(&placements, streamer, adt_tiles, anchor_world, attach, None);
+    let verdict = match v {
+        PreparedVerdict::Outdoors => IndoorVerdict::Outdoors,
+        PreparedVerdict::OutdoorsOnWmo => IndoorVerdict::OutdoorsOnWmo,
+        PreparedVerdict::DayNight => IndoorVerdict::DayNight,
+        PreparedVerdict::Baked { mocv, lobes, .. } => IndoorVerdict::Baked {
+            mocv,
+            lobes: lobes.unwrap_or_default(),
+        },
+    };
+    (verdict, room)
+}
+
+/// The winning claim of [`nearest_claim_prepared`], with its model, its placement and the probe in
+/// the model's space.
 type NearestClaim<'m, 'a, K> = (
     DownRayClaim,
     &'m WmoModel,
@@ -496,8 +798,7 @@ type NearestClaim<'m, 'a, K> = (
     K,
 );
 
-/// An attach ray's one global nearest hit (`0x6a8a20`, `0x6a8840`): each placement's claim from
-/// `probe_world`, classified under `mask`, the nearest across placements winning.
+/// An attach ray's one global nearest hit (`0x6a8a20`, `0x6a8840`) over a raw placement slice.
 fn nearest_claim<'m, 'a, K: Copy>(
     wmos: &'m Assets<WmoModel>,
     instances: &[(K, &'a WmoPortalInstance)],
@@ -507,7 +808,25 @@ fn nearest_claim<'m, 'a, K: Copy>(
     attach: LightAttach,
     mask: u32,
 ) -> Option<NearestClaim<'m, 'a, K>> {
-    let terrain = terrain_height_under(streamer, adt_tiles, probe_world);
+    let placements = prepare_wmo_placements(wmos, instances.iter().copied());
+    nearest_claim_prepared(&placements, streamer, adt_tiles, probe_world, attach, mask)
+}
+
+/// An attach ray's one global nearest hit (`0x6a8a20`, `0x6a8840`): each placement's claim from
+/// `probe_world`, classified under `mask`, the nearest across placements winning.
+fn nearest_claim_prepared<'m, 'a, K: Copy>(
+    placements: &[PreparedWmoPlacement<'m, 'a, K>],
+    streamer: &TerrainStreamer,
+    adt_tiles: &Assets<AdtTile>,
+    probe_world: Vec3,
+    attach: LightAttach,
+    mask: u32,
+) -> Option<NearestClaim<'m, 'a, K>> {
+    if placements.is_empty() {
+        return None;
+    }
+    let mut terrain_loaded = false;
+    let mut terrain: Option<f32> = None;
     let mut best: Option<NearestClaim<'m, 'a, K>> = None;
     // The containment lane's upward retry (`0x6a9093`, +1000 yd) runs only when the whole downward
     // pass found nothing, so no claim is arbitrated against one cast the other way.
@@ -515,31 +834,46 @@ fn nearest_claim<'m, 'a, K: Copy>(
         if retry_up && (best.is_some() || !matches!(attach, LightAttach::Containment)) {
             break;
         }
-        for (key, inst) in instances.iter().copied() {
-            let Some(model) = wmos.get(&inst.handle) else {
-                continue;
-            };
-            let local_from_world = inst.world_from_local.inverse();
-            let probe_local = bevy_to_wow(local_from_world.transform_point3(probe_world));
-            if !column_in_collision_bounds(model.collision_bounds, probe_local, retry_up) {
+        for p in placements {
+            if p.upright {
+                if probe_world.x < p.world_min.x
+                    || probe_world.x > p.world_max.x
+                    || probe_world.z < p.world_min.z
+                    || probe_world.z > p.world_max.z
+                    || if retry_up {
+                        probe_world.y > p.world_max.y
+                    } else {
+                        probe_world.y < p.world_min.y
+                    }
+                {
+                    continue;
+                }
+            }
+            let probe_local = bevy_to_wow(p.local_from_world.transform_point3(probe_world));
+            if !column_in_collision_bounds(p.model.collision_bounds, probe_local, retry_up) {
                 continue; // no face of this building can own the probe column
             }
-            let terrain_local = terrain.map(|z| terrain_z_local(&local_from_world, probe_world, z));
+            if !terrain_loaded {
+                terrain = terrain_height_under(streamer, adt_tiles, probe_world);
+                terrain_loaded = true;
+            }
+            let terrain_local =
+                terrain.map(|z| terrain_z_local(&p.local_from_world, probe_world, z));
             let claim = if retry_up {
                 up_ray_claim(
-                    &model.group_collision_tris,
-                    &model.group_collision_bounds,
-                    &model.group_collision_grids,
-                    &model.group_nav,
+                    &p.model.group_collision_tris,
+                    &p.model.group_collision_bounds,
+                    &p.model.group_collision_grids,
+                    &p.model.group_nav,
                     probe_local,
                     mask,
                 )
             } else {
                 down_ray_claim(
-                    &model.group_collision_tris,
-                    &model.group_collision_bounds,
-                    &model.group_collision_grids,
-                    &model.group_nav,
+                    &p.model.group_collision_tris,
+                    &p.model.group_collision_bounds,
+                    &p.model.group_collision_grids,
+                    &p.model.group_nav,
                     probe_local,
                     terrain_local,
                     mask,
@@ -549,7 +883,7 @@ fn nearest_claim<'m, 'a, K: Copy>(
                 continue;
             };
             if best.as_ref().is_none_or(|(b, ..)| claim.depth < b.depth) {
-                best = Some((claim, model, inst, probe_local, key));
+                best = Some((claim, p.model, p.inst, probe_local, p.key));
             }
         }
     }

@@ -121,7 +121,7 @@ pub fn spawn_model_entities(
                 || !m.emitters.is_empty()
                 || !m.ribbons.is_empty()
         })
-        .and_then(|(m, _)| crate::doodad_anim::spawn_anim_host(commands, m, transform));
+        .and_then(|(m, _)| crate::doodad_anim::spawn_anim_host_parked(commands, m, transform));
     // Captures freeze material-alpha clocks at 0, for deterministic frames.
     let mat_frozen = crate::dev_state::deterministic_run();
     let animated = host.is_some();
@@ -545,9 +545,10 @@ pub fn spawn_model_entities(
             }
             let entity = part_entity.id();
             if let Some(root) = rig_root {
-                commands
-                    .entity(entity)
-                    .insert(crate::rig_palette::RigPart(root));
+                commands.entity(entity).insert((
+                    crate::rig_palette::RigPart(root),
+                    crate::doodad_anim::DoodadAnimMesh,
+                ));
                 // The draw gate's list is about visibility, so a not-yet-skinned part counts.
                 skinned_meshes.push(entity);
             }
@@ -601,6 +602,25 @@ pub fn spawn_model_entities(
                 cutout,
                 blend,
             });
+        }
+        // Static world parts that never move, billboard, or animate alpha skip per-frame
+        // `apply_model_visibility` reactive scans; non-fading opaque/cutout parts also never enter
+        // water-side blend classification.
+        if !entity_hosted && sub.billboard.is_none() && sub.alpha_anim.is_none() {
+            commands
+                .entity(entity)
+                .insert(crate::model_render::StaticWorldVisPart);
+        }
+        if !is_wmo
+            && (steady_interior_prop || fade.radius > crate::model_fade::NEVER_FADE_RADIUS)
+            && matches!(
+                sub.blend,
+                benilla_formats::ModelBlend::Opaque | benilla_formats::ModelBlend::AlphaTest
+            )
+        {
+            commands
+                .entity(entity)
+                .insert(crate::model_render::NeverWaterBlend);
         }
         // A following card despawns with its owner and must stay a world root: keep it out.
         if sub.billboard.is_none() || card_owner.is_none() {

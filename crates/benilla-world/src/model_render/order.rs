@@ -19,13 +19,12 @@ use std::cmp::Ordering;
 
 use bevy::asset::{AssetEvent, UntypedAssetId};
 use bevy::core_pipeline::core_3d::Transparent3d;
-use bevy::ecs::query::QueryItem;
 use bevy::math::Affine3A;
 use bevy::pbr::RenderMaterialInstances;
 use bevy::platform::collections::HashMap;
 use bevy::prelude::*;
-use bevy::render::extract_component::{ExtractComponent, ExtractComponentPlugin};
 use bevy::render::render_phase::{sort_phase_system, ViewSortedRenderPhases};
+use bevy::render::sync_world::{MainEntity, MainEntityHashMap};
 use bevy::render::view::ExtractedView;
 use bevy::render::{Extract, ExtractSchedule, Render, RenderApp, RenderSystems};
 
@@ -99,8 +98,9 @@ pub struct M2SortLink {
     world: Affine3A,
 }
 
-/// [`M2SortLink`] in the render world.
-#[derive(Component, Clone)]
+/// [`M2SortLink`] in the render world, stored directly in [`RenderSortLinks`] so updates never
+/// issue render-world entity commands.
+#[derive(Clone)]
 pub struct RenderSortLink {
     instance: u64,
     depth_fill: bool,
@@ -111,21 +111,32 @@ pub struct RenderSortLink {
     world: Affine3A,
 }
 
-impl ExtractComponent for M2SortLink {
-    type QueryData = &'static Self;
-    type QueryFilter = Changed<Self>;
-    type Out = RenderSortLink;
+/// Every transparent M2 batch's extracted [`RenderSortLink`], keyed by [`MainEntity`].
+#[derive(Resource, Default)]
+struct RenderSortLinks(MainEntityHashMap<RenderSortLink>);
 
-    fn extract_component(link: QueryItem<'_, '_, Self::QueryData>) -> Option<Self::Out> {
-        Some(RenderSortLink {
-            instance: link.instance.to_bits(),
-            depth_fill: link.depth_fill,
-            fill_copy: link.fill_copy,
-            order: link.order,
-            mesh_pivot: link.mesh_pivot,
-            key_point: link.key_point,
-            world: link.world,
-        })
+fn extract_sort_links(
+    mut links: ResMut<RenderSortLinks>,
+    changed: Extract<Query<(Entity, &M2SortLink), Changed<M2SortLink>>>,
+    mut removed: Extract<RemovedComponents<M2SortLink>>,
+) {
+    // Process removals first so a same-frame remove+reinsert stays present.
+    for e in removed.read() {
+        links.0.remove(&MainEntity::from(e));
+    }
+    for (e, link) in &changed {
+        links.0.insert(
+            MainEntity::from(e),
+            RenderSortLink {
+                instance: link.instance.to_bits(),
+                depth_fill: link.depth_fill,
+                fill_copy: link.fill_copy,
+                order: link.order,
+                mesh_pivot: link.mesh_pivot,
+                key_point: link.key_point,
+                world: link.world,
+            },
+        );
     }
 }
 
@@ -185,19 +196,31 @@ fn depth_fill(
     true
 }
 
-/// Link every new M2 batch entity to its instance.
+/// Link every transparent M2 batch entity to its instance, and unlink batches that swap back to
+/// opaque/cutout (e.g. after a spawn or distance fade ends), so opaque creature/doodad/WMO parts
+/// never pay for `M2SortLink` extraction or per-frame `refresh_m2_links` updates.
 #[allow(clippy::type_complexity)] // one system's full input set
 pub(crate) fn link_m2_batches(
     mut commands: Commands,
+    materials: Option<Res<Assets<WowModelMaterial>>>,
     fresh: Query<
         (
             Entity,
             &GlobalTransform,
+            &MeshMaterial3d<WowModelMaterial>,
+            Option<&super::ModelPart>,
             Option<&crate::zfill::ZfillTwinOf>,
             Option<&crate::billboard::BillboardCard>,
             Option<&crate::interact::PickMesh>,
         ),
-        (With<MeshMaterial3d<WowModelMaterial>>, Without<M2SortLink>),
+        (
+            Without<M2SortLink>,
+            Changed<MeshMaterial3d<WowModelMaterial>>,
+        ),
+    >,
+    swapped: Query<
+        (Entity, &MeshMaterial3d<WowModelMaterial>),
+        (With<M2SortLink>, Changed<MeshMaterial3d<WowModelMaterial>>),
     >,
     picks: Query<&crate::interact::PickMesh>,
     cards: Query<&crate::billboard::BillboardCard>,
@@ -207,7 +230,28 @@ pub(crate) fn link_m2_batches(
     off: Query<(), With<NoDepthFill>>,
     globals: Query<&GlobalTransform>,
 ) {
-    for (entity, g, twin, card, pick) in &fresh {
+    let is_opaque = |mat: &MeshMaterial3d<WowModelMaterial>| -> bool {
+        materials.as_deref().is_some_and(|mats| {
+            super::lazy::with_material(mats, mat.id(), |m| {
+                matches!(m.base.alpha_mode, AlphaMode::Opaque | AlphaMode::Mask(_))
+            }) == Some(true)
+        })
+    };
+    for (entity, mat) in &swapped {
+        if is_opaque(mat) {
+            commands.entity(entity).remove::<M2SortLink>();
+        }
+    }
+    for (entity, g, mat, part, twin, card, pick) in &fresh {
+        // WMO batches never carry M2 `BatchOrder` and never participate in `order_m2_transparents`.
+        if part.is_some_and(|p| p.kind == super::ModelKind::Wmo) {
+            continue;
+        }
+        // Only transparent materials enter `Transparent3d`; if this batch later swaps to a blend
+        // fade twin, `Changed<MeshMaterial3d<WowModelMaterial>>` fires and links it that frame.
+        if twin.is_none() && is_opaque(mat) {
+            continue;
+        }
         // A twin draws its part's mesh in its part's frame.
         let (source, card) = match twin {
             Some(t) => (t.part(), cards.get(t.part()).ok()),
@@ -263,13 +307,39 @@ pub(crate) fn placement_instance(
     })
 }
 
-/// Re-read a moved batch's frame and its key's origin; a key moves only with its batches.
+/// Re-read a moved visible batch's frame and its key's origin; off-screen batches catch up on the
+/// frame `CheckVisibility` marks them visible again.
+#[allow(clippy::type_complexity)]
 pub(crate) fn refresh_m2_links(
-    mut moved: Query<(&GlobalTransform, &mut M2SortLink), Changed<GlobalTransform>>,
+    mut moved: Query<
+        (
+            Entity,
+            &GlobalTransform,
+            Option<&ViewVisibility>,
+            &mut M2SortLink,
+        ),
+        Or<(Changed<GlobalTransform>, Changed<ViewVisibility>)>,
+    >,
     globals: Query<&GlobalTransform>,
 ) {
-    for (g, mut link) in &mut moved {
-        let key_point = link.key.world(&globals).unwrap_or(link.key_point);
+    for (entity, g, vis, mut link) in &mut moved {
+        if vis.is_some_and(|v| !v.get()) {
+            continue;
+        }
+        let key_point = if link.depth_fill {
+            match link.key.frame {
+                Some(f) if f == entity => {
+                    if link.key.origin == Vec3::ZERO {
+                        g.translation()
+                    } else {
+                        g.transform_point(link.key.origin)
+                    }
+                }
+                _ => link.key.world(&globals).unwrap_or(link.key_point),
+            }
+        } else {
+            link.key_point
+        };
         let world = g.affine();
         if link.key_point != key_point || link.world != world {
             link.key_point = key_point;
@@ -429,7 +499,7 @@ fn order_m2_transparents(
     views: Query<&ExtractedView>,
     materials: Res<RenderMaterialInstances>,
     sorts: Res<MaterialSorts>,
-    links: Query<&RenderSortLink>,
+    links: Res<RenderSortLinks>,
 ) {
     for view in &views {
         let Some(phase) = phases.get_mut(&view.retained_view_entity) else {
@@ -440,7 +510,7 @@ fn order_m2_transparents(
         let mut others = Vec::with_capacity(phase.items.len());
         let mut m2 = Vec::new();
         for mut item in std::mem::take(&mut phase.items) {
-            let keys = links.get(item.entity.0).ok().and_then(|link| {
+            let keys = links.0.get(&item.entity.1).and_then(|link| {
                 let sort = materials
                     .instances
                     .get(&item.entity.1)
@@ -472,18 +542,18 @@ fn order_m2_transparents(
 /// links are taken after `CheckVisibility`, once every pass that places a transform before it
 /// (cards, nameplates, raid marks) has run.
 pub(crate) fn plugin(app: &mut App) {
-    app.add_plugins(ExtractComponentPlugin::<M2SortLink>::default())
-        .add_systems(
-            PostUpdate,
-            (link_m2_batches, refresh_m2_links)
-                .chain()
-                .after(crate::billboard::BillboardPlace)
-                .after(bevy::camera::visibility::VisibilitySystems::CheckVisibility),
-        );
+    app.add_systems(
+        PostUpdate,
+        (link_m2_batches, refresh_m2_links)
+            .chain()
+            .after(crate::billboard::BillboardPlace)
+            .after(bevy::camera::visibility::VisibilitySystems::CheckVisibility),
+    );
     if let Some(render) = app.get_sub_app_mut(RenderApp) {
         render
             .init_resource::<MaterialSorts>()
-            .add_systems(ExtractSchedule, extract_material_sorts)
+            .init_resource::<RenderSortLinks>()
+            .add_systems(ExtractSchedule, (extract_material_sorts, extract_sort_links))
             .add_systems(
                 Render,
                 order_m2_transparents

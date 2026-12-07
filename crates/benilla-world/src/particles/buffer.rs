@@ -245,6 +245,52 @@ impl EffectQuads {
         self.commit(start, EffectTopology::Quads, spec);
     }
 
+    /// Pre-reserve space for a frame's merged parallel worker batches.
+    pub(super) fn reserve_quad_batches(&mut self, verts: usize, draws: usize) {
+        self.verts.reserve(verts);
+        self.draws.reserve(draws);
+    }
+
+    /// Append a worker-built batch of quad vertices and draw specs, rebasing each draw's vertex
+    /// range onto this stream's tail.
+    pub(super) fn extend_quad_batch(
+        &mut self,
+        verts: &[EffectVertex],
+        draws: impl IntoIterator<Item = (Range<u32>, EffectDrawSpec)>,
+    ) {
+        debug_assert!(
+            self.cleared_this_frame,
+            "effect-stream write before `begin_effect_frame`: this draw is about to be erased. \
+             The producing system needs `.after(crate::particles::buffer::begin_effect_frame)` \
+             (see `EffectQuads::cleared_this_frame`)."
+        );
+        let base = self.verts.len() as u32;
+        self.verts.extend_from_slice(verts);
+        for (range, spec) in draws {
+            if range.end > range.start {
+                debug_assert_eq!((range.end - range.start) % 4, 0, "whole quads only");
+                self.draws.push(EffectDraw {
+                    cam: spec.cam,
+                    texture: spec.texture,
+                    blend: spec.blend,
+                    topology: EffectTopology::Quads,
+                    fog: spec.fog,
+                    lit: spec.lighting == EffectLighting::Scene,
+                    anchor: spec.anchor,
+                    bias: spec.bias,
+                    raster_bias: spec.raster_bias,
+                    raster_slope: spec.raster_slope,
+                    cam_relative: spec.cam_relative,
+                    no_depth_test: spec.no_depth_test,
+                    range: (base + range.start)..(base + range.end),
+                    main_entity: spec.main_entity,
+                    light: spec.light,
+                    clip: spec.clip,
+                });
+            }
+        }
+    }
+
     /// Close a triangle-list draw over everything pushed since `begin`.
     pub fn commit_tris(&mut self, start: u32, spec: EffectDrawSpec) {
         debug_assert_eq!(

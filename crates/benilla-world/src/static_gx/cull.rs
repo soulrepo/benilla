@@ -179,9 +179,13 @@ pub(super) fn cull_cells(
     // Reap regions whose instance died with its placement; a WMO placement never changes owner
     // tile (the straddler handoff is M2-only).
     wmos.retain(|e, _| instances.contains(*e));
-    world.wmos.retain(|e, _| instances.contains(*e));
+    if world.wmos.keys().any(|e| !instances.contains(*e)) {
+        std::sync::Arc::make_mut(&mut world.wmos).retain(|e, _| instances.contains(*e));
+    }
     props.retain(|e, _| instances.contains(*e));
-    world.props.retain(|e, _| instances.contains(*e));
+    if world.props.keys().any(|e| !instances.contains(*e)) {
+        std::sync::Arc::make_mut(&mut world.props).retain(|e, _| instances.contains(*e));
+    }
     world.visible.clear();
     world.visible_wmos.clear();
     let Some((cam_t, proj, frustum)) = cam_view else {
@@ -299,8 +303,8 @@ pub(super) fn cull_cells(
         }
         // An unarmed exile must be revisited next frame whatever the ring says.
         cell.settled = if unarmed_left { None } else { verdict };
-        if bits_changed {
-            if let Some(draw) = world.cells.get_mut(&key) {
+        if bits_changed && world.cells.contains_key(&key) {
+            if let Some(draw) = std::sync::Arc::make_mut(&mut world.cells).get_mut(&key) {
                 // Copy-on-write: the region is shared with the render world's extracted clone.
                 let draw = std::sync::Arc::make_mut(draw);
                 // Rebuilt whole from the states, so a re-bake's new indices cannot drift.
@@ -333,7 +337,7 @@ pub(super) fn cull_cells(
     // client's front-to-back band walk (32 bands of 33⅓ yd, `0xc7bd40`) at cell grain.
     if doodads_on {
         let mut admitted: Vec<(u32, GxDoodadVis)> = Vec::new();
-        for (&cell, draw) in &world.cells {
+        for (&cell, draw) in world.cells.iter() {
             let center = draw.origin + Vec3::from(draw.aabb.center);
             let radius = Vec3::from(draw.aabb.half_extents).length();
             if !crate::view::within_farclip(view.farclip, cam_pos, cam_fwd, center, radius) {
@@ -361,7 +365,7 @@ pub(super) fn cull_cells(
         }
         // Prop regions join the list, admitted per referrer set: PVS (`set_admitted`), farclip,
         // frustum, and the exterior gate for named sets only; an unnamed prop is never gated.
-        for (&entity, draw) in &world.props {
+        for (&entity, draw) in world.props.iter() {
             // An instance not queryable yet (spawn-command latency) skips this frame.
             let Ok(inst) = instances.get(entity) else {
                 continue;
@@ -421,7 +425,7 @@ pub(super) fn cull_cells(
     // WMO regions: the dev WMO toggle, then per-group admission, near-first.
     if m.kind_visible[crate::model_render::kind_index(crate::model_render::ModelKind::Wmo)] {
         let mut admitted: Vec<(u32, (Entity, crate::static_gx::render::GxSel))> = Vec::new();
-        for (&entity, draw) in &world.wmos {
+        for (&entity, draw) in world.wmos.iter() {
             let Ok(inst) = instances.get(entity) else {
                 continue;
             };
