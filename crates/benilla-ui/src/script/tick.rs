@@ -503,22 +503,32 @@ impl UiScript {
             model.on_update_model_frames = live;
         }
         // The character panes paint whether or not a script listens: their turn timer runs on
-        // whatever `+0x318` holds.
-        let copies: Vec<FrameHandle> = model
-            .arena
-            .model_kinds()
-            .iter()
-            .copied()
-            .filter(|&h| {
-                model
-                    .arena
-                    .frame(h)
-                    .is_some_and(|f| f.effective_visible && is_character(f) && has_model_file(f))
-            })
-            .collect();
-        if model.on_update_model_frames.is_empty() && copies.is_empty() {
+        // whatever `+0x318` holds. Avoid allocating when no character pane is visible.
+        let any_copy = model.arena.model_kinds().iter().any(|&h| {
+            model
+                .arena
+                .frame(h)
+                .is_some_and(|f| f.effective_visible && is_character(f) && has_model_file(f))
+        });
+        if model.on_update_model_frames.is_empty() && !any_copy {
             return;
         }
+        let copies: Vec<FrameHandle> = if any_copy {
+            model
+                .arena
+                .model_kinds()
+                .iter()
+                .copied()
+                .filter(|&h| {
+                    model
+                        .arena
+                        .frame(h)
+                        .is_some_and(|f| f.effective_visible && is_character(f) && has_model_file(f))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         drop(model);
         for stratum in crate::order::Strata::ALL {
             let panes: Vec<(FrameHandle, bool)> = {

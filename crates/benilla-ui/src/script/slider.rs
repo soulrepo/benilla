@@ -166,8 +166,19 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     )?;
     m.set(
         "GetMinMaxValues",
-        lua.create_function(|lua, this: Table| {
-            with_slider_ref(lua, &this, |s| s.min_max_values())
+        lua.create_app_function::<Model, _>("GetMinMaxValues", |model, vm, nargs| {
+            let h = super::object::raw_frame_handle(model, vm, nargs)?;
+            let frame = model
+                .arena
+                .frame(h)
+                .ok_or_else(|| mlua::Error::runtime("stale frame handle"))?;
+            let KindState::Slider(s) = &frame.kind_state else {
+                return Err(mlua::Error::runtime(crate::script::object::ERR_WRONG_TYPE));
+            };
+            let (min, max) = s.min_max_values();
+            vm.push(mlua::benilla_lua::Value::Num(f64::from(min)));
+            vm.push(mlua::benilla_lua::Value::Num(f64::from(max)));
+            Ok(2)
         })?,
     )?;
     m.set(
@@ -182,7 +193,18 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     )?;
     m.set(
         "GetValue",
-        lua.create_function(|lua, this: Table| with_slider_ref(lua, &this, |s| s.value))?,
+        lua.create_app_function::<Model, _>("GetValue", |model, vm, nargs| {
+            let h = super::object::raw_frame_handle(model, vm, nargs)?;
+            let frame = model
+                .arena
+                .frame(h)
+                .ok_or_else(|| mlua::Error::runtime("stale frame handle"))?;
+            let KindState::Slider(s) = &frame.kind_state else {
+                return Err(mlua::Error::runtime(crate::script::object::ERR_WRONG_TYPE));
+            };
+            vm.push(mlua::benilla_lua::Value::Num(f64::from(s.value)));
+            Ok(1)
+        })?,
     )?;
     m.set(
         "SetValueStep",
@@ -198,7 +220,18 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     )?;
     m.set(
         "GetValueStep",
-        lua.create_function(|lua, this: Table| with_slider_ref(lua, &this, |s| s.step))?,
+        lua.create_app_function::<Model, _>("GetValueStep", |model, vm, nargs| {
+            let h = super::object::raw_frame_handle(model, vm, nargs)?;
+            let frame = model
+                .arena
+                .frame(h)
+                .ok_or_else(|| mlua::Error::runtime("stale frame handle"))?;
+            let KindState::Slider(s) = &frame.kind_state else {
+                return Err(mlua::Error::runtime(crate::script::object::ERR_WRONG_TYPE));
+            };
+            vm.push(mlua::benilla_lua::Value::Num(f64::from(s.step)));
+            Ok(1)
+        })?,
     )?;
     m.set(
         "SetOrientation",
@@ -210,9 +243,21 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     )?;
     m.set(
         "GetOrientation",
-        lua.create_function(|lua, this: Table| {
-            let v = with_slider_ref(lua, &this, |s| s.vertical)?;
-            Ok(if v { "VERTICAL" } else { "HORIZONTAL" }.to_string())
+        lua.create_app_function::<Model, _>("GetOrientation", |model, vm, nargs| {
+            let h = super::object::raw_frame_handle(model, vm, nargs)?;
+            let frame = model
+                .arena
+                .frame(h)
+                .ok_or_else(|| mlua::Error::runtime("stale frame handle"))?;
+            let KindState::Slider(s) = &frame.kind_state else {
+                return Err(mlua::Error::runtime(crate::script::object::ERR_WRONG_TYPE));
+            };
+            let v = vm.str(if s.vertical { b"VERTICAL" } else { b"HORIZONTAL" });
+            if vm.heap.take_oom() {
+                return Err(mlua::Error::MemoryError("not enough memory".into()));
+            }
+            vm.push(v);
+            Ok(1)
         })?,
     )?;
 

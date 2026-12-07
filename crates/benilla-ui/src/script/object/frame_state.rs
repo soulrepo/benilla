@@ -223,7 +223,12 @@ pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
     )?;
     m.set(
         "GetNumChildren",
-        lua.create_function(|lua, this: Table| Ok(children_of(lua, &this)?.len()))?,
+        lua.create_app_function::<Model, _>("GetNumChildren", |model, vm, nargs| {
+            let h = raw_frame_handle(model, vm, nargs)?;
+            let n = model.arena.frame(h).map_or(0, |f| f.children.len());
+            vm.push(mlua::benilla_lua::Value::Num(n as f64));
+            Ok(1)
+        })?,
     )?;
     m.set(
         "GetRegions",
@@ -240,7 +245,19 @@ pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
     )?;
     m.set(
         "GetNumRegions",
-        lua.create_function(|lua, this: Table| Ok(regions_of(lua, &this)?.len()))?,
+        lua.create_app_function::<Model, _>("GetNumRegions", |model, vm, nargs| {
+            let h = raw_frame_handle(model, vm, nargs)?;
+            let n = model.arena.frame(h).map_or(0, |f| {
+                let title = f.title_region;
+                f.regions
+                    .iter()
+                    .filter(|&&r| Some(r) != title)
+                    .filter(|&&r| model.arena.region(r).is_some_and(|reg| !reg.detached))
+                    .count()
+            });
+            vm.push(mlua::benilla_lua::Value::Num(n as f64));
+            Ok(1)
+        })?,
     )?;
     // `SetParent` (`0x7a1550`): a frame, a name (`0x76c760`) or an explicit nil, read by
     // [`super::frame_arg`]; a cycle raises (`0x87cb14`). An explicit nil reparents to the screen
@@ -319,11 +336,15 @@ pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
     )?;
     m.set(
         "GetFrameStrata",
-        lua.create_function(|lua, this: Table| {
-            let h = frame_handle_of(lua, &this)?;
-            let model = lua.app_data_ref::<Model>().expect("model");
+        lua.create_app_function::<Model, _>("GetFrameStrata", |model, vm, nargs| {
+            let h = raw_frame_handle(model, vm, nargs)?;
             let s = model.arena.frame(h).map(|f| f.strata).unwrap_or_default();
-            Ok(strata_name(s).to_string())
+            let v = vm.str(strata_name(s).as_bytes());
+            if vm.heap.take_oom() {
+                return Err(mlua::Error::MemoryError("not enough memory".into()));
+            }
+            vm.push(v);
+            Ok(1)
         })?,
     )?;
     m.set(
@@ -398,18 +419,25 @@ pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
     )?;
     m.set(
         "SetAlpha",
-        lua.create_function(|lua, (this, alpha): (Table, Value)| {
-            let h = frame_handle_of(lua, &this)?;
+        lua.create_app_function_mut::<Model, _>("SetAlpha", |model, vm, nargs| {
+            let h = raw_frame_handle(model, vm, nargs)?;
             // `0x774e90`: `lua_isnumber` else the usage line (`0x774f76`), then the clamped,
             // truncated byte; stock fade code passing a 0..255 alpha relies on the clamp.
-            let Some(alpha) = lua.coerce_number(alpha)? else {
-                return Err(binding_abi::usage(lua, &this, "SetAlpha(alpha 0 to 1)"));
+            let arg = if nargs >= 2 {
+                vm.args(nargs)[1]
+            } else {
+                mlua::benilla_lua::Value::Nil
             };
-            lua.app_data_mut::<Model>()
-                .expect("model")
+            let Some(alpha) = vm.tonumber(arg) else {
+                let who = binding_abi::frame_name(model, h);
+                return Err(mlua::Error::runtime(format!(
+                    "Usage: {who}:SetAlpha(alpha 0 to 1)"
+                )));
+            };
+            model
                 .arena
                 .set_alpha(h, crate::color::frame_alpha_byte(alpha));
-            Ok(())
+            Ok(0)
         })?,
     )?;
     m.set(
@@ -552,12 +580,15 @@ pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
     )?;
     m.set(
         "IsMouseEnabled",
-        lua.create_function(|lua, this: Table| {
-            let h = frame_handle_of(lua, &this)?;
-            let model = lua.app_data_ref::<Model>().expect("model");
-            Ok(crate::script::binding_abi::flag(
-                model.arena.is_mouse_enabled(h),
-            ))
+        lua.create_app_function::<Model, _>("IsMouseEnabled", |model, vm, nargs| {
+            let h = raw_frame_handle(model, vm, nargs)?;
+            let v = if model.arena.is_mouse_enabled(h) {
+                mlua::benilla_lua::Value::Num(1.0)
+            } else {
+                mlua::benilla_lua::Value::Nil
+            };
+            vm.push(v);
+            Ok(1)
         })?,
     )?;
     // EnableKeyboard / IsKeyboardEnabled (`0x776ec0`/`0x776f90`): the flag key delivery gates on

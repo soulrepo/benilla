@@ -290,7 +290,11 @@ impl Table {
     }
 
     /// `hashmod`: modulo an odd number, for numbers and pointers.
+    #[inline(always)]
     fn hashmod(&self, h: u32) -> usize {
+        if self.lsizenode <= 1 {
+            return 0;
+        }
         (h % (((self.sizenode() - 1) as u32) | 1)) as usize
     }
 
@@ -414,12 +418,38 @@ impl Table {
         self.find(key).map_or(Value::Nil, |s| self.slot(s))
     }
 
+    /// Fast path for reading key `0` (the widget handle slot `t[0]`): skips array-index checks
+    /// and float math (`0.0 + 1.0 == 1.0`, hash `0x3ff0_0000`).
+    #[inline(always)]
+    pub fn get_zero(&self) -> Value {
+        const ZERO_HASH: u32 = 0x3ff0_0000;
+        let nodes = self.node.as_slice();
+        debug_assert!(!nodes.is_empty());
+        let mut i = self.hashmod(ZERO_HASH);
+        loop {
+            // SAFETY: `hashmod` returns `< 2^lsizenode == nodes.len()`, and every non-negative
+            // `next` link in a live table is `< nodes.len()`.
+            let n = unsafe { nodes.get_unchecked(i) };
+            if n.key.as_num() == Some(0.0) {
+                return n.val;
+            }
+            if n.next < 0 {
+                return Value::Nil;
+            }
+            i = n.next as usize;
+        }
+    }
+
     /// `get` for a key known to be a string: the hash chain alone.
     #[inline(always)]
     pub fn get_str(&self, key: Value) -> Value {
-        let mut i = key.str_hash_bits() as usize & (self.node.len() - 1);
+        let nodes = self.node.as_slice();
+        debug_assert!(!nodes.is_empty());
+        let mut i = key.str_hash_bits() as usize & (nodes.len() - 1);
         loop {
-            let n = &self.node[i];
+            // SAFETY: `nodes.len()` is a non-zero power of two, and every non-negative `next` link
+            // in a live table is `< nodes.len()`.
+            let n = unsafe { nodes.get_unchecked(i) };
             if n.key == key {
                 return n.val;
             }
@@ -442,9 +472,28 @@ impl Table {
                 }
             }
             V::Str(s) => {
-                let mut i = s.hash as usize & (self.node.len() - 1);
+                let nodes = self.node.as_slice();
+                debug_assert!(!nodes.is_empty());
+                let mut i = s.hash as usize & (nodes.len() - 1);
                 loop {
-                    let n = &self.node[i];
+                    // SAFETY: as `get_str`.
+                    let n = unsafe { nodes.get_unchecked(i) };
+                    if n.key == *key {
+                        return n.val;
+                    }
+                    if n.next < 0 {
+                        return Value::Nil;
+                    }
+                    i = n.next as usize;
+                }
+            }
+            V::Table(r) => {
+                let nodes = self.node.as_slice();
+                debug_assert!(!nodes.is_empty());
+                let mut i = self.hashmod(r.0);
+                loop {
+                    // SAFETY: as `get_zero`.
+                    let n = unsafe { nodes.get_unchecked(i) };
                     if n.key == *key {
                         return n.val;
                     }
@@ -541,9 +590,12 @@ impl Table {
     #[inline(always)]
     pub fn find_str(&self, key: Value) -> Option<usize> {
         debug_assert!(matches!(key.unpack(), V::Str(_)));
-        let mut i = key.str_hash_bits() as usize & (self.node.len() - 1);
+        let nodes = self.node.as_slice();
+        debug_assert!(!nodes.is_empty());
+        let mut i = key.str_hash_bits() as usize & (nodes.len() - 1);
         loop {
-            let n = &self.node[i];
+            // SAFETY: as `get_str`.
+            let n = unsafe { nodes.get_unchecked(i) };
             if n.key == key {
                 return (!n.dead).then_some(i);
             }
@@ -751,7 +803,7 @@ impl Table {
     /// table (`invalid key for 'next'`).
     pub fn next(&self, key: Value) -> Result<Option<(Value, Value)>, InvalidKey> {
         // `luaH_index`, or where the last step stopped.
-        let mut i: i64 = match key {
+        let i: i64 = match key {
             Value::Nil => -1,
             k if k == self.hint_key.get() => self.hint_pos.get() as i64,
             _ => match arrayindex(key) {
@@ -763,26 +815,29 @@ impl Table {
                 },
             },
         };
-        i += 1;
-        while (i as usize) < self.array.len() {
-            let v = self.array[i as usize];
-            if !v.is_nil() {
-                let k = Value::Num((i + 1) as f64);
-                self.hint_key.set(k);
-                self.hint_pos.set(i as u32);
-                return Ok(Some((k, v)));
+        let start = (i + 1) as usize;
+        let arr_len = self.array.len();
+        if start < arr_len {
+            for (off, &v) in self.array[start..].iter().enumerate() {
+                if !v.is_nil() {
+                    let idx = start + off;
+                    let k = Value::Num((idx + 1) as f64);
+                    self.hint_key.set(k);
+                    self.hint_pos.set(idx as u32);
+                    return Ok(Some((k, v)));
+                }
             }
-            i += 1;
         }
-        let mut n = i as usize - self.array.len();
-        while n < self.node.len() {
-            let node = &self.node[n];
-            if !node.val.is_nil() {
-                self.hint_key.set(node.key);
-                self.hint_pos.set((n + self.array.len()) as u32);
-                return Ok(Some((node.key, node.val)));
+        let n_start = start.saturating_sub(arr_len);
+        if n_start < self.node.len() {
+            for (off, node) in self.node[n_start..].iter().enumerate() {
+                if !node.val.is_nil() {
+                    let n = n_start + off;
+                    self.hint_key.set(node.key);
+                    self.hint_pos.set((n + arr_len) as u32);
+                    return Ok(Some((node.key, node.val)));
+                }
             }
-            n += 1;
         }
         Ok(None)
     }

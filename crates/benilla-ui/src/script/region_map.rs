@@ -183,6 +183,97 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
                     Ok(1)
                 })?
             }
+            "GetNumPoints" => {
+                lua.create_app_function::<Model, _>("GetNumPoints", |model, vm, nargs| {
+                    let id = match Lua::receiver_of(vm, nargs) {
+                        mlua::Receiver::NotTable => {
+                            return Err(mlua::Error::runtime(super::object::ERR_NON_TABLE));
+                        }
+                        mlua::Receiver::NoObject => {
+                            return Err(mlua::Error::runtime(super::object::ERR_NO_OBJECT));
+                        }
+                        mlua::Receiver::Object(p) => p as u32,
+                    };
+                    let count = if let Some(&h) = model.id_to_frame.get(&id) {
+                        model
+                            .layout_inputs
+                            .get(&h)
+                            .map_or(0, |i| i.anchors.len())
+                    } else if let Some(&rh) = model.id_to_region.get(&id) {
+                        model
+                            .region_data
+                            .get(&rh)
+                            .map_or(0, |d| d.anchors.len())
+                    } else {
+                        return Err(mlua::Error::runtime(super::object::ERR_WRONG_TYPE));
+                    };
+                    vm.push(mlua::benilla_lua::Value::Num(count as f64));
+                    Ok(1)
+                })?
+            }
+            "IsObjectType" => {
+                lua.create_app_function::<Model, _>("IsObjectType", |model, vm, nargs| {
+                    let id = match Lua::receiver_of(vm, nargs) {
+                        mlua::Receiver::NotTable => {
+                            return Err(mlua::Error::runtime(super::object::ERR_NON_TABLE));
+                        }
+                        mlua::Receiver::NoObject => {
+                            return Err(mlua::Error::runtime(super::object::ERR_NO_OBJECT));
+                        }
+                        mlua::Receiver::Object(p) => p as u32,
+                    };
+                    let (chain, who_name): (&'static [&'static str], Option<&str>) =
+                        if let Some(&h) = model.id_to_frame.get(&id) {
+                            let f = model.arena.frame(h);
+                            (
+                                f.map_or(&["Frame", "Region"], |f| {
+                                    super::object::type_chain(f.kind)
+                                }),
+                                f.and_then(|f| f.name.as_deref()),
+                            )
+                        } else if let Some(&rh) = model.id_to_region.get(&id) {
+                            let name = model.arena.region(rh).and_then(|r| r.name.as_deref());
+                            let chain: &'static [&'static str] =
+                                match super::region::region_type_name(model, rh) {
+                                    "FontString" => &["FontString", "Region"],
+                                    "Texture" => &["Texture", "Region"],
+                                    _ => &["Region"],
+                                };
+                            (chain, name)
+                        } else {
+                            return Err(mlua::Error::runtime(super::object::ERR_WRONG_TYPE));
+                        };
+                    let arg = if nargs >= 2 {
+                        vm.args(nargs)[1]
+                    } else {
+                        mlua::benilla_lua::Value::Nil
+                    };
+                    let matched = match arg.unpack() {
+                        mlua::benilla_lua::value::V::Str(s) => {
+                            let bytes = vm.heap.str(s);
+                            std::str::from_utf8(bytes).ok().map(|want| {
+                                chain.iter().any(|t| want.eq_ignore_ascii_case(t))
+                            })
+                        }
+                        mlua::benilla_lua::value::V::Num(_) => {
+                            // Numbers coerce to a string (`lua_isstring`), which matches no type.
+                            Some(false)
+                        }
+                        _ => None,
+                    };
+                    match matched {
+                        Some(true) => vm.push(mlua::benilla_lua::Value::Num(1.0)),
+                        Some(false) => vm.push(mlua::benilla_lua::Value::Nil),
+                        None => {
+                            let who = who_name.unwrap_or("<unnamed>");
+                            return Err(mlua::Error::runtime(format!(
+                                "Usage: {who}:IsObjectType(\"TYPE\")"
+                            )));
+                        }
+                    }
+                    Ok(1)
+                })?
+            }
             _ => lua.create_function(move |lua, args: MultiValue| {
                 // The receiver is argument 1, borrowed: a `Value::Table` clone would register a
                 // second ref-thread reference on the hottest verbs.

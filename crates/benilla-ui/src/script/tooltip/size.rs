@@ -202,6 +202,15 @@ pub(super) fn set_line_width(model: &mut Model, rh: RegionHandle, w: Len) {
 /// The headless fallback: each tooltip whose sizing waited on a measure is sized again, from the
 /// top of every resolve.
 pub(in crate::script) fn size_owed(model: &mut Model) {
+    let any_owed = model.arena.tooltip_kinds().iter().any(|&h| {
+        matches!(
+            model.arena.frame(h).map(|f| &f.kind_state),
+            Some(KindState::Tooltip(t)) if t.relayout_owed
+        )
+    });
+    if !any_owed {
+        return;
+    }
     let owed: Vec<FrameHandle> = model
         .arena
         .tooltip_kinds()

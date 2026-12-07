@@ -224,7 +224,6 @@ pub(crate) use disjoint_set;
 /// member's access gathered once ([`gather`]).
 pub(crate) struct Pair<'w, 's, A: SystemParam, B: SystemParam> {
     states: &'s mut PairState<A::State, B::State>,
-    meta: SystemMeta,
     world: UnsafeWorldCell<'w>,
     change_tick: Tick,
     /// Whether the second member validated, once [`Pair::p1_valid`] has asked this run.
@@ -246,6 +245,7 @@ pub(crate) struct Lent<S> {
 /// out: a member not lent wrote nothing to its buffers, so its apply and queue are skipped.
 #[doc(hidden)]
 pub(crate) struct PairState<A, B> {
+    meta: Option<SystemMeta>,
     first: A,
     second: B,
     second_lent: bool,
@@ -260,6 +260,7 @@ unsafe impl<A: SystemParam, B: SystemParam> SystemParam for Pair<'_, '_, A, B> {
 
     fn init_state(world: &mut World) -> Self::State {
         PairState {
+            meta: None,
             first: A::init_state(world),
             second: B::init_state(world),
             second_lent: false,
@@ -311,9 +312,15 @@ unsafe impl<A: SystemParam, B: SystemParam> SystemParam for Pair<'_, '_, A, B> {
         world: UnsafeWorldCell<'w>,
         change_tick: Tick,
     ) -> Self::Item<'w, 's> {
+        if state
+            .meta
+            .as_ref()
+            .is_none_or(|m| m.get_last_run() != meta.get_last_run())
+        {
+            state.meta = Some(meta.clone());
+        }
         Pair {
             states: state,
-            meta: meta.clone(),
             world,
             change_tick,
             valid: None,
@@ -330,8 +337,9 @@ impl<A: SystemParam, B: SystemParam> Pair<'_, '_, A, B> {
         let change_tick = begin_lend(self.world, &mut self.lend, self.change_tick, "p0");
         #[cfg(not(debug_assertions))]
         let change_tick = self.change_tick;
+        let meta = self.states.meta.as_ref().expect("set in get_param");
         // SAFETY: the pair registered `A`'s access, and `&mut self` keeps `B` unlent.
-        unsafe { A::get_param(&mut self.states.first, &self.meta, self.world, change_tick) }
+        unsafe { A::get_param(&mut self.states.first, meta, self.world, change_tick) }
     }
 
     /// The first member's lend has ended, for the census ([`end_lend`]): its item has dropped.
@@ -343,11 +351,12 @@ impl<A: SystemParam, B: SystemParam> Pair<'_, '_, A, B> {
     /// The second member, the first unlent while it lives.
     pub(crate) fn p1(&mut self) -> SystemParamItem<'_, '_, B> {
         self.states.second_lent = true;
+        let meta = self.states.meta.as_ref().expect("set in get_param");
         // SAFETY: the pair registered `B`'s access, and `&mut self` keeps `A` unlent.
         unsafe {
             B::get_param(
                 &mut self.states.second,
-                &self.meta,
+                meta,
                 self.world,
                 self.change_tick,
             )
@@ -366,7 +375,8 @@ impl<A: SystemParam, T: SystemParam> Pair<'_, '_, A, Option<T>> {
     /// The second member as `p1` lends it, validated once a run: nothing adds or removes a resource
     /// or an entity mid-run.
     pub(crate) fn p1_valid(&mut self) -> Option<SystemParamItem<'_, '_, T>> {
-        let (states, meta, world) = (&mut self.states.second, &self.meta, self.world);
+        let meta = self.states.meta.as_ref().expect("set in get_param");
+        let (states, world) = (&mut self.states.second, self.world);
         // SAFETY: the pair registered `T`'s access, and `&mut self` keeps `A` unlent.
         let valid = *self
             .valid
@@ -383,7 +393,6 @@ impl<A: SystemParam, T: SystemParam> Pair<'_, '_, A, Option<T>> {
 /// cost and skip `apply`/`queue`.
 pub(crate) struct Lazy<'w, 's, T: SystemParam> {
     state: &'s mut LazyState<T::State>,
-    meta: SystemMeta,
     world: UnsafeWorldCell<'w>,
     change_tick: Tick,
     valid: Option<bool>,
@@ -391,6 +400,7 @@ pub(crate) struct Lazy<'w, 's, T: SystemParam> {
 
 #[doc(hidden)]
 pub(crate) struct LazyState<S> {
+    meta: Option<SystemMeta>,
     inner: S,
     lent: bool,
     was_valid: bool,
@@ -403,6 +413,7 @@ unsafe impl<T: SystemParam> SystemParam for Lazy<'_, '_, T> {
 
     fn init_state(world: &mut World) -> Self::State {
         LazyState {
+            meta: None,
             inner: T::init_state(world),
             lent: false,
             was_valid: false,
@@ -444,9 +455,15 @@ unsafe impl<T: SystemParam> SystemParam for Lazy<'_, '_, T> {
         world: UnsafeWorldCell<'w>,
         change_tick: Tick,
     ) -> Self::Item<'w, 's> {
+        if state
+            .meta
+            .as_ref()
+            .is_none_or(|m| m.get_last_run() != meta.get_last_run())
+        {
+            state.meta = Some(meta.clone());
+        }
         Lazy {
             state,
-            meta: meta.clone(),
             world,
             change_tick,
             valid: None,
@@ -462,7 +479,8 @@ impl<T: SystemParam> Lazy<'_, '_, T> {
 
     /// Validate `T` once for this run and lend its item if valid.
     pub(crate) fn valid(&mut self) -> Option<SystemParamItem<'_, '_, T>> {
-        let (state, meta, world) = (&mut self.state.inner, &self.meta, self.world);
+        let meta = self.state.meta.as_ref().expect("set in get_param");
+        let (state, world) = (&mut self.state.inner, self.world);
         // SAFETY: `T`'s access was registered in `init_access`.
         let valid = *self
             .valid

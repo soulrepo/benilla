@@ -515,6 +515,17 @@ impl UiScript {
         let mut model = self.model_mut();
         // A plain reborrow, so the arena reads and the sweep-token writes borrow disjoint fields.
         let model = &mut *model;
+        let any_lines = model.arena.message_kinds().iter().any(|&fh| {
+            model.arena.frame(fh).is_some_and(|f| {
+                f.effective_visible
+                    && f.kind_state
+                        .message_lines()
+                        .is_some_and(|lines| !lines.is_empty())
+            })
+        });
+        if !any_lines {
+            return Vec::new();
+        }
         let mut out = Vec::new();
         let european = model.european_numbers;
         let frames: Vec<(FrameHandle, Rect)> = model
@@ -524,7 +535,10 @@ impl UiScript {
             .copied()
             .filter(|&fh| {
                 model.arena.frame(fh).is_some_and(|f| {
-                    f.kind_state.message_lines().is_some() && f.effective_visible
+                    f.effective_visible
+                        && f.kind_state
+                            .message_lines()
+                            .is_some_and(|lines| !lines.is_empty())
                 })
             })
             .filter_map(|fh| {

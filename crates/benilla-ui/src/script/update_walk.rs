@@ -157,7 +157,7 @@ impl UiScript {
                     let kind_update = f.kind.kind_update().filter(|_| here);
                     let on_update = here && f.has_on_update;
                     // The plate's override runs first and tail-calls the script (`0x7cb950`).
-                    if here && !sc.plates.is_empty() {
+                    if here && !sc.plates.is_empty() && f.strata == crate::order::Strata::World {
                         super::nameplate::update(&mut model, h, elapsed);
                     }
                     // Fast paths: when a frame has no `OnUpdate`, run pure-state updates or skip
@@ -211,6 +211,22 @@ impl UiScript {
                                         s.seen_size = size;
                                     }
                                     if !s.range_dirty {
+                                        continue;
+                                    }
+                                }
+                            }
+                            Some(KindUpdate::Model) => {
+                                let dt_ms = crate::widget::pane_clock_step_ms(elapsed);
+                                if let Some(crate::widget::KindState::Model(m)) = model
+                                    .arena
+                                    .frame_mut_untracked(h)
+                                    .map(|f| &mut f.kind_state)
+                                {
+                                    // Unarmed or already-finished cooldown/model panes only advance
+                                    // `clock_ms`: skip `advance_pane` (which allocates 3 Strings
+                                    // in `model_key()` and re-locks `model_mut()`).
+                                    if dt_ms == 0 || m.armed.as_ref().is_none_or(|a| a.finished) {
+                                        m.clock_ms += dt_ms;
                                         continue;
                                     }
                                 }

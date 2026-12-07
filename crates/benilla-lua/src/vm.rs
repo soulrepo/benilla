@@ -1743,14 +1743,12 @@ impl Vm {
     }
 
     /// 5.0's `luaD_precall`.
-    #[cold]
     #[inline(never)]
     fn precall(&mut self, func_idx: usize, nargs: usize, nres: i32) -> Result<Called, LuaError> {
         self.precall_clearing(func_idx, nargs, nres, false)
     }
 
     /// [`Vm::precall`]; `clear` clears a Lua frame's registers wherever it starts.
-    #[cold]
     #[inline(never)]
     fn precall_clearing(
         &mut self,
@@ -2519,6 +2517,8 @@ impl Vm {
         let mut ip: *const Op = std::ptr::null();
         let mut k: *const Value;
         let mut regs: *mut Value;
+        let mut cur_env: TableRef;
+        let mut cur_env_gen: u32;
         // While a hook is set, where the current straight run of instructions began, in
         // `seg_code`'s code: the run is charged at a back edge, a forward jump, a call and a
         // return (here, as the caller's frame is entered again), so each charge is the
@@ -2540,6 +2540,8 @@ impl Vm {
                 let base = frame.base();
                 ip = frame.ip;
                 k = frame.consts;
+                cur_env = frame.env;
+                cur_env_gen = frame.env_gen;
                 self.heap.cur_source = frame.source;
                 if SLOW {
                     if self.hooked {
@@ -2650,16 +2652,19 @@ impl Vm {
             }
             macro_rules! env {
                 () => {{
-                    let fenv_gen = self.fenv_gen;
-                    let f = fr_mut!();
-                    if f.env_gen != fenv_gen {
-                        f.env_gen = self.fenv_gen;
-                        f.env = match self.heap.func(f.func) {
-                            FuncObj::Lua(LuaFunc { env, .. }) => *env,
-                            _ => unreachable!(),
-                        };
+                    if cur_env_gen != self.fenv_gen {
+                        let f = fr_mut!();
+                        if f.env_gen != self.fenv_gen {
+                            f.env_gen = self.fenv_gen;
+                            f.env = match self.heap.func(f.func) {
+                                FuncObj::Lua(LuaFunc { env, .. }) => *env,
+                                _ => unreachable!(),
+                            };
+                        }
+                        cur_env = f.env;
+                        cur_env_gen = f.env_gen;
                     }
-                    f.env
+                    cur_env
                 }};
             }
             macro_rules! save {
@@ -3233,6 +3238,8 @@ impl Vm {
                                     // frame just written.
                                     ip = frame.ip;
                                     k = consts;
+                                    cur_env = frame.env;
+                                    cur_env_gen = frame.env_gen;
                                     self.heap.cur_source = frame.source;
                                     if SLOW {
                                         if self.hooked {
@@ -3297,10 +3304,17 @@ impl Vm {
                         }
                         // A Lua callee replaces this frame; a native runs and its results
                         // return through the `Return` that follows.
-                        let is_lua = matches!((r!(a)).unpack(),
-                            V::Func(f) if matches!(self.heap.func(f), FuncObj::Lua(_))
-                        );
-                        if !is_lua {
+                        let lua_check = match (r!(a)).unpack() {
+                            V::Func(f) => match self.heap.func(f) {
+                                FuncObj::Lua(LuaFunc { proto, .. }) => Some((
+                                    precall_top50(func_idx + 1, nargs, proto),
+                                    proto.c_maxstack as usize,
+                                )),
+                                _ => None,
+                            },
+                            _ => None,
+                        };
+                        let Some((check_top, check_cmax)) = lua_check else {
                             match self.precall(func_idx, nargs, -1)? {
                                 Called::Lua if !SLOW && self.clear_below != 0 => return Ok(false),
                                 Called::Lua => continue 'frame,
@@ -3309,15 +3323,17 @@ impl Vm {
                                     continue;
                                 }
                             }
-                        }
+                        };
                         // `luaD_precall`'s `inc_ci` counts the callee while this frame is still
                         // there, as C replaces it only after.
                         if self.frames.len() >= self.ci_limit {
                             // Saved above; on success the stack is as it was.
                             self.grow_ci()?;
                         }
-                        let b0 = base!();
-                        self.close_upvals(b0);
+                        if !self.open.is_empty() {
+                            let b0 = base!();
+                            self.close_upvals(b0);
+                        }
                         let dest = fr!().func_idx();
                         if SLOW && dest < self.clear_below {
                             // `OP_TAILCALL`'s order, where code may read what it leaves: the
@@ -3345,15 +3361,7 @@ impl Vm {
                         // The client's `OP_TAILCALL` makes the call where the function sits
                         // (`0x6f922c`) and moves the frame down after (`0x6f9761`..`0x6f97ef`), so
                         // its stack check is made there.
-                        if let V::Func(f) = r!(a).unpack() {
-                            if let FuncObj::Lua(LuaFunc { proto, .. }) = self.heap.func(f) {
-                                let (top, n) = (
-                                    precall_top50(func_idx + 1, nargs, proto),
-                                    proto.c_maxstack as usize,
-                                );
-                                self.checkstack(top, n);
-                            }
-                        }
+                        self.checkstack(check_top, check_cmax);
                         let me = self.frames.pop().unwrap();
                         self.stack.copy_within(func_idx..func_idx + nargs + 1, dest);
                         self.top = dest + nargs + 1;
@@ -3455,6 +3463,28 @@ impl Vm {
                                     // down to `cb`, nil past those given; those then copy into
                                     // the variables. A body can read past its variables
                                     // (`Proto::clears`).
+                                    if !SLOW && nv == 2 {
+                                        // Normal `for k, v in pairs(t) do` with no `Proto::clears`
+                                        // active (`self.clear_below == 0`): write the two loop
+                                        // variables directly without touching scratch slots above.
+                                        match step {
+                                            Some((k, v)) => {
+                                                r!(ctl) = k;
+                                                r!(ctl + 1) = v;
+                                                // SAFETY: a `TForLoop` is always followed by its `Jmp`.
+                                                let Op::Jmp(back) = (unsafe { *ip }) else {
+                                                    unreachable!()
+                                                };
+                                                jump!(1 + back);
+                                            }
+                                            None => {
+                                                r!(ctl) = Value::Nil;
+                                                r!(ctl + 1) = Value::Nil;
+                                                skip!(1);
+                                            }
+                                        }
+                                        continue;
+                                    }
                                     let (k, v, n) = match step {
                                         Some((k, v)) => (k, v, 2),
                                         None => (Value::Nil, Value::Nil, 1),
