@@ -291,6 +291,7 @@ pub(super) fn feed_ui_input(
     // The interface's screen on the window, 4:3 and stretched with `widescreen` 0
     // ([`super::UiScreen`]).
     let widescreen = host.widescreen();
+    let initial_looking = host.is_looking();
     let screen = super::UiScreen::of_window(window, widescreen.as_ref());
     // The window cursor in the root's y-up 768-high units, `GetCursorPosition`'s answer. The
     // headless hover probe's aim stands in for a missing cursor, so `PointerOverUi` rises and falls
@@ -314,7 +315,7 @@ pub(super) fn feed_ui_input(
         if first {
             pressed.reconcile(keys);
             walk.walked = None;
-            walk.relative = script.freelook_now().unwrap_or(false);
+            walk.relative = initial_looking.unwrap_or_else(|| script.freelook_now().unwrap_or(false));
         }
         let relative = walk.relative;
         // The point the hover was last walked at this pass: a move to it again is ignored, as
@@ -327,7 +328,9 @@ pub(super) fn feed_ui_input(
             }
         };
         capture.typing = script.has_keyboard_focus() || egui_keyboard;
+        let mut any_record = false;
         for (i, r) in records.iter().enumerate().skip(start) {
+            any_record = true;
             // A right press the walk stopped ahead of the binding of goes on at the binding, its
             // interface's walk done.
             let resumed = walk
@@ -504,7 +507,8 @@ pub(super) fn feed_ui_input(
         // under a still cursor is re-picked. A cursor off the window leaves the hovered frame once
         // and disarms any press or drag every frame, since no release ends it and a stale gesture
         // would fire on re-entry. In freelook the cursor is the camera's, and the hover stands.
-        let looking = relative || script.freelook_now().unwrap_or(false);
+        let looking =
+            relative || ((!first || any_record) && script.freelook_now().unwrap_or(false));
         match end {
             _ if looking => {}
             Some(end) => move_to(script, hover, end),

@@ -423,6 +423,9 @@ pub struct DrawEntry {
 /// The sorted draw list, shared so an unchanged frame hands out the same one.
 pub type DrawList = std::sync::Arc<[DrawEntry]>;
 
+/// Each frame's ScrollFrame scope, for frames drawn under one; built once per draw-list rebuild.
+pub(crate) type ScopeMap = std::sync::Arc<crate::fast_map::FastHashMap<FrameHandle, FrameHandle>>;
+
 /// A frame's place in a hit sweep: its `(strata, level)` plane, then its stamp in that plane's
 /// list, the earlier stamp probed first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -447,14 +450,42 @@ pub type PickList = std::sync::Arc<[(FrameHandle, PickKey)]>;
 #[derive(Clone, Default, Debug)]
 pub struct OrderCache {
     draw: Memo<DrawEntry>,
+    /// Filtered `draw` for `extract_paint_into`, omitting non-drawable frame shells and `Title`
+    /// regions; rebuilt only when `draw`'s sorted list changes.
+    paint_draw: std::cell::RefCell<Option<DrawList>>,
+    /// Each frame's ScrollFrame scope in `draw`, rebuilt only when `draw`'s sorted list changes.
+    scopes: std::cell::RefCell<ScopeMap>,
+    /// The arena's [`WidgetArena::draw_order_mutations`] when `draw` was last walked: with no
+    /// draw-order property changed since, its list stands without a walk.
+    draw_at: std::cell::Cell<Option<u64>>,
     pick: Memo<(FrameHandle, PickKey)>,
     /// The arena's [`WidgetArena::frame_mutations`] when `pick` was last walked: with no frame
     /// changed since, its list stands without a walk.
     pick_at: std::cell::Cell<Option<u64>>,
+    /// Visible mouse-enabled frames sorted in pick order for [`mouse_pick_order`].
+    mouse_pick: Memo<(FrameHandle, PickKey)>,
+    /// The arena's [`WidgetArena::pick_order_mutations`] when `mouse_pick` was last walked.
+    mouse_pick_at: std::cell::Cell<Option<u64>>,
 }
 
-/// One memo: the last walk, in arena order, and the sorted list built from it.
-type Memo<T> = std::cell::RefCell<Option<(Vec<T>, std::sync::Arc<[T]>)>>;
+/// One memo: the last walk in arena order, the sorted list built from it, and a reusable scratch
+/// buffer so steady-state walks allocate nothing.
+#[derive(Clone, Debug)]
+struct MemoInner<T> {
+    last: Option<(Vec<T>, std::sync::Arc<[T]>)>,
+    scratch: Vec<T>,
+}
+
+impl<T> Default for MemoInner<T> {
+    fn default() -> Self {
+        Self {
+            last: None,
+            scratch: Vec::new(),
+        }
+    }
+}
+
+type Memo<T> = std::cell::RefCell<MemoInner<T>>;
 
 /// How one frame's entries are keyed: by its own place in the flat pass, or by its preorder place
 /// in a scroll subtree.
@@ -566,7 +597,7 @@ struct Nest<'a> {
     ordinal: u64,
     /// The frames on the current path: a scroll child that is its own ScrollFrame's ancestor
     /// would otherwise recurse forever.
-    path: std::collections::HashSet<FrameHandle>,
+    path: crate::fast_map::FastHashSet<FrameHandle>,
 }
 
 impl Nest<'_> {
@@ -581,7 +612,7 @@ impl Nest<'_> {
         fh: FrameHandle,
         scope: FrameHandle,
         draw: bool,
-        drawn: &mut std::collections::HashSet<FrameHandle>,
+        drawn: &mut crate::fast_map::FastHashSet<FrameHandle>,
         out: &mut Vec<DrawEntry>,
     ) {
         let arena = self.arena;
@@ -613,7 +644,7 @@ impl Nest<'_> {
 /// Every [`DrawEntry`] of the draw list: the flat pass in arena order, each ScrollFrame's
 /// subtree after it. Only frames under a ScrollFrame enter `drawn`.
 fn walk(arena: &WidgetArena, out: &mut Vec<DrawEntry>) {
-    let mut drawn = std::collections::HashSet::new();
+    let mut drawn = crate::fast_map::FastHashSet::default();
     for (fh, frame) in arena.iter_frames() {
         // The flat pass skips a scroll child's subtree (`0x7659df`).
         if !frame.effective_visible || frame.scroll_member {
@@ -630,7 +661,7 @@ fn walk(arena: &WidgetArena, out: &mut Vec<DrawEntry>) {
                 arena,
                 slot: term.frame().callback(DrawLayer::Highlight),
                 ordinal: 0,
-                path: std::collections::HashSet::new(),
+                path: crate::fast_map::FastHashSet::default(),
             };
             nest.frame(child, fh, true, &mut drawn, out);
         }
@@ -646,7 +677,78 @@ fn walk(arena: &WidgetArena, out: &mut Vec<DrawEntry>) {
 /// draw time: hiding a region in a shown frame (`Texture::Hide` `0x79b830`, `FontString::Hide`
 /// `0x79ce70`) unlinks it from its layer list (`0x77fc60` → `0x77fc95` → `0x76a910`). An unchanged walk returns the last list.
 pub fn traversal(arena: &WidgetArena) -> DrawList {
-    memo(&arena.order_cache.draw, |v| walk(arena, v), |e| e.key)
+    traversal_with_scopes(arena).0
+}
+
+/// Whether a frame of `kind` can emit anything directly in paint-only mode (outside its regions).
+#[inline]
+fn frame_can_paint(kind: crate::widget::FrameKind) -> bool {
+    matches!(
+        kind,
+        crate::widget::FrameKind::Minimap
+            | crate::widget::FrameKind::ScrollingMessageFrame
+            | crate::widget::FrameKind::MessageFrame
+            | crate::widget::FrameKind::MovieFrame
+    ) || kind.is_model()
+}
+
+/// [`traversal`] paired with the cached per-frame ScrollFrame scope map (`DrawClips`'s input),
+/// rebuilt only when the draw list actually changes.
+pub(crate) fn traversal_with_scopes(arena: &WidgetArena) -> (DrawList, ScopeMap) {
+    let cache = &arena.order_cache;
+    let at = arena.draw_order_mutations();
+    if cache.draw_at.get() == Some(at) {
+        if let Some((_, list)) = cache.draw.borrow().last.as_ref() {
+            return (list.clone(), cache.scopes.borrow().clone());
+        }
+    }
+    cache.draw_at.set(Some(at));
+    let (list, changed) = memo_checked(&cache.draw, |v| walk(arena, v), |e| e.key);
+    let scopes = if changed {
+        let map: ScopeMap = std::sync::Arc::new(
+            list.iter()
+                .filter_map(|e| match (e.target, e.scope) {
+                    (ZTarget::Frame(fh), Some(scope)) => Some((fh, scope)),
+                    _ => None,
+                })
+                .collect(),
+        );
+        *cache.scopes.borrow_mut() = map.clone();
+        *cache.paint_draw.borrow_mut() = None;
+        map
+    } else {
+        cache.scopes.borrow().clone()
+    };
+    (list, scopes)
+}
+
+/// Cached filtered [`traversal_with_scopes`] for paint-only extraction: omits plain `Frame` shells
+/// that never emit quads and `RegionKind::Title` hit-only regions.
+pub(crate) fn paint_traversal_with_scopes(arena: &WidgetArena) -> (DrawList, ScopeMap) {
+    let cache = &arena.order_cache;
+    let at = arena.draw_order_mutations();
+    if cache.draw_at.get() == Some(at) {
+        if let Some(paint) = cache.paint_draw.borrow().as_ref() {
+            return (paint.clone(), cache.scopes.borrow().clone());
+        }
+    }
+    let (list, scopes) = traversal_with_scopes(arena);
+    if let Some(paint) = cache.paint_draw.borrow().as_ref() {
+        return (paint.clone(), scopes);
+    }
+    let paint: DrawList = list
+        .iter()
+        .copied()
+        .filter(|e| match e.target {
+            ZTarget::Frame(fh) => arena.frame(fh).is_some_and(|f| frame_can_paint(f.kind)),
+            ZTarget::Region(rh) => arena
+                .region(rh)
+                .is_some_and(|r| r.kind != RegionKind::Title),
+        })
+        .collect::<Vec<_>>()
+        .into();
+    *cache.paint_draw.borrow_mut() = Some(paint.clone());
+    (paint, scopes)
 }
 
 /// Every shown frame in the mouse list's order (`0x764aa0`), scroll children included: by strata
@@ -657,7 +759,7 @@ pub fn pick_order(arena: &WidgetArena) -> PickList {
     let cache = &arena.order_cache;
     let at = arena.frame_mutations();
     if cache.pick_at.get() == Some(at) {
-        if let Some((_, list)) = cache.pick.borrow().as_ref() {
+        if let Some((_, list)) = cache.pick.borrow().last.as_ref() {
             return list.clone();
         }
     }
@@ -667,6 +769,34 @@ pub fn pick_order(arena: &WidgetArena) -> PickList {
         |v| {
             for (fh, frame) in arena.iter_frames() {
                 if frame.effective_visible {
+                    v.push((
+                        fh,
+                        PickKey::new(frame.strata, frame.level, frame.mouse_stamp),
+                    ));
+                }
+            }
+        },
+        |&(_, k)| k,
+    )
+}
+
+/// Every shown, mouse-enabled frame in [`pick_order`], cached against
+/// [`WidgetArena::pick_order_mutations`] so hover walks skip non-mouse frames and unrelated frame
+/// mutations (alpha, text, status bar value, etc.) without walking the arena.
+pub fn mouse_pick_order(arena: &WidgetArena) -> PickList {
+    let cache = &arena.order_cache;
+    let at = arena.pick_order_mutations();
+    if cache.mouse_pick_at.get() == Some(at) {
+        if let Some((_, list)) = cache.mouse_pick.borrow().last.as_ref() {
+            return list.clone();
+        }
+    }
+    cache.mouse_pick_at.set(Some(at));
+    memo(
+        &cache.mouse_pick,
+        |v| {
+            for (fh, frame) in arena.iter_frames() {
+                if frame.effective_visible && frame.mouse_enabled {
                     v.push((
                         fh,
                         PickKey::new(frame.strata, frame.level, frame.mouse_stamp),
@@ -702,21 +832,31 @@ fn memo<T: Clone + PartialEq, K: Ord>(
     walk: impl FnOnce(&mut Vec<T>),
     key: impl Fn(&T) -> K,
 ) -> std::sync::Arc<[T]> {
+    memo_checked(cache, walk, key).0
+}
+
+/// [`memo`] returning whether the sorted list changed from the previous cached walk.
+fn memo_checked<T: Clone + PartialEq, K: Ord>(
+    cache: &Memo<T>,
+    walk: impl FnOnce(&mut Vec<T>),
+    key: impl Fn(&T) -> K,
+) -> (std::sync::Arc<[T]>, bool) {
     let mut cache = cache.borrow_mut();
-    let mut walked = Vec::with_capacity(cache.as_ref().map_or(0, |(prev, _)| prev.len()));
-    walk(&mut walked);
+    let MemoInner { last, scratch } = &mut *cache;
+    scratch.clear();
+    walk(scratch);
     // An exact compare with the last walk, not a hash: a collision would draw in a wrong order.
-    if let Some((prev, list)) = cache.as_ref() {
-        if *prev == walked {
-            return list.clone();
+    if let Some((prev, list)) = last.as_ref() {
+        if *prev == *scratch {
+            return (list.clone(), false);
         }
     }
-    let mut out = walked.clone();
+    let mut out = scratch.clone();
     out.sort_by_key(|e| key(e));
     let list: std::sync::Arc<[T]> = out.into();
-    walked.shrink_to_fit();
-    *cache = Some((walked, list.clone()));
-    list
+    let prev = std::mem::take(scratch);
+    *last = Some((prev, list.clone()));
+    (list, true)
 }
 
 // ── Hit-testing: the mouse-focus capture walk ────────────────────────────────────────────────
@@ -1246,6 +1386,91 @@ mod tests {
         // A direct edit is seen as well.
         a.frame_mut(high).expect("live").level = 4;
         assert_eq!(hit_test(&pick_order(&a), |_| true), Some(high));
+    }
+
+    #[test]
+    fn traversal_ignores_non_draw_order_mutations_and_invalidates_on_draw_order_changes() {
+        let mut a = WidgetArena::new();
+        let low = a.create(FrameKind::Frame, None, None);
+        let high = a.create(FrameKind::Frame, None, None);
+        let tex = a
+            .create_region(low, RegionKind::Texture, DrawLayer::Artwork, 0)
+            .unwrap();
+        let first = traversal(&a);
+        // Mutating alpha / layout_deferred does not invalidate the cached draw list.
+        a.frame_mut(low).unwrap().alpha = 128;
+        a.region_mut(tex).unwrap().layout_deferred = true;
+        assert!(std::sync::Arc::ptr_eq(&first, &traversal(&a)));
+        // Changing draw layer invalidates and updates the list.
+        assert!(a.set_region_draw_layer(tex, DrawLayer::Overlay));
+        let relayered = traversal(&a);
+        assert!(!std::sync::Arc::ptr_eq(&first, &relayered));
+        assert!(relayered
+            .iter()
+            .any(|e| e.target == ZTarget::Region(tex) && e.key.parts().layer == DrawLayer::Overlay.index()));
+        // Changing frame level invalidates and updates the list.
+        a.set_frame_level(high, 5, false);
+        let raised = traversal(&a);
+        assert!(!std::sync::Arc::ptr_eq(&relayered, &raised));
+        // Detaching a region removes it from the list.
+        a.detach_region(tex);
+        let detached = traversal(&a);
+        assert!(!detached.iter().any(|e| e.target == ZTarget::Region(tex)));
+    }
+
+    #[test]
+    fn mouse_pick_order_filters_mouse_enabled_and_ignores_unrelated_mutations() {
+        let mut a = WidgetArena::new();
+        let inert = a.create(FrameKind::Frame, None, None);
+        let btn = a.create(FrameKind::Button, None, None);
+        let first = mouse_pick_order(&a);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].0, btn);
+        // Unrelated frame mutation (alpha) does not invalidate the cached mouse pick list.
+        a.frame_mut(btn).unwrap().alpha = 128;
+        assert!(std::sync::Arc::ptr_eq(&first, &mouse_pick_order(&a)));
+        // Enabling mouse on `inert` invalidates and includes it.
+        a.set_mouse_enabled(inert, true);
+        let after_enable = mouse_pick_order(&a);
+        assert!(!std::sync::Arc::ptr_eq(&first, &after_enable));
+        assert_eq!(after_enable.len(), 2);
+        // Hiding `btn` invalidates and removes it.
+        a.set_shown(btn, false);
+        let after_hide = mouse_pick_order(&a);
+        assert_eq!(after_hide.len(), 1);
+        assert_eq!(after_hide[0].0, inert);
+        // Changing strata/level invalidates.
+        a.set_shown(btn, true);
+        a.set_frame_level(btn, 5, false);
+        let raised = mouse_pick_order(&a);
+        assert_eq!(hit_test(&raised, |_| true), Some(btn));
+    }
+
+    #[test]
+    fn paint_traversal_omits_plain_frame_shells_and_title_regions() {
+        let mut a = WidgetArena::new();
+        let plain = a.create(FrameKind::Frame, None, None);
+        let btn = a.create(FrameKind::Button, None, None);
+        let map = a.create(FrameKind::Minimap, None, None);
+        let title = a
+            .create_region(plain, RegionKind::Title, DrawLayer::Artwork, 0)
+            .unwrap();
+        let tex = a
+            .create_region(btn, RegionKind::Texture, DrawLayer::Artwork, 0)
+            .unwrap();
+        let (paint, _) = paint_traversal_with_scopes(&a);
+        assert!(!paint.iter().any(|e| e.target == ZTarget::Frame(plain)));
+        assert!(!paint.iter().any(|e| e.target == ZTarget::Frame(btn)));
+        assert!(!paint.iter().any(|e| e.target == ZTarget::Region(title)));
+        assert!(paint.iter().any(|e| e.target == ZTarget::Frame(map)));
+        assert!(paint.iter().any(|e| e.target == ZTarget::Region(tex)));
+        // Cached on unchanged draw_order_mutations.
+        let (paint2, _) = paint_traversal_with_scopes(&a);
+        assert!(std::sync::Arc::ptr_eq(&paint, &paint2));
+        // Invalidated when draw order changes.
+        a.set_shown(map, false);
+        let (paint3, _) = paint_traversal_with_scopes(&a);
+        assert!(!paint3.iter().any(|e| e.target == ZTarget::Frame(map)));
     }
 
     // ── Hit-testing (pure core) ─────────────────────────────────────────────────────────────────

@@ -107,7 +107,7 @@ pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
                     )));
                 };
                 let mut model = lua.app_data_mut::<Model>().expect("model");
-                if let Some(f) = model.arena.frame_mut(h) {
+                if let Some(f) = model.arena.frame_mut_untracked(h) {
                     if upper {
                         f.max_resize = (Len::Script(w), Len::Script(hgt));
                     } else {
@@ -147,7 +147,7 @@ pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
             if !ok {
                 return Err(not_flagged(&model, h, "movable or resizable"));
             }
-            if let Some(f) = model.arena.frame_mut(h) {
+            if let Some(f) = model.arena.frame_mut_untracked(h) {
                 if f.user_placed != flag {
                     f.user_placed = flag;
                     // Either transition owes the layout cache a rewrite: a row added or removed.
@@ -223,7 +223,7 @@ enum Flag {
 fn set_flag(lua: &Lua, this: &Table, which: Flag, value: bool) -> mlua::Result<()> {
     let h = frame_handle_of(lua, this)?;
     let mut model = lua.app_data_mut::<Model>().expect("model");
-    if let Some(f) = model.arena.frame_mut(h) {
+    if let Some(f) = model.arena.frame_mut_untracked(h) {
         match which {
             Flag::Movable => f.movable = value,
             Flag::Resizable => f.resizable = value,
@@ -351,7 +351,7 @@ fn begin_drag(model: &mut Model, h: FrameHandle, grip: Point, auto_stop: bool) -
     super::toplevel::raise(model, h);
     // The layout cache is dirtied on the bit's transition only, since every title-region click
     // runs this, and again when the pin rewrote what a saved row holds.
-    if let Some(f) = model.arena.frame_mut(h) {
+    if let Some(f) = model.arena.frame_mut_untracked(h) {
         if !f.user_placed {
             f.user_placed = true;
             model.user_placed_changed = true;

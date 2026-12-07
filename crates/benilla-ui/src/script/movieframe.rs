@@ -196,6 +196,12 @@ impl Model {
         Some(playback.caption.is_some())
     }
 
+    /// Whether any `MovieFrame` has active movie state; lets `extract` skip per-frame map lookups.
+    #[inline]
+    pub(crate) fn has_movies(&self) -> bool {
+        !self.movies.frames.is_empty()
+    }
+
     /// Frame `h` draws a movie picture: a movie plays there and has shown one.
     pub(crate) fn movie_drawn(&self, h: FrameHandle) -> bool {
         self.movies
@@ -503,6 +509,9 @@ impl UiScript {
     /// movie frame that plays steps its clock, in the strata, level and creation order the frames
     /// draw in.
     pub(super) fn paint_movies(&mut self) {
+        if self.model_ref().movies.frames.is_empty() {
+            return;
+        }
         let frames: Vec<FrameHandle> = {
             let model = self.model_ref();
             let mut frames: Vec<(u8, u16, u32, FrameHandle)> = model

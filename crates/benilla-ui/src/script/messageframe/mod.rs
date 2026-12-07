@@ -15,7 +15,7 @@ use crate::widget::{FrameHandle, InsertMode, KindState, MessageLine, Viewport};
 
 use super::layout::FramePaint;
 use super::{
-    ExtractedQuad, FontShadow, JustifyH, JustifyV, LineMeasureRequest, Model, Outline, QuadContent,
+    FontShadow, JustifyH, JustifyV, LineMeasureRequest, Model, Outline,
     UiScript,
 };
 
@@ -35,19 +35,29 @@ pub(super) fn update(model: &mut Model, h: FrameHandle, elapsed: f32) {
     let rows = UiScript::message_viewport_rows(model, h);
     let viewport = UiScript::message_viewport(model, h);
     let font_key = UiScript::message_font_key(model, h);
-    match model.arena.frame_mut(h).map(|f| &mut f.kind_state) {
+    let visual_changed = match model
+        .arena
+        .frame_mut_untracked(h)
+        .map(|f| &mut f.kind_state)
+    {
         Some(KindState::Message(mf)) => {
-            mf.trim_to_viewport(rows);
-            mf.tick(elapsed);
+            let trimmed = mf.trim_to_viewport(rows);
+            let ticked = mf.tick(elapsed);
+            trimmed || ticked
         }
         Some(KindState::ScrollingMessage(smf)) => {
             // A font change relayouts at the anchor (`0x788086`); the resize is the resolve's.
-            if smf.laid_font.replace(font_key) != Some(font_key) {
+            let relaid = smf.laid_font.replace(font_key) != Some(font_key);
+            if relaid {
                 smf.relayout(viewport);
             }
-            smf.tick(elapsed)
+            let ticked = smf.tick(elapsed);
+            relaid || ticked
         }
-        _ => {}
+        _ => false,
+    };
+    if visual_changed {
+        model.paint_dirty_frames.push(h);
     }
 }
 
@@ -70,25 +80,29 @@ fn size_moved(old: Rect, new: Rect, eps: f64) -> bool {
 pub(super) fn after_resolve(model: &mut Model) {
     let eps = f64::from(f32::from_bits(0x3727_c5ac));
     let frames: Vec<(FrameHandle, Rect)> = model
-        .frame_rects
+        .arena
+        .message_kinds()
         .iter()
-        .filter(|(fh, _)| {
-            matches!(
-                model.arena.frame(**fh).map(|f| &f.kind_state),
-                Some(KindState::ScrollingMessage(_))
-            )
+        .copied()
+        .filter_map(|fh| {
+            let rect = *model.frame_rects.get(&fh)?;
+            let Some(KindState::ScrollingMessage(smf)) =
+                model.arena.frame(fh).map(|f| &f.kind_state)
+            else {
+                return None;
+            };
+            smf.laid_rect
+                .is_none_or(|was| size_moved(was, rect, eps))
+                .then_some((fh, rect))
         })
-        .map(|(&fh, &r)| (fh, r))
         .collect();
     for (fh, rect) in frames {
         let viewport = UiScript::message_viewport(model, fh);
         if let Some(KindState::ScrollingMessage(smf)) =
             model.arena.frame_mut(fh).map(|f| &mut f.kind_state)
         {
-            if smf.laid_rect.is_none_or(|was| size_moved(was, rect, eps)) {
-                smf.laid_rect = Some(rect);
-                smf.relayout(viewport);
-            }
+            smf.laid_rect = Some(rect);
+            smf.relayout(viewport);
         }
     }
 }
@@ -332,9 +346,7 @@ pub(crate) fn ensure_font_region_in(
         crate::order::DrawLayer::Overlay,
         0,
     )?;
-    if let Some(r) = model.arena.region_mut(rh) {
-        r.detached = true;
-    }
+    model.arena.detach_region(rh);
     if let Some(slot) = model
         .arena
         .frame_mut(fh)
@@ -503,18 +515,36 @@ impl UiScript {
         let mut model = self.model_mut();
         // A plain reborrow, so the arena reads and the sweep-token writes borrow disjoint fields.
         let model = &mut *model;
+        let any_lines = model.arena.message_kinds().iter().any(|&fh| {
+            model.arena.frame(fh).is_some_and(|f| {
+                f.effective_visible
+                    && f.kind_state
+                        .message_lines()
+                        .is_some_and(|lines| !lines.is_empty())
+            })
+        });
+        if !any_lines {
+            return Vec::new();
+        }
         let mut out = Vec::new();
         let european = model.european_numbers;
         let frames: Vec<(FrameHandle, Rect)> = model
-            .frame_rects
+            .arena
+            .message_kinds()
             .iter()
-            .filter(|(&fh, _)| {
-                model
-                    .arena
-                    .frame(fh)
-                    .is_some_and(|f| f.kind_state.message_lines().is_some() && f.effective_visible)
+            .copied()
+            .filter(|&fh| {
+                model.arena.frame(fh).is_some_and(|f| {
+                    f.effective_visible
+                        && f.kind_state
+                            .message_lines()
+                            .is_some_and(|lines| !lines.is_empty())
+                })
             })
-            .filter_map(|(&fh, _)| Some((fh, message_rect(model, fh)?)))
+            .filter_map(|fh| {
+                model.frame_rects.contains_key(&fh).then_some(())?;
+                Some((fh, message_rect(model, fh)?))
+            })
             .collect();
         for (fh, fr) in frames {
             let wrap_width = fr.right - fr.left;
@@ -646,7 +676,7 @@ impl UiScript {
         z: u128,
         paint: FramePaint,
         clip: Option<Rect>,
-        out: &mut Vec<ExtractedQuad>,
+        out: &mut super::extract::QuadSink<'_>,
     ) {
         let Some(frame) = model.arena.frame(fh) else {
             return;
@@ -719,50 +749,46 @@ impl UiScript {
             if !line.shown || line.alpha <= 0.0 {
                 continue; // faded: holds its rows, draws nothing
             }
-            out.push(ExtractedQuad {
-                target: ZTarget::Frame(fh),
+            let shown = shown_text(model.european_numbers, &frame.kind_state, &line.text);
+            out.push_text(
+                ZTarget::Frame(fh),
                 z,
-                rect: Some(Rect::new(bottom, fr.left, top, fr.right)),
-                alpha: paint.alpha,
-                clip: line_clip,
-                content: QuadContent::Text {
-                    text: Some(
-                        shown_text(model.european_numbers, &frame.kind_state, &line.text)
-                            .into_owned(),
-                    ),
-                    color: Some([
-                        f32::from(line.color[0]) / 255.0,
-                        f32::from(line.color[1]) / 255.0,
-                        f32::from(line.color[2]) / 255.0,
-                        line.alpha,
-                    ]),
-                    // Each line string follows the frame's font, its justify included (`0x7888fd`).
-                    justify_h: font.justify_h,
-                    // The band is exactly the wrapped block's height, so Top fills it.
-                    justify_v: JustifyV::Top,
-                    font: font.path.clone(),
-                    // The font's own shadow, ChatFontNormal's black at `(1,-1)`.
-                    shadow: font.shadow.map(|s| s.drawn(model.layout_units())),
-                    font_height: font.height,
-                    text_height: None, // message lines have no SetTextHeight
-                    outline: font.outline,
-                    monochrome: font.monochrome,
-                    // The line string's own field, clamped; the host snaps it.
-                    spacing: font.spacing.max(0.0),
-                    alpha_gradient: None,
-                    world_seat: false, // interface, not world
-                    edit_line: false,
-                    // A line is a FontString with the flag off and no `maxLines` (`0x7865f0`).
-                    non_space_wrap: false,
-                    max_lines: 0,
-                    // Only the scrolling class gives its lines link buttons (`0x788ce7`).
-                    link_owner: reverse.then_some(fh),
-                },
-                scale: paint.scale,
-            });
+                Some(Rect::new(bottom, fr.left, top, fr.right)),
+                paint.alpha,
+                line_clip,
+                paint.scale,
+                Some(shown.as_ref()),
+                Some([
+                    f32::from(line.color[0]) / 255.0,
+                    f32::from(line.color[1]) / 255.0,
+                    f32::from(line.color[2]) / 255.0,
+                    line.alpha,
+                ]),
+                // Each line string follows the frame's font, its justify included (`0x7888fd`).
+                font.justify_h,
+                // The band is exactly the wrapped block's height, so Top fills it.
+                JustifyV::Top,
+                font.path.as_deref(),
+                font.height,
+                None, // message lines have no SetTextHeight
+                // The font's own shadow, ChatFontNormal's black at `(1,-1)`.
+                font.shadow.map(|s| s.drawn(model.layout_units())),
+                font.outline,
+                font.monochrome,
+                // The line string's own field, clamped; the host snaps it.
+                font.spacing.max(0.0),
+                None,
+                false, // interface, not world
+                false,
+                // A line is a FontString with the flag off and no `maxLines` (`0x7865f0`).
+                false,
+                0,
+                // Only the scrolling class gives its lines link buttons (`0x788ce7`).
+                reverse.then_some(fh),
+            );
         }
         if reverse {
-            out[first..].reverse();
+            out.reverse_from(first);
         }
     }
 }

@@ -78,3 +78,97 @@ fn end_to_end_two_frame_tree_extracts_in_zkey_order() {
     sorted.sort_unstable();
     assert_eq!(zs, sorted, "extract must already be in ZKey order");
 }
+
+#[test]
+fn extract_paint_into_omits_noop_entries_and_keeps_drawn_ones() {
+    let mut s = script();
+    s.set_screen_size(800.0, 600.0);
+    s.run(
+        r#"
+        local f = CreateFrame("Frame", "Shell")
+        f:SetPoint("TOPLEFT", 0, 0)
+        f:SetWidth(200); f:SetHeight(100)
+
+        -- Drawn texture and empty texture.
+        local tex = f:CreateTexture(nil, "BACKGROUND")
+        tex:SetTexture("Interface\\Icon.blp")
+        tex:SetAllPoints()
+        local empty_tex = f:CreateTexture(nil, "ARTWORK")
+        empty_tex:SetAllPoints()
+
+        -- Drawn text and unset text.
+        local fs = f:CreateFontString(nil, "OVERLAY")
+        fs:SetFont("Fonts\\FRIZQT__.TTF", 12)
+        fs:SetText("Visible")
+        fs:SetAllPoints()
+        local empty_fs = f:CreateFontString(nil, "OVERLAY")
+        empty_fs:SetFont("Fonts\\FRIZQT__.TTF", 12)
+        empty_fs:SetAllPoints()
+
+        -- ScrollingMessageFrame with one message line.
+        local smf = CreateFrame("ScrollingMessageFrame", "Log")
+        smf:SetPoint("BOTTOMLEFT", 0, 0)
+        smf:SetWidth(300); smf:SetHeight(100)
+        smf:SetFont("Fonts\\FRIZQT__.TTF", 12)
+        smf:AddMessage("Line 1")
+
+        -- ScrollFrame clipping a textured child.
+        local sf = CreateFrame("ScrollFrame", "Scroll")
+        sf:SetPoint("TOPRIGHT", 0, 0)
+        sf:SetWidth(120); sf:SetHeight(80)
+        local sc = CreateFrame("Frame", "ScrollChild")
+        sc:SetWidth(120); sc:SetHeight(200)
+        local sct = sc:CreateTexture(nil, "ARTWORK")
+        sct:SetTexture(1, 0, 0, 1)
+        sct:SetAllPoints()
+        sf:SetScrollChild(sc)
+    "#,
+    )
+    .unwrap();
+    s.resolve();
+
+    let mut full = Vec::new();
+    s.extract_into(&mut full);
+    let mut paint = Vec::new();
+    s.extract_paint_into(&mut paint);
+
+    // Full extract includes the 4 Frame shells, empty Texture, and unset FontString;
+    // paint extract drops all of them.
+    assert!(full.iter().any(|q| matches!(q.content, QuadContent::Frame)));
+    assert!(
+        !paint
+            .iter()
+            .any(|q| matches!(q.content, QuadContent::Frame))
+    );
+    assert!(paint.len() < full.len());
+
+    // Drawn entries match exactly between full (filtered) and paint, including clips and Z order.
+    let expected: Vec<_> = full
+        .into_iter()
+        .filter(|q| match &q.content {
+            QuadContent::Frame => false,
+            QuadContent::Texture {
+                path: None,
+                color: None,
+                portrait_unit: None,
+                ..
+            } => false,
+            QuadContent::Text { text: None, .. } => false,
+            QuadContent::Text { .. } => q.rect.is_some(),
+            _ => true,
+        })
+        .collect();
+    assert_eq!(paint, expected);
+    assert!(
+        paint
+            .iter()
+            .any(|q| matches!(&q.content, QuadContent::Text { text: Some(t), .. } if t == "Line 1")),
+        "ScrollingMessageFrame lines must still be emitted"
+    );
+    assert!(
+        paint
+            .iter()
+            .any(|q| matches!(&q.content, QuadContent::Texture { color: Some(_), .. }) && q.clip.is_some()),
+        "ScrollFrame child clip must still be applied"
+    );
+}

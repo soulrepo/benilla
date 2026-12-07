@@ -79,7 +79,7 @@ pub(in crate::script) fn raise(model: &mut Model, frame: FrameHandle) -> bool {
     //    Lua handler must not run in the middle of a level compaction.
     UiScript::resolve_layout(model);
     let found = overlapped(model, t);
-    if let Some(f) = model.arena.frame_mut(t) {
+    if let Some(f) = model.arena.frame_mut_untracked(t) {
         f.overlapped = found;
     }
     if found {
@@ -145,7 +145,7 @@ pub(in crate::script) fn refresh_overlap_bits(model: &mut Model) {
                     && !model.arena.is_ancestor(t, h)
             })
         });
-        if let Some(f) = model.arena.frame_mut(t) {
+        if let Some(f) = model.arena.frame_mut_untracked(t) {
             f.overlapped = found;
         }
     }

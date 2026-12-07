@@ -831,7 +831,10 @@ pub(super) fn face_booth_billboards(
             *cam.right(),
             *cam.up(),
         );
-        tf.rotation = joint.rotation().inverse() * basis;
+        let next_rot = joint.rotation().inverse() * basis;
+        if tf.as_ref().rotation != next_rot {
+            tf.rotation = next_rot;
+        }
     }
 }
 

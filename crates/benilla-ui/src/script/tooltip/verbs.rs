@@ -9,7 +9,7 @@ use crate::widget::{KindState, TooltipAnchor};
 
 use super::{
     append_line, clear, color_num, parse_line_color, parse_line_tail, set_owner_core, set_shown,
-    text_of, with_tip, wrap_arg, REG_TOOLTIP_METHODS,
+    text_of, with_tip, with_tip_ref, wrap_arg, REG_TOOLTIP_METHODS,
 };
 
 /// An owner argument's `[0]` as the reference reads it: `lua_gettable` of key 0 (`0x53119b`,
@@ -106,7 +106,7 @@ pub(in crate::script) fn install(lua: &Lua) -> mlua::Result<()> {
     m.set(
         "GetAnchorType",
         lua.create_function(|lua, this: Table| {
-            let anchor = with_tip(lua, &this, |t| t.anchor)?;
+            let anchor = with_tip_ref(lua, &this, |t| t.anchor)?;
             Ok(anchor.name())
         })?,
     )?;
@@ -117,7 +117,7 @@ pub(in crate::script) fn install(lua: &Lua) -> mlua::Result<()> {
     m.set(
         "IsOwned",
         lua.create_function(|lua, (this, frame): (Table, Value)| {
-            let owner = with_tip(lua, &this, |t| t.owner)?;
+            let owner = with_tip_ref(lua, &this, |t| t.owner)?;
             Ok(crate::script::binding_abi::flag(owner == owner_id(&frame)?))
         })?,
     )?;
@@ -231,7 +231,16 @@ pub(in crate::script) fn install(lua: &Lua) -> mlua::Result<()> {
     )?;
     m.set(
         "NumLines",
-        lua.create_function(|lua, this: Table| with_tip(lua, &this, |t| t.num_lines as i64))?,
+        lua.create_app_function::<Model, _>("NumLines", |model, vm, nargs| {
+            let h = crate::script::object::raw_frame_handle(model, vm, nargs)?;
+            let Some(crate::widget::KindState::Tooltip(t)) =
+                model.arena.frame(h).map(|f| &f.kind_state)
+            else {
+                return Err(mlua::Error::runtime(crate::script::object::ERR_WRONG_TYPE));
+            };
+            vm.push(mlua::benilla_lua::Value::Num(t.num_lines as f64));
+            Ok(1)
+        })?,
     )?;
     // AddFontStrings(left, right) (`0x530c40`): the caller's FontStrings become the next line
     // pair and raise the line limit by one (`0x529940`), keeping the caller's fonts.

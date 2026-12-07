@@ -35,16 +35,26 @@ pub(crate) struct InputHost<'w, 's> {
     set: disjoint::Pair<'w, 's, InputSide, Option<ScriptCallHost<'static, 'static>>>,
 }
 
-/// What the input records' walk holds beside the host: the tracer and `widescreen`.
+/// What the input records' walk holds beside the host: the tracer, `widescreen`, and
+/// `CameraControl` (read directly so steady no-record frames never validate the full host just to
+/// query freelook state).
 type InputSide = (
     Option<crate::target::ArmTracer<'static, 'static>>,
     Option<bevy::prelude::Res<'static, crate::video::Widescreen>>,
+    Option<bevy::prelude::Res<'static, crate::player::CameraControl>>,
 );
 
 impl InputHost<'_, '_> {
     /// `widescreen` as it stands outside any call.
     pub(crate) fn widescreen(&mut self) -> Option<crate::video::Widescreen> {
         self.set.p0().1.as_deref().copied()
+    }
+
+    /// Whether the camera is in a freelook session right now, without waking `ScriptCallHost`.
+    /// Returns `None` when `CameraControl` is absent (minimal harnesses), letting the caller fall
+    /// back to `UiScript::freelook_now()`.
+    pub(crate) fn is_looking(&mut self) -> Option<bool> {
+        self.set.p0().2.as_deref().map(|c| c.is_looking())
     }
 
     /// Run `f` on `script` with the host and the tracer lent around all of it; with no host, `f`
@@ -54,7 +64,7 @@ impl InputHost<'_, '_> {
         script: &mut UiScript,
         f: impl FnOnce(&mut UiScript) -> R,
     ) -> R {
-        if self.set.p1_valid().is_none() {
+        if (script.keeps_calls() || !self.set.p1_was_valid()) && self.set.p1_valid().is_none() {
             return f(script);
         }
         script.hosted(&mut Tracing(self), f)

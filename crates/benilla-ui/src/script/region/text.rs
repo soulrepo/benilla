@@ -72,6 +72,13 @@ fn store_text(lua: &Lua, rh: crate::widget::RegionHandle, text: Option<String>) 
     // The grammar rewrite and the separator pass run before the same-text test (`0x771d98`,
     // `0x771d9f`, `0x771dea`).
     let text = text.map(|t| model.localized_text(t));
+    // Short-circuit identical text when no active alpha gradient needs clearing: avoids dirtying
+    // `region_data` (which wakes `PaintCache`) and skips redundant measure/layout touches.
+    match model.region_data.get(&rh) {
+        Some(existing) if existing.text == text && existing.alpha_gradient.is_none() => return,
+        None if text.is_none() => return,
+        _ => {}
+    }
     let data = model.region_data.entry(rh).or_default();
     let was_shown = data.text.as_deref().is_some_and(|t| !t.is_empty());
     let same = data.text == text;
@@ -124,20 +131,36 @@ pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
     // (`0x7985c0`, `0x79867b`) does not, and stock `MailFrame.lua:521` compares that one with "".
     m.set(
         "GetText",
-        lua.create_function(|lua, this: Table| {
-            let rh = region_handle_of(lua, &this)?;
-            let text = {
-                let model = lua.app_data_ref::<Model>().expect("model");
-                model
-                    .region_data
-                    .get(&rh)
-                    .and_then(|d| d.text.clone())
-                    .filter(|t| !t.is_empty())
+        lua.create_app_function::<Model, _>("GetText", |model, vm, nargs| {
+            let id = match Lua::receiver_of(vm, nargs) {
+                mlua::Receiver::NotTable => {
+                    return Err(mlua::Error::runtime(crate::script::object::ERR_NON_TABLE));
+                }
+                mlua::Receiver::NoObject => {
+                    return Err(mlua::Error::runtime(crate::script::object::ERR_NO_OBJECT));
+                }
+                mlua::Receiver::Object(p) => p as u32,
             };
+            let &rh = model
+                .id_to_region
+                .get(&id)
+                .ok_or_else(|| mlua::Error::runtime(crate::script::object::ERR_WRONG_TYPE))?;
+            let text = model
+                .region_data
+                .get(&rh)
+                .and_then(|d| d.text.as_deref())
+                .filter(|t| !t.is_empty());
             match text {
-                Some(t) => Ok(Value::String(lua.create_string(&t)?)),
-                None => Ok(Value::Nil),
+                Some(t) => {
+                    let v = vm.str(t.as_bytes());
+                    if vm.heap.take_oom() {
+                        return Err(mlua::Error::MemoryError("not enough memory".into()));
+                    }
+                    vm.push(v);
+                }
+                None => vm.push(mlua::benilla_lua::Value::Nil),
             }
+            Ok(1)
         })?,
     )?;
 

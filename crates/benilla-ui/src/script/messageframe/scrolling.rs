@@ -15,6 +15,41 @@ use crate::widget::{KindState, ScrollingMessageState, Viewport};
 pub(crate) const REG_SCROLLINGMESSAGEFRAME_METHODS: &str =
     "__benilla_scrollingmessageframe_methods";
 
+fn raw_smf<'a>(
+    model: &'a Model,
+    vm: &mlua::benilla_lua::vm::Vm,
+    nargs: usize,
+) -> mlua::Result<&'a ScrollingMessageState> {
+    let h = crate::script::object::raw_frame_handle(model, vm, nargs)?;
+    let frame = model
+        .arena
+        .frame(h)
+        .ok_or_else(|| mlua::Error::runtime("stale frame handle"))?;
+    match &frame.kind_state {
+        KindState::ScrollingMessage(smf) => Ok(smf),
+        _ => Err(mlua::Error::runtime(crate::script::object::ERR_WRONG_TYPE)),
+    }
+}
+
+/// Run `f` over a ScrollingMessageFrame's state under one short read borrow, leaving paint
+/// dirty tracking untouched.
+fn with_smf_ref<T>(
+    lua: &Lua,
+    this: &Table,
+    f: impl FnOnce(&ScrollingMessageState) -> T,
+) -> mlua::Result<T> {
+    let h = frame_handle_of(lua, this)?;
+    let model = lua.app_data_ref::<Model>().expect("model app_data");
+    let frame = model
+        .arena
+        .frame(h)
+        .ok_or_else(|| mlua::Error::runtime("stale frame handle"))?;
+    match &frame.kind_state {
+        KindState::ScrollingMessage(smf) => Ok(f(smf)),
+        _ => Err(mlua::Error::runtime(crate::script::object::ERR_WRONG_TYPE)),
+    }
+}
+
 /// Run `f` over a ScrollingMessageFrame's state under one short borrow; any other frame, reachable
 /// only through a misapplied method table, is an error.
 fn with_smf<T>(
@@ -61,7 +96,7 @@ fn with_viewport<T>(
 /// `PageUp` (`up`) or `PageDown` as [`ScrollingMessageState::page_up`] runs it, one step per
 /// call, so an `OnMessageScrollChanged` fires after each step that moved the anchor.
 fn page(lua: &Lua, this: &Table, up: bool) -> mlua::Result<()> {
-    let n = with_smf(lua, this, |smf| smf.lines_shown)?;
+    let n = with_smf_ref(lua, this, |smf| smf.lines_shown)?;
     let step = |smf: &mut ScrollingMessageState, v: Viewport, toward_top: bool| {
         if toward_top {
             smf.step_up(v)
@@ -200,18 +235,18 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     // (`0x7931b5`); AtBottom (`0x7931f0`) the same off `+0x354` (`0x793275`).
     m.set(
         "AtTop",
-        lua.create_function(|lua, this: Table| {
-            with_smf(lua, &this, |smf| {
-                crate::script::binding_abi::flag(smf.at_top)
-            })
+        lua.create_app_function::<Model, _>("AtTop", |model, vm, nargs| {
+            let smf = raw_smf(model, vm, nargs)?;
+            vm.push(crate::script::object::raw_flag(smf.at_top));
+            Ok(1)
         })?,
     )?;
     m.set(
         "AtBottom",
-        lua.create_function(|lua, this: Table| {
-            with_smf(lua, &this, |smf| {
-                crate::script::binding_abi::flag(smf.at_bottom)
-            })
+        lua.create_app_function::<Model, _>("AtBottom", |model, vm, nargs| {
+            let smf = raw_smf(model, vm, nargs)?;
+            vm.push(crate::script::object::raw_flag(smf.at_bottom));
+            Ok(1)
         })?,
     )?;
     // The line-position reads push one number each: GetCurrentLine the write position, −1 when
@@ -219,19 +254,29 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     // cached lines shown (`0x79362f`).
     m.set(
         "GetCurrentLine",
-        lua.create_function(|lua, this: Table| {
-            with_smf(lua, &this, |smf| f64::from(smf.write_pos))
+        lua.create_app_function::<Model, _>("GetCurrentLine", |model, vm, nargs| {
+            let smf = raw_smf(model, vm, nargs)?;
+            vm.push(mlua::benilla_lua::Value::Num(f64::from(smf.write_pos)));
+            Ok(1)
         })?,
     )?;
     m.set(
         "GetCurrentScroll",
-        lua.create_function(|lua, this: Table| {
-            with_smf(lua, &this, |smf| f64::from(smf.current_scroll()))
+        lua.create_app_function::<Model, _>("GetCurrentScroll", |model, vm, nargs| {
+            let smf = raw_smf(model, vm, nargs)?;
+            vm.push(mlua::benilla_lua::Value::Num(f64::from(
+                smf.current_scroll(),
+            )));
+            Ok(1)
         })?,
     )?;
     m.set(
         "GetNumLinesDisplayed",
-        lua.create_function(|lua, this: Table| with_smf(lua, &this, |smf| smf.lines_shown as f64))?,
+        lua.create_app_function::<Model, _>("GetNumLinesDisplayed", |model, vm, nargs| {
+            let smf = raw_smf(model, vm, nargs)?;
+            vm.push(mlua::benilla_lua::Value::Num(smf.lines_shown as f64));
+            Ok(1)
+        })?,
     )?;
     // SetScrollFromBottom(n) (`0x793070`) tests `lua_isnumber(2)` before the receiver check and
     // returns silently without one (`0x79307f`); then the member prologue runs late, its type
@@ -276,11 +321,19 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     )?;
     m.set(
         "GetMaxLines",
-        lua.create_function(|lua, this: Table| with_smf(lua, &this, |smf| smf.max_lines as i64))?,
+        lua.create_app_function::<Model, _>("GetMaxLines", |model, vm, nargs| {
+            let smf = raw_smf(model, vm, nargs)?;
+            vm.push(mlua::benilla_lua::Value::Num(smf.max_lines as f64));
+            Ok(1)
+        })?,
     )?;
     m.set(
         "GetNumMessages",
-        lua.create_function(|lua, this: Table| with_smf(lua, &this, |smf| smf.lines.len() as i64))?,
+        lua.create_app_function::<Model, _>("GetNumMessages", |model, vm, nargs| {
+            let smf = raw_smf(model, vm, nargs)?;
+            vm.push(mlua::benilla_lua::Value::Num(smf.lines.len() as f64));
+            Ok(1)
+        })?,
     )?;
 
     m.set(
@@ -288,16 +341,33 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         lua.create_function(|lua, (this, args): (Table, MultiValue)| {
             // `GetBoolOrDefault` (`0x6f1c10`, `0x7939a0`) with default 1: a bare call enables.
             let on = crate::script::binding_abi::bool_or_default(args.front(), true);
-            with_smf(lua, &this, |smf| smf.fading_enabled = on)
+            let h = frame_handle_of(lua, &this)?;
+            let mut model = lua.app_data_mut::<Model>().expect("model app_data");
+            let frame = model
+                .arena
+                .frame_mut_untracked(h)
+                .ok_or_else(|| mlua::Error::runtime("stale frame handle"))?;
+            let changed = match &mut frame.kind_state {
+                KindState::ScrollingMessage(smf) => {
+                    let changed = smf.fading_enabled != on;
+                    smf.fading_enabled = on;
+                    changed
+                }
+                _ => return Err(mlua::Error::runtime(crate::script::object::ERR_WRONG_TYPE)),
+            };
+            if changed {
+                model.paint_dirty_frames.push(h);
+            }
+            Ok(())
         })?,
     )?;
     // 1 or nil, the 1.12 predicate shape (`0x793a40`).
     m.set(
         "GetFading",
-        lua.create_function(|lua, this: Table| {
-            with_smf(lua, &this, |smf| {
-                crate::script::binding_abi::flag(smf.fading_enabled)
-            })
+        lua.create_app_function::<Model, _>("GetFading", |model, vm, nargs| {
+            let smf = raw_smf(model, vm, nargs)?;
+            vm.push(crate::script::object::raw_flag(smf.fading_enabled));
+            Ok(1)
         })?,
     )?;
     // XML's `displayDuration` is the Lua `TimeVisible`. SetTimeVisible (`0x793b00`) and
@@ -314,7 +384,11 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     )?;
     m.set(
         "GetTimeVisible",
-        lua.create_function(|lua, this: Table| with_smf(lua, &this, |smf| smf.time_visible))?,
+        lua.create_app_function::<Model, _>("GetTimeVisible", |model, vm, nargs| {
+            let smf = raw_smf(model, vm, nargs)?;
+            vm.push(mlua::benilla_lua::Value::Num(f64::from(smf.time_visible)));
+            Ok(1)
+        })?,
     )?;
     m.set(
         "SetFadeDuration",
@@ -327,7 +401,11 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     )?;
     m.set(
         "GetFadeDuration",
-        lua.create_function(|lua, this: Table| with_smf(lua, &this, |smf| smf.fade_duration))?,
+        lua.create_app_function::<Model, _>("GetFadeDuration", |model, vm, nargs| {
+            let smf = raw_smf(model, vm, nargs)?;
+            vm.push(mlua::benilla_lua::Value::Num(f64::from(smf.fade_duration)));
+            Ok(1)
+        })?,
     )?;
 
     // ── the shared font block ───────────────────────────────────────────────────────────────

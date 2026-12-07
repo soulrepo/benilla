@@ -393,7 +393,11 @@ fn drive_vplates(
     mut bucket: Local<crate::smart_rect::SmartBucket>,
     group: Res<crate::ui_party::GroupState>,
     mut mouse_told: Local<crate::ui_script::VmMemo<Option<bool>>>,
+    mut veto_told: Local<crate::ui_script::VmMemo<Option<bool>>>,
+    mut retired_told: Local<crate::ui_script::VmMemo<bool>>,
+    mut states: Local<Vec<PlateState>>,
 ) {
+    states.clear();
     // The plates' widgets change after the turn, with the host lent: each plate's `OnShow` and
     // `OnHide` run in place as the walk shows or hides it, so a call one makes applies inside its
     // verb.
@@ -453,13 +457,20 @@ fn drive_vplates(
         }
         // While a ground-targeted spell is armed (`0x6e6320`'s `flag & 0x60`), plates refuse the
         // hit test (`0x7cba30`, the `+0x3c` override) without clearing the mouse-enabled bit, so
-        // `IsMouseEnabled()` is unchanged.
-        script.set_nameplate_hit_test_veto(
-            world
-                .targeting
-                .wants(crate::spell::targeting::TargetingWants::Location),
-        );
-        let hovered_key = script.hovered_nameplate();
+        // `IsMouseEnabled()` is unchanged. Written on the edge per VM.
+        let veto = world
+            .targeting
+            .wants(crate::spell::targeting::TargetingWants::Location);
+        if *veto_told.get(script) != Some(veto) {
+            *veto_told.get(script) = Some(veto);
+            script.set_nameplate_hit_test_veto(veto);
+        }
+        let any_mode = mode.enemies || mode.friends;
+        let hovered_key = if any_mode {
+            script.hovered_nameplate()
+        } else {
+            None
+        };
         let my_level = self_store.and_then(|s| s.0.unit_level()).unwrap_or(1);
         let my_drunk = self_store
             .and_then(|s| s.0.player_drunk_byte())
@@ -481,35 +492,46 @@ fn drive_vplates(
             group: Some(&group),
             mode,
         };
-        // `GetUnitName`'s miss (`0x609324`): the `UNKNOWNOBJECT` text, read once a frame.
-        let unknown = script.unknown_object_text();
+        // `GetUnitName`'s miss (`0x609324`): the `UNKNOWNOBJECT` text, read once a frame when any
+        // nameplate mode is enabled.
+        let unknown = if any_mode {
+            script.unknown_object_text()
+        } else {
+            String::new()
+        };
 
         let (pw, ph) = (gx(PLATE_W), gx(PLATE_H));
         let scale = window.map_or(1.0, |w| w.scale_factor());
         // Everything below is in window px, divided by this once for the widget layer's root units.
         let seam = window.map_or(1.0, |w| crate::ui_script::seam_scale(w.height()));
-        let mut states: Vec<PlateState> = Vec::new();
 
         // Plates seat in squared-distance order from the gx point (0.4, 0.3), Y mirrored from the
         // reference's Y-up space (`0x608870`, `0x6089a0`, walked by `0x608ce0`); each later plate
         // is solved off those already claimed. The undamped diagonal: this is position, not size.
         let diag = viewport.length();
         let sort_pt = Vec2::new(0.4 * diag, viewport.y - 0.3 * diag);
+        let cam_pos = cam_pose.translation;
+        let cam_fwd = *cam_pose.forward();
         let mut cands = Vec::new();
-        let mut spots = std::collections::HashSet::new();
         for (entity, net, guid, tf, store) in &world.units {
             // The camera's own unit (`0x60f68c`); our body is a candidate while we are attached to
             // another unit.
             if !matches!(net.kind, EntityKind::Unit | EntityKind::Player) || entity == centre {
                 continue;
             }
+            // Measured from the camera's unit (`0x60f780`-`0x60f7b8`); check distance before
+            // `world.drawn.unit` so distant units skip visibility/children lookups.
+            if (tf.translation - centre_pos).length_squared() > MAX_DIST_SQ {
+                continue;
+            }
+            // Behind the camera by a generous margin (covering tall models/mounts) skips both
+            // `world.drawn.unit` and the 5-query `overhead_anchor` lookup.
+            if (tf.translation - cam_pos).dot(cam_fwd) < -5.0 {
+                continue;
+            }
             // The unit's scene node, drawn in the last render (`0x60f63b`-`0x60f650`): culled by
             // the frustum, or with no model yet, it has no plate.
             if !world.drawn.unit(entity) {
-                continue;
-            }
-            // Measured from the camera's unit (`0x60f780`-`0x60f7b8`).
-            if (tf.translation - centre_pos).length_squared() > MAX_DIST_SQ {
                 continue;
             }
             // Behind the camera or outside the viewport there is no plate: `0x60f600` destroys it
@@ -532,7 +554,10 @@ fn drive_vplates(
             .map(|p| ui_screen.point(p)) else {
                 continue;
             };
-            spots.insert(guid.0);
+            world.spots.0.insert(guid.0);
+            if !any_mode {
+                continue;
+            }
             let is_player = net.kind == EntityKind::Player;
             let Some(rank) = judge.admits(guid.0, is_player, store) else {
                 continue;
@@ -551,8 +576,7 @@ fn drive_vplates(
         // The spatial tests run with both bits off too, for the gate a packet runs once a script
         // turns them on: the reference's projects there and then (`0x60f773`), so the units in
         // view are the ones this frame found, not none.
-        if !mode.enemies && !mode.friends {
-            world.spots.0 = spots;
+        if !any_mode {
             return PlateStep::Retire;
         }
         cands.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -650,7 +674,6 @@ fn drive_vplates(
                 hovered: hover,
             });
         }
-        world.spots.0 = spots;
 
         // The widget layer rewrites the static anchors only when this moves, so an addon's own
         // re-anchoring survives between resizes.
@@ -673,16 +696,24 @@ fn drive_vplates(
                 // seam, which the shared text arm would otherwise scale it by.
                 shadow_offset: 1.0 / seam,
             },
-            states,
         )
     });
     vm.run(|script| {
         let Some(script) = script else {
             return;
         };
+        let retired = retired_told.get(script);
         match step {
-            PlateStep::Retire => script.retire_nameplates(),
-            PlateStep::Sync(geometry, states) => script.sync_nameplates(geometry, &states),
+            PlateStep::Retire => {
+                if !*retired {
+                    *retired = true;
+                    script.retire_nameplates();
+                }
+            }
+            PlateStep::Sync(geometry) => {
+                *retired = false;
+                script.sync_nameplates(geometry, &states);
+            }
         }
     });
 }
@@ -828,8 +859,8 @@ pub(crate) fn sync_plates_for_test(script: &mut benilla_ui::script::UiScript, ke
 enum PlateStep {
     /// Hide every live plate and return it to the pool.
     Retire,
-    /// Seat these plates at this geometry.
-    Sync(PlateGeometry, Vec<PlateState>),
+    /// Seat the plates collected in the local buffer at this geometry.
+    Sync(PlateGeometry),
 }
 
 /// The plate driver's set; the overhead-name driver runs after it.

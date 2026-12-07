@@ -30,10 +30,15 @@ impl<T: LiveFamily> LiveFamily for Option<T> {
 }
 
 thread_local! {
+    /// One-entry MRU cache in front of [`LIVE_ROUTES`] so consecutive queries of the same type
+    /// avoid even a FoldHash lookup or `RefCell` borrow.
+    static LIVE_ROUTE_MRU: std::cell::Cell<(std::any::TypeId, usize)> =
+        const { std::cell::Cell::new((std::any::TypeId::of::<()>(), usize::MAX)) };
     /// Each question type's family, as its walk position, once a walk found it. It holds because
     /// one family answers each question type: a second family for a type would never be asked.
-    static LIVE_ROUTES: std::cell::RefCell<std::collections::HashMap<std::any::TypeId, usize>> =
-        std::cell::RefCell::new(std::collections::HashMap::new());
+    static LIVE_ROUTES: std::cell::RefCell<
+        bevy::platform::collections::HashMap<std::any::TypeId, usize>,
+    > = std::cell::RefCell::new(bevy::platform::collections::HashMap::new());
 }
 
 /// [`super::disjoint::disjoint_set!`] of live families, with the walk that hands a question to
@@ -56,7 +61,12 @@ macro_rules! live_reads {
             /// Hand `ask` to the family that took its type before, else walk them; whether one took it.
             pub(crate) fn answer(&mut self, ask: &mut LiveAsk<'_>) -> bool {
                 let question = ask.question();
+                let (mru_ty, mru_at) = LIVE_ROUTE_MRU.with(|c| c.get());
+                if mru_ty == question && mru_at != usize::MAX {
+                    return self.answer_at(mru_at, ask);
+                }
                 if let Some(at) = LIVE_ROUTES.with(|r| r.borrow().get(&question).copied()) {
+                    LIVE_ROUTE_MRU.with(|c| c.set((question, at)));
                     return self.answer_at(at, ask);
                 }
                 let mut at = 0;
@@ -65,6 +75,7 @@ macro_rules! live_reads {
                     {
                         if LiveFamily::answer(&mut self.$field(), ask) {
                             LIVE_ROUTES.with(|r| r.borrow_mut().insert(question, at));
+                            LIVE_ROUTE_MRU.with(|c| c.set((question, at)));
                             return true;
                         }
                         at += 1;

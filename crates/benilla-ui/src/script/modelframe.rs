@@ -787,13 +787,12 @@ impl crate::script::UiScript {
     /// The scene state of the model pane named `name`, for the host that draws it, which knows the
     /// pane by its stock name (`CharacterModelFrame`).
     pub fn model_pane(&self, name: &str) -> Option<ModelState> {
-        self.model_ref()
-            .arena
-            .iter_frames()
-            .find_map(|(_, f)| match (&f.name, &f.kind_state) {
-                (Some(n), KindState::Model(m)) if n == name => Some(m.clone()),
-                _ => None,
-            })
+        let model = self.model_ref();
+        let f = model.arena.lookup(name).and_then(|h| model.arena.frame(h))?;
+        match &f.kind_state {
+            KindState::Model(m) => Some(m.clone()),
+            _ => None,
+        }
     }
 
     /// A named pane's yaw in radians, 0.0 before the pane exists; the stock `Model_OnLoad` sets

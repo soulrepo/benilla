@@ -17,9 +17,28 @@ use crate::widget::{FrameHandle, KindState, ScrollFrameState};
 /// Registry key of the ScrollFrame method table.
 pub(super) const REG_SCROLLFRAME_METHODS: &str = "__benilla_scrollframe_methods";
 
-/// Run `f` over a frame's ScrollFrame state; errors when `this` is not a live ScrollFrame, which a
-/// script reaches only by applying a method taken off the table to another frame.
-fn with_scroll<T>(
+/// Run `f` over a frame's ScrollFrame state under a read borrow, leaving paint dirty tracking
+/// untouched.
+fn with_scroll_ref<T>(
+    lua: &Lua,
+    this: &Table,
+    f: impl FnOnce(&ScrollFrameState) -> T,
+) -> mlua::Result<T> {
+    let h = frame_handle_of(lua, this)?;
+    let model = lua.app_data_ref::<Model>().expect("model app_data");
+    let frame = model
+        .arena
+        .frame(h)
+        .ok_or_else(|| mlua::Error::runtime("stale frame handle"))?;
+    match &frame.kind_state {
+        KindState::Scroll(s) => Ok(f(s)),
+        _ => Err(mlua::Error::runtime(crate::script::object::ERR_WRONG_TYPE)),
+    }
+}
+
+/// Run `f` over a frame's ScrollFrame state for non-paint book-keeping (e.g. `range_dirty`,
+/// `seen_size`, or guarded offset writes).
+fn with_scroll_untracked<T>(
     lua: &Lua,
     this: &Table,
     f: impl FnOnce(&mut ScrollFrameState) -> T,
@@ -28,7 +47,7 @@ fn with_scroll<T>(
     let mut model = lua.app_data_mut::<Model>().expect("model app_data");
     let frame = model
         .arena
-        .frame_mut(h)
+        .frame_mut_untracked(h)
         .ok_or_else(|| mlua::Error::runtime("stale frame handle"))?;
     match &mut frame.kind_state {
         KindState::Scroll(s) => Ok(f(s)),
@@ -137,12 +156,12 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
             let Some(Value::Table(this)) = it.next() else {
                 return Err(mlua::Error::runtime(super::object::ERR_NON_TABLE));
             };
-            with_scroll(lua, &this, |_| ())?;
+            with_scroll_ref(lua, &this, |_| ())?;
             let who = binding_abi::name_of(lua, &this);
             let new_child =
                 super::object::frame_arg(lua, &who, &SET_SCROLL_CHILD_LINES, it.next())?;
             // Every call marks the range (`0x786d16`), the same child again included.
-            with_scroll(lua, &this, |s| s.range_dirty = true)?;
+            with_scroll_untracked(lua, &this, |s| s.range_dirty = true)?;
             {
                 let h = frame_handle_of(lua, &this)?;
                 let mut model = lua.app_data_mut::<Model>().expect("model app_data");
@@ -157,7 +176,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     m.set(
         "GetScrollChild",
         lua.create_function(|lua, this: Table| {
-            let child = with_scroll(lua, &this, |s| s.child)?;
+            let child = with_scroll_ref(lua, &this, |s| s.child)?;
             let id = {
                 let mut model = lua.app_data_mut::<Model>().expect("model app_data");
                 child
@@ -181,13 +200,13 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     m.set(
         "SetVerticalScroll",
         lua.create_function(|lua, (this, px): (Table, Value)| {
-            with_scroll(lua, &this, |_| ())?;
+            with_scroll_ref(lua, &this, |_| ())?;
             let Some(px) = lua.coerce_number(px)? else {
                 return Err(binding_abi::usage(lua, &this, "SetVerticalScroll(offset)"));
             };
             let px = px as f32;
             let units = script_units(lua);
-            let changed = with_scroll(lua, &this, |s| {
+            let changed = with_scroll_untracked(lua, &this, |s| {
                 let changed = moved(units.store(s.vertical), units.store(px), SIZE_EPS);
                 if changed {
                     s.vertical = px;
@@ -204,19 +223,39 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     )?;
     m.set(
         "GetVerticalScroll",
-        lua.create_function(|lua, this: Table| {
-            let v = with_scroll(lua, &this, |s| s.vertical)?;
-            let units = script_units(lua);
-            Ok(units.load(units.store(v)))
+        lua.create_app_function::<Model, _>("GetVerticalScroll", |model, vm, nargs| {
+            let h = super::object::raw_frame_handle(model, vm, nargs)?;
+            let frame = model
+                .arena
+                .frame(h)
+                .ok_or_else(|| mlua::Error::runtime("stale frame handle"))?;
+            let KindState::Scroll(s) = &frame.kind_state else {
+                return Err(mlua::Error::runtime(crate::script::object::ERR_WRONG_TYPE));
+            };
+            let units = model.layout_units();
+            vm.push(mlua::benilla_lua::Value::Num(
+                units.load(units.store(s.vertical)),
+            ));
+            Ok(1)
         })?,
     )?;
     // The stored range (`0x7917d0` reads `[+0x320]` at `0x791873`) through the getter steps,
     // stale while the frame is hidden or its range unmarked.
     m.set(
         "GetVerticalScrollRange",
-        lua.create_function(|lua, this: Table| {
-            let range = with_scroll(lua, &this, |s| s.range[1])?;
-            Ok(script_units(lua).load(range))
+        lua.create_app_function::<Model, _>("GetVerticalScrollRange", |model, vm, nargs| {
+            let h = super::object::raw_frame_handle(model, vm, nargs)?;
+            let frame = model
+                .arena
+                .frame(h)
+                .ok_or_else(|| mlua::Error::runtime("stale frame handle"))?;
+            let KindState::Scroll(s) = &frame.kind_state else {
+                return Err(mlua::Error::runtime(crate::script::object::ERR_WRONG_TYPE));
+            };
+            vm.push(mlua::benilla_lua::Value::Num(
+                model.layout_units().load(s.range[1]),
+            ));
+            Ok(1)
         })?,
     )?;
 
@@ -228,7 +267,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     m.set(
         "SetHorizontalScroll",
         lua.create_function(|lua, (this, px): (Table, Value)| {
-            with_scroll(lua, &this, |_| ())?;
+            with_scroll_ref(lua, &this, |_| ())?;
             let Some(px) = lua.coerce_number(px)? else {
                 return Err(binding_abi::usage(
                     lua,
@@ -238,7 +277,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
             };
             let px = px as f32;
             let units = script_units(lua);
-            let changed = with_scroll(lua, &this, |s| {
+            let changed = with_scroll_untracked(lua, &this, |s| {
                 let changed = moved(units.store(s.horizontal), units.store(px), SIZE_EPS);
                 if changed {
                     s.horizontal = px;
@@ -259,24 +298,46 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     )?;
     m.set(
         "GetHorizontalScroll",
-        lua.create_function(|lua, this: Table| {
-            let v = with_scroll(lua, &this, |s| s.horizontal)?;
-            let units = script_units(lua);
-            Ok(units.load(units.store(v)))
+        lua.create_app_function::<Model, _>("GetHorizontalScroll", |model, vm, nargs| {
+            let h = super::object::raw_frame_handle(model, vm, nargs)?;
+            let frame = model
+                .arena
+                .frame(h)
+                .ok_or_else(|| mlua::Error::runtime("stale frame handle"))?;
+            let KindState::Scroll(s) = &frame.kind_state else {
+                return Err(mlua::Error::runtime(crate::script::object::ERR_WRONG_TYPE));
+            };
+            let units = model.layout_units();
+            vm.push(mlua::benilla_lua::Value::Num(
+                units.load(units.store(s.horizontal)),
+            ));
+            Ok(1)
         })?,
     )?;
     m.set(
         "GetHorizontalScrollRange",
-        lua.create_function(|lua, this: Table| {
-            let range = with_scroll(lua, &this, |s| s.range[0])?;
-            Ok(script_units(lua).load(range))
+        lua.create_app_function::<Model, _>("GetHorizontalScrollRange", |model, vm, nargs| {
+            let h = super::object::raw_frame_handle(model, vm, nargs)?;
+            let frame = model
+                .arena
+                .frame(h)
+                .ok_or_else(|| mlua::Error::runtime("stale frame handle"))?;
+            let KindState::Scroll(s) = &frame.kind_state else {
+                return Err(mlua::Error::runtime(crate::script::object::ERR_WRONG_TYPE));
+            };
+            vm.push(mlua::benilla_lua::Value::Num(
+                model.layout_units().load(s.range[0]),
+            ));
+            Ok(1)
         })?,
     )?;
     // UpdateScrollChildRect() (`0x7918b0`) marks the range and does nothing else (`0x791943`):
     // the frame's next update while shown recomputes it.
     m.set(
         "UpdateScrollChildRect",
-        lua.create_function(|lua, this: Table| with_scroll(lua, &this, |s| s.range_dirty = true))?,
+        lua.create_function(|lua, this: Table| {
+            with_scroll_untracked(lua, &this, |s| s.range_dirty = true)
+        })?,
     )?;
 
     lua.set_named_registry_value(REG_SCROLLFRAME_METHODS, m)?;
@@ -374,9 +435,10 @@ pub(super) fn update(lua: &Lua, h: FrameHandle) {
     }
 }
 
-/// Frame `h`'s ScrollFrame state, if it is a live ScrollFrame.
+/// Frame `h`'s ScrollFrame state, if it is a live ScrollFrame. Untracked: `update` only touches
+/// non-paint book-keeping (`seen_size`, `range`, `range_dirty`).
 fn scroll_state(model: &mut Model, h: FrameHandle) -> Option<&mut ScrollFrameState> {
-    match model.arena.frame_mut(h).map(|f| &mut f.kind_state) {
+    match model.arena.frame_mut_untracked(h).map(|f| &mut f.kind_state) {
         Some(KindState::Scroll(s)) => Some(s),
         _ => None,
     }
@@ -400,7 +462,7 @@ fn see_size(s: &mut ScrollFrameState, rect: Option<crate::layout::Rect>, eps: f6
 /// offsets, y up, with the invalidate flag (`0x787136`). A real write on the child: its own
 /// points are gone, and it keeps the new one when the frame lets it go.
 fn reanchor_child(lua: &Lua, this: &Table) -> mlua::Result<()> {
-    let (child, x, y) = with_scroll(lua, this, |s| (s.child, s.horizontal, s.vertical))?;
+    let (child, x, y) = with_scroll_ref(lua, this, |s| (s.child, s.horizontal, s.vertical))?;
     let Some(child) = child else {
         return Ok(());
     };

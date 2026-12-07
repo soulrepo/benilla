@@ -294,7 +294,7 @@ fn spell_store(
     model: &mut Model,
     alt_caster: bool,
 ) -> (
-    &mut std::collections::HashMap<u32, SpellTooltipView>,
+    &mut crate::fast_map::FastHashMap<u32, SpellTooltipView>,
     &mut std::collections::HashSet<u32>,
 ) {
     if alt_caster {

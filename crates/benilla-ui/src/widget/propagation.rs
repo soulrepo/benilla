@@ -31,15 +31,22 @@ impl WidgetArena {
     /// its show hook builds one while the frame is not yet visible (`0x505d03`, `0x505d3c`,
     /// `0x505d56`), then chains to the base step (`0x505d44`).
     pub fn show_mark(&mut self, h: FrameHandle) {
-        let Some(f) = self.frame_mut(h) else {
+        let Some(f) = self.frame_mut_untracked(h) else {
             return;
         };
+        let paint_effect = Self::has_paint_effect(f);
         if let KindState::Model(m) = &mut f.kind_state {
             if let Some(c) = &mut m.character {
                 c.request_build();
             }
         }
         f.effective_visible = true;
+        if paint_effect {
+            self.mark_paint_dirty(h);
+            self.bump_paint_order();
+        }
+        self.bump_draw_order();
+        self.bump_pick_order();
         self.resequence_to_tail(h);
         // The show registers each region in list order (`0x76ae8a`-`0x76aeac` → `0x77fcb0`), which
         // takes only the shown ones. Every attached region is re-stamped here, hidden ones too: a
@@ -57,12 +64,19 @@ impl WidgetArena {
     /// not consulted. Whether it transitioned. A character pane releases what `+0x318` holds
     /// ([`super::ModelState::release_on_hide`]) and keeps the subject it was built from.
     pub fn hide_step(&mut self, h: FrameHandle) -> bool {
-        match self.frame_mut(h) {
+        match self.frame_mut_untracked(h) {
             Some(f) if f.effective_visible => {
+                let paint_effect = Self::has_paint_effect(f);
                 f.effective_visible = false;
                 if let KindState::Model(m) = &mut f.kind_state {
                     m.release_on_hide();
                 }
+                if paint_effect {
+                    self.mark_paint_dirty(h);
+                    self.bump_paint_order();
+                }
+                self.bump_draw_order();
+                self.bump_pick_order();
                 true
             }
             _ => false,
@@ -123,16 +137,22 @@ impl WidgetArena {
     /// Force `h` and its whole subtree to `strata` (`0x76a470`), moving each visible frame to the
     /// tail of its new bucket.
     pub fn set_frame_strata(&mut self, h: FrameHandle, strata: Strata) {
-        let (visible, children) = match self.frame_mut(h) {
+        let (visible, paint_effect, children) = match self.frame_mut_untracked(h) {
             Some(f) => {
                 if f.strata == strata {
                     return;
                 }
                 f.strata = strata;
-                (f.effective_visible, f.children.clone())
+                (f.effective_visible, Self::has_paint_effect(f), f.children.clone())
             }
             None => return,
         };
+        if visible && paint_effect {
+            self.mark_paint_dirty(h);
+            self.bump_paint_order();
+        }
+        self.bump_draw_order();
+        self.bump_pick_order();
         if visible {
             self.resequence_to_tail(h);
         }
@@ -146,19 +166,31 @@ impl WidgetArena {
     /// Set `h`'s level (`0x76a4f0`); with `propagate`, same-strata children shift by the same
     /// delta. A same-value call returns before relinking (`0x76a509`).
     pub fn set_frame_level(&mut self, h: FrameHandle, level: u16, propagate: bool) {
-        let (delta, strata, children) = match self.frame_mut(h) {
+        let (delta, strata, visible, paint_effect, children) = match self.frame_mut_untracked(h) {
             Some(f) => {
                 if f.level == level {
                     return;
                 }
                 let delta = i32::from(level) - i32::from(f.level);
                 f.level = level;
-                (delta, f.strata, f.children.clone())
+                (
+                    delta,
+                    f.strata,
+                    f.effective_visible,
+                    Self::has_paint_effect(f),
+                    f.children.clone(),
+                )
             }
             None => return,
         };
+        if visible && paint_effect {
+            self.mark_paint_dirty(h);
+            self.bump_paint_order();
+        }
+        self.bump_draw_order();
+        self.bump_pick_order();
         // Only a visible frame relinks (`0x76a541`); a hidden one is in no bucket.
-        if self.frame(h).is_some_and(|f| f.effective_visible) {
+        if visible {
             self.resequence_to_tail(h);
         }
         if !propagate {
@@ -221,7 +253,7 @@ impl WidgetArena {
 
     /// `SetToplevel` (`0x775440`) via the bit-setter `0x76a3c0`: a flag write that raises nothing.
     pub fn set_toplevel(&mut self, h: FrameHandle, toplevel: bool) {
-        if let Some(f) = self.frame_mut(h) {
+        if let Some(f) = self.frame_mut_untracked(h) {
             f.toplevel = toplevel;
         }
     }
@@ -290,10 +322,10 @@ impl WidgetArena {
     /// ancestor's next. A frame whose byte is already `alpha` ends the walk there, its subtree
     /// untouched (`0x76a69a`), at every level.
     pub fn set_alpha(&mut self, h: FrameHandle, alpha: u8) {
-        let Some(f) = self.frame_mut(h) else { return };
-        if f.alpha == alpha {
+        if self.frame(h).is_none_or(|f| f.alpha == alpha) {
             return;
         }
+        let Some(f) = self.frame_mut(h) else { return };
         f.alpha = alpha;
         let children = self.frame(h).expect("just wrote it").children.clone();
         for c in children {
@@ -354,6 +386,8 @@ impl WidgetArena {
         if let Some(np) = new_parent {
             self.frame_mut(np).unwrap().children.push(h);
         }
+        self.bump_draw_order();
+        self.bump_paint_order();
 
         let (pstrata, plevel) = match new_parent {
             Some(np) => {
@@ -387,6 +421,10 @@ impl WidgetArena {
             return None;
         };
         let old = std::mem::replace(&mut s.child, child);
+        if old != child {
+            self.bump_draw_order();
+            self.bump_paint_order();
+        }
         if let Some(old) = old {
             self.set_scroll_flags(old, false, Some(false));
         }
@@ -414,6 +452,8 @@ impl WidgetArena {
                 stack.extend_from_slice(&cf.children);
             }
         }
+        self.bump_draw_order();
+        self.bump_paint_order();
     }
 
     /// `SetParent` whole, for a caller with no handler to fire: the frames that lost visibility,
@@ -466,6 +506,8 @@ impl WidgetArena {
             if let Some(r) = self.region_mut(rh) {
                 r.detached = true;
             }
+            self.bump_draw_order();
+            self.bump_paint_order();
             return true;
         };
         if let Some(of) = self.frame_mut(old_owner) {
@@ -481,6 +523,8 @@ impl WidgetArena {
             .expect("live new owner")
             .regions
             .push(rh);
+        self.bump_draw_order();
+        self.bump_paint_order();
         true
     }
 
@@ -490,8 +534,10 @@ impl WidgetArena {
     /// the mouse list now (`0x764aa0`), behind the equal levels there (`0x764b2d`).
     pub fn set_mouse_enabled(&mut self, h: FrameHandle, enabled: bool) {
         let stamp = self.next_kb_stamp;
+        let mut changed = false;
         let mut joined = false;
-        if let Some(f) = self.frame_mut(h) {
+        if let Some(f) = self.frame_mut_untracked(h) {
+            changed = f.mouse_enabled != enabled;
             joined = enabled && !f.mouse_enabled && f.effective_visible;
             f.mouse_enabled = enabled;
             if joined {
@@ -499,6 +545,9 @@ impl WidgetArena {
             }
         }
         self.next_kb_stamp += u64::from(joined);
+        if changed {
+            self.bump_pick_order();
+        }
     }
 
     /// `EnableKeyboard` (`0x776ec0`): the char and key bits the key walks filter on, both.
@@ -513,7 +562,7 @@ impl WidgetArena {
     pub fn set_char_enabled(&mut self, h: FrameHandle, enabled: bool) {
         let stamp = self.next_kb_stamp;
         let mut joined = false;
-        if let Some(f) = self.frame_mut(h) {
+        if let Some(f) = self.frame_mut_untracked(h) {
             joined = enabled && !f.char_enabled && f.effective_visible;
             f.char_enabled = enabled;
             if joined {
@@ -528,7 +577,7 @@ impl WidgetArena {
     pub fn set_key_enabled(&mut self, h: FrameHandle, enabled: bool) {
         let stamp = self.next_kb_stamp;
         let mut joined = false;
-        if let Some(f) = self.frame_mut(h) {
+        if let Some(f) = self.frame_mut_untracked(h) {
             joined = enabled && !f.key_enabled && f.effective_visible;
             f.key_enabled = enabled;
             if joined {
@@ -549,7 +598,7 @@ impl WidgetArena {
     pub fn set_mouse_wheel_enabled(&mut self, h: FrameHandle, enabled: bool) {
         let stamp = self.next_kb_stamp;
         let mut joined = false;
-        if let Some(f) = self.frame_mut(h) {
+        if let Some(f) = self.frame_mut_untracked(h) {
             joined = enabled && !f.mouse_wheel_enabled && f.effective_visible;
             f.mouse_wheel_enabled = enabled;
             if joined {
@@ -569,7 +618,7 @@ impl WidgetArena {
 
     /// `SetClampedToScreen` (`0x776c00`).
     pub fn set_clamped_to_screen(&mut self, h: FrameHandle, clamp: bool) {
-        if let Some(f) = self.frame_mut(h) {
+        if let Some(f) = self.frame_mut_untracked(h) {
             f.clamped_to_screen = clamp;
         }
     }
@@ -581,8 +630,11 @@ impl WidgetArena {
 
     /// `SetHitRectInsets`, `[left, right, top, bottom]`.
     pub fn set_hit_rect_insets(&mut self, h: FrameHandle, insets: [crate::layout::Len; 4]) {
-        if let Some(f) = self.frame_mut(h) {
-            f.hit_rect_insets = insets;
+        if let Some(f) = self.frame_mut_untracked(h) {
+            if f.hit_rect_insets != insets {
+                f.hit_rect_insets = insets;
+                self.pick_order_mutations = self.pick_order_mutations.wrapping_add(1);
+            }
         }
     }
 

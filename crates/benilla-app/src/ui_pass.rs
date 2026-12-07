@@ -523,6 +523,15 @@ fn clip_quad(
     Some((clipped, new_uv, new_colors))
 }
 
+/// Incremental colour tracking on [`Run`]: uniform-colour runs (almost all UI batches) never
+/// populate or scan `Run::colors` unless a second distinct colour appears or a mesh is rewritten.
+#[derive(Clone, Copy, PartialEq)]
+enum RunColors {
+    Empty,
+    Uniform([f32; 4]),
+    Mixed,
+}
+
 /// One run: contiguous quads, in `z_key` order, sharing a texture and every material flag.
 struct Run {
     texture: Handle<Image>,
@@ -537,6 +546,7 @@ struct Run {
     positions: Vec<[f32; 3]>,
     uvs: Vec<[f32; 2]>,
     colors: Vec<[f32; 4]>,
+    color_mode: RunColors,
     indices: Vec<u32>,
 }
 
@@ -556,8 +566,32 @@ impl Run {
             positions: Vec::new(),
             uvs: Vec::new(),
             colors: Vec::new(),
+            color_mode: RunColors::Empty,
             indices: Vec::new(),
         }
+    }
+
+    /// Re-initialize a pooled run for `q` without releasing its vertex/index buffer allocations
+    /// and without re-cloning unchanged texture or mask handles.
+    fn reset_for(&mut self, q: &UiQuad, white: &Handle<Image>, tex_id: AssetId<Image>) {
+        if self.texture.id() != tex_id {
+            self.texture = q.texture.clone().unwrap_or_else(|| white.clone());
+        }
+        self.blend = q.blend;
+        self.circular = q.circular;
+        self.desaturated = q.desaturated;
+        self.premultiplied = q.premultiplied;
+        self.gamma_texel = q.gamma_texel;
+        self.alpha_test = q.alpha_test;
+        if self.mask != q.mask {
+            self.mask = q.mask.clone();
+        }
+        self.uv_clamp = q.uv_clamp;
+        self.positions.clear();
+        self.uvs.clear();
+        self.colors.clear();
+        self.color_mode = RunColors::Empty;
+        self.indices.clear();
     }
 
     /// Append one clipped quad as two triangles in the TL, TR, BR, BL winding; append order is
@@ -598,11 +632,30 @@ impl Run {
         to_world: impl Fn(Vec2) -> Vec2,
     ) {
         let base = self.positions.len() as u32;
-        for ((p, t), color) in corners.into_iter().zip(colors) {
+        for (p, t) in corners {
             let w = to_world(p);
             self.positions.push([w.x, w.y, 0.0]);
             self.uvs.push([t.x, t.y]);
-            self.colors.push(color);
+        }
+        let quad_uniform =
+            colors[0] == colors[1] && colors[0] == colors[2] && colors[0] == colors[3];
+        match self.color_mode {
+            RunColors::Empty if quad_uniform => {
+                self.color_mode = RunColors::Uniform(colors[0]);
+            }
+            RunColors::Uniform(c) if quad_uniform && c == colors[0] => {}
+            RunColors::Uniform(c) => {
+                self.colors.resize(base as usize, c);
+                self.colors.extend_from_slice(&colors);
+                self.color_mode = RunColors::Mixed;
+            }
+            RunColors::Empty => {
+                self.colors.extend_from_slice(&colors);
+                self.color_mode = RunColors::Mixed;
+            }
+            RunColors::Mixed => {
+                self.colors.extend_from_slice(&colors);
+            }
         }
         self.indices
             .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
@@ -651,10 +704,10 @@ fn count_material_events(
     }
 }
 
-/// The rebuild's state across frames, so a rebuild pays only for what changed: batch entities and
-/// meshes pooled by run index and rewritten in place, materials cached by their identity key.
+/// One lane's pooled batch state (`base` or `overlay`), so an overlay-only update leaves the
+/// ~4,000-quad base lane completely untouched when no overlay straddles a base run's z-interval.
 #[derive(Default)]
-struct BatchPools {
+struct BatchPool {
     entities: Vec<Entity>,
     meshes: Vec<Handle<Mesh>>,
     /// Each slot's last-written mesh (base positions): an unchanged run is not rewritten.
@@ -663,67 +716,377 @@ struct BatchPools {
     /// minimap tiles) costs no `Assets<Mesh>` write, whose `AssetChanged` probe sweeps every
     /// `Mesh3d` in the scene.
     offsets: Vec<Vec2>,
-    materials: std::collections::HashMap<MatKey, Handle<UiQuadMaterial>>,
+    /// Each slot's last-written `Transform.translation.z` bits, decoupled from mesh identity so a
+    /// depth shift moves `Transform` without rewriting vertex buffers.
+    z_bits: Vec<u32>,
     /// Per slot: the material the batch entity carries.
     bound: Vec<Option<AssetId<UiQuadMaterial>>>,
     /// Per slot: the batch entity's [`MeshTag`], the run's one colour ([`tint_tag`]).
     tags: Vec<Option<u32>>,
+    /// Reusable run buffers across rebuilds so steady-state dirty frames avoid thousands of Vec
+    /// allocations for runs that hit the pan/skip gate.
+    run_scratch: Vec<Run>,
 }
 
-/// One pooled slot's full identity: the mesh bytes and what the entity was last written with
-/// (material key, z). Compared in full, never hashed: a collision would draw a stale batch.
+impl BatchPool {
+    fn retire(&mut self, commands: &mut Commands) {
+        for entity in self.entities.drain(..) {
+            commands.entity(entity).despawn();
+        }
+        // The skip and pan gates forget with them: a retired slot's entity is gone, so unchanged
+        // content must not skip the respawn when the UI returns.
+        self.stored.clear();
+        self.offsets.clear();
+        self.z_bits.clear();
+        self.bound.clear();
+        self.tags.clear();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn commit_runs(
+        &mut self,
+        run_len: usize,
+        z_of: impl Fn(usize) -> f32,
+        scale: f32,
+        stretch: f32,
+        commands: &mut Commands,
+        meshes: &mut Assets<Mesh>,
+        materials: &mut Assets<UiQuadMaterial>,
+        pool_materials: &mut bevy::platform::collections::HashMap<MatKey, Handle<UiQuadMaterial>>,
+    ) -> (usize, usize) {
+        let mut used = 0usize;
+        let mut n_rewrites = 0usize;
+        for (i, run) in self.run_scratch[..run_len].iter_mut().enumerate() {
+            if run.indices.is_empty() {
+                continue;
+            }
+            let z = z_of(i);
+            let z_bits = z.to_bits();
+            let (mask_rect, mask_id) = match &run.mask {
+                // The mask is tested in the target's device px, where the stretch has landed.
+                Some(m) => (
+                    Vec4::new(
+                        m.rect.min.x * scale * stretch,
+                        m.rect.min.y * scale,
+                        m.rect.max.x * scale * stretch,
+                        m.rect.max.y * scale,
+                    ),
+                    Some(m.texture.id()),
+                ),
+                None => (Vec4::new(0.0, 0.0, -1.0, -1.0), None),
+            };
+            let mask_rgb = run.mask.as_ref().is_some_and(|m| m.modulate_rgb);
+            if *UI_PROBE && run.mask.is_some() {
+                info!(
+                    "ui probe: masked run {i}: mask_rect={mask_rect:?} scale={scale} tex={:?}",
+                    mask_id
+                );
+            }
+            let alpha_ref = run.alpha_test.unwrap_or(0.0);
+            let uv_clamp = run.uv_clamp.map_or(UV_CLAMP_OFF, Vec4::from_array);
+            let key: MatKey = (
+                run.texture.id(),
+                run.blend,
+                run.circular,
+                run.desaturated,
+                run.premultiplied,
+                run.gamma_texel,
+                alpha_ref.to_bits(),
+                mask_id,
+                mask_rect.to_array().map(f32::to_bits),
+                uv_clamp.to_array().map(f32::to_bits),
+                mask_rgb,
+            );
+            // The per-slot skip gate: a rebuild covers the whole stream, but a slot whose run
+            // matches its pooled mesh in full is not rewritten. A one-colour run stores white
+            // vertices and puts the colour on the batch's tag ([`tint_tag`]), so a pulse or a fade
+            // skips too.
+            let one_colour = match run.color_mode {
+                RunColors::Uniform(c) => Some(c),
+                RunColors::Empty | RunColors::Mixed => None,
+            };
+            let is_one_colour = one_colour.is_some();
+            let tag = tint_tag(one_colour.unwrap_or([1.0; 4]));
+            while self.bound.len() <= used {
+                self.bound.push(None);
+                self.tags.push(None);
+            }
+            let mat_id = if let Some(handle) = pool_materials.get(&key) {
+                handle.id()
+            } else {
+                let handle = materials.add(UiQuadMaterial {
+                    blend: run.blend as u32,
+                    texture: Some(run.texture.clone()),
+                    circular: u32::from(run.circular),
+                    desaturate: u32::from(run.desaturated),
+                    premultiplied: u32::from(run.premultiplied),
+                    alpha_ref,
+                    gamma_texel: u32::from(run.gamma_texel),
+                    mask_rect,
+                    mask: run.mask.as_ref().map(|m| m.texture.clone()),
+                    mask_rgb: u32::from(mask_rgb),
+                    uv_clamp,
+                });
+                let id = handle.id();
+                pool_materials.insert(key, handle);
+                id
+            };
+            // The pan gate: a run matching its slot's base geometry up to one XY delta moves on
+            // the entity's `Transform`, with no mesh write; the unchanged case, `Some(ZERO)`,
+            // writes it only to undo an earlier pan or update `z`. A changed material or tag is
+            // one component write.
+            let pan = self
+                .stored
+                .get(used)
+                .and_then(|prev| prev.translation_from(run, is_one_colour));
+            if let Some(d) = pan {
+                if let Some(&entity) = self.entities.get(used) {
+                    if self.bound[used] != Some(mat_id) {
+                        self.bound[used] = Some(mat_id);
+                        commands
+                            .entity(entity)
+                            .insert(MeshMaterial2d(pool_materials[&key].clone()));
+                    }
+                    if self.tags[used] != Some(tag) {
+                        self.tags[used] = Some(tag);
+                        commands.entity(entity).insert(MeshTag(tag));
+                    }
+                    if self.offsets[used] != d || self.z_bits[used] != z_bits {
+                        self.offsets[used] = d;
+                        self.z_bits[used] = z_bits;
+                        commands
+                            .entity(entity)
+                            .insert(Transform::from_xyz(d.x, d.y, z));
+                    }
+                }
+                used += 1;
+                continue;
+            }
+            if is_one_colour {
+                run.colors.clear();
+                run.colors.resize(run.positions.len(), [1.0; 4]);
+            }
+            n_rewrites += 1;
+            // `WOW_UI_DIFF=1`, at most 3 lines a second: the check that sent this slot to a rewrite.
+            if *UI_DIFF {
+                use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+                static SHOWN: AtomicU32 = AtomicU32::new(0);
+                static LAST_SEC: AtomicU64 = AtomicU64::new(0);
+                static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+                let sec = START
+                    .get_or_init(std::time::Instant::now)
+                    .elapsed()
+                    .as_secs();
+                if LAST_SEC.swap(sec, Ordering::Relaxed) != sec {
+                    SHOWN.store(0, Ordering::Relaxed);
+                }
+                if SHOWN.fetch_add(1, Ordering::Relaxed) < 3 {
+                    let why = self
+                        .stored
+                        .get(used)
+                        .map_or("no-prev", |p| p.translation_miss_reason(run, is_one_colour));
+                    eprintln!(
+                        "[ui-pan] slot {used} rewrite: {why} (quads={}, key.tex={:?})",
+                        run.positions.len() / 4,
+                        key.0
+                    );
+                }
+            }
+            // Main world too, not render world only: the pool rewrites this asset in place.
+            let mut mesh = Mesh::new(
+                PrimitiveTopology::TriangleList,
+                RenderAssetUsages::default(),
+            );
+            mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, run.positions.clone());
+            mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, run.uvs.clone());
+            mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, run.colors.clone());
+            mesh.insert_indices(Indices::U32(run.indices.clone()));
+            if self.stored.len() > used {
+                self.stored[used].copy_from_run(run, is_one_colour);
+            } else {
+                self.stored.push(StoredRun {
+                    positions: run.positions.clone(),
+                    uvs: run.uvs.clone(),
+                    colors: if is_one_colour {
+                        Vec::new()
+                    } else {
+                        run.colors.clone()
+                    },
+                    one_colour: is_one_colour,
+                });
+            }
+            // A rebaked mesh holds absolute positions, so its pan resets (the entity gets `(0, 0, z)`).
+            let transform_changed = if self.offsets.len() > used {
+                let changed = self.offsets[used] != Vec2::ZERO || self.z_bits[used] != z_bits;
+                self.offsets[used] = Vec2::ZERO;
+                self.z_bits[used] = z_bits;
+                changed
+            } else {
+                self.offsets.push(Vec2::ZERO);
+                self.z_bits.push(z_bits);
+                true
+            };
+            let mesh_handle = match self.meshes.get(used) {
+                Some(handle) => {
+                    // `WOW_FREEZE_UI_MESH=1` freezes the UI at its first build, pricing the hash
+                    // probe one modified mesh arms over every `Mesh3d` row (bevy 0.18's `AssetChanged`).
+                    if !ui_mesh_frozen() {
+                        let _ = meshes.insert(handle.id(), mesh);
+                    }
+                    handle.clone()
+                }
+                None => {
+                    let handle = meshes.add(mesh);
+                    self.meshes.push(handle.clone());
+                    handle
+                }
+            };
+            match self.entities.get(used) {
+                Some(&entity) => {
+                    if self.bound[used] != Some(mat_id) {
+                        self.bound[used] = Some(mat_id);
+                        commands
+                            .entity(entity)
+                            .insert(MeshMaterial2d(pool_materials[&key].clone()));
+                    }
+                    if self.tags[used] != Some(tag) {
+                        self.tags[used] = Some(tag);
+                        commands.entity(entity).insert(MeshTag(tag));
+                    }
+                    if transform_changed {
+                        commands
+                            .entity(entity)
+                            .insert(Transform::from_xyz(0.0, 0.0, z));
+                    }
+                }
+                None => {
+                    self.bound[used] = Some(mat_id);
+                    self.tags[used] = Some(tag);
+                    let entity = commands
+                        .spawn((
+                            UiQuadBatch,
+                            Mesh2d(mesh_handle),
+                            MeshMaterial2d(pool_materials[&key].clone()),
+                            MeshTag(tag),
+                            Transform::from_xyz(0.0, 0.0, z),
+                            ui_render_layers(),
+                        ))
+                        .id();
+                    self.entities.push(entity);
+                }
+            }
+            used += 1;
+        }
+        // Release texture/mask strong handles held by unused scratch runs past this frame's count.
+        for run in &mut self.run_scratch[run_len..] {
+            run.texture = Handle::default();
+            run.mask = None;
+        }
+        // Entities past this frame's run count despawn; their meshes drop with the truncation.
+        for entity in self.entities.drain(used..) {
+            commands.entity(entity).despawn();
+        }
+        self.meshes.truncate(used);
+        self.stored.truncate(used);
+        self.offsets.truncate(used);
+        self.z_bits.truncate(used);
+        self.bound.truncate(used);
+        self.tags.truncate(used);
+        (used, n_rewrites)
+    }
+}
+
+/// The rebuild's state across frames, so a rebuild pays only for what changed: batch entities and
+/// meshes pooled by run index and rewritten in place, materials cached by their identity key, and
+/// base/overlay lanes decoupled so overlay-only updates skip the base lane entirely.
+#[derive(Default)]
+struct BatchPools {
+    base: BatchPool,
+    overlay: BatchPool,
+    materials: bevy::platform::collections::HashMap<MatKey, Handle<UiQuadMaterial>>,
+    /// Per base run in split mode: inclusive `(z_min, z_max)` of the base quads in that run.
+    base_z_ranges: Vec<(u128, u128)>,
+    /// Whether `q.quads` was non-decreasing by `z_key` on the last base rebuild.
+    base_sorted: bool,
+    /// True when `base` currently holds split-mode batches matching `q.quads` and `last_window`.
+    base_valid: bool,
+    /// Fixed z step between adjacent base runs in split mode.
+    base_z_step: f32,
+    /// Last window/projection bits `(w, h, scale, stretch)` baked into `base`.
+    last_window: Option<[u32; 4]>,
+    /// Reusable sort scratch for the small `overlays` slice.
+    overlay_order: Vec<usize>,
+    /// Per overlay run in split mode: which inter-base slot `0..=base_z_ranges.len()` it sits in.
+    overlay_run_slots: Vec<usize>,
+    /// Per overlay run in split mode: assigned mesh `z` strictly between adjacent base runs.
+    overlay_run_z: Vec<f32>,
+    /// Reusable sort scratch `(z_key, tagged_index)` when `quads` itself is unsorted or straddled.
+    merge_order: Vec<(u128, u32)>,
+}
+
+/// One pooled slot's vertex/index mesh bytes. Compared in full, never hashed: a collision would
+/// draw a stale batch. Material identity and `z` live on `MeshMaterial2d` and `Transform` rather
+/// than inside the mesh asset, so they are tracked separately on [`BatchPools`].
 #[derive(PartialEq)]
 struct StoredRun {
     positions: Vec<[f32; 3]>,
     uvs: Vec<[f32; 2]>,
     colors: Vec<[f32; 4]>,
-    indices: Vec<u32>,
-    z_bits: u32,
-    key: MatKey,
+    /// True when the stored mesh holds uniform `[1.0; 4]` vertex colours (the tint lives on
+    /// `MeshTag`), letting steady one-colour runs skip colour-buffer fill and slice comparison.
+    one_colour: bool,
 }
 
 impl StoredRun {
     /// Why [`Self::translation_from`] missed, for `WOW_UI_DIFF=1`. That gate is `Some(d)` when
     /// every vertex moved by one XY delta and all else is bit-equal (`Some(ZERO)`: unchanged); its
     /// exact float compare can only cost a rewrite, never correctness.
-    fn translation_miss_reason(&self, new: &StoredRun) -> &'static str {
-        if self.key != new.key {
-            "key"
-        } else if self.z_bits != new.z_bits {
-            "z"
-        } else if self.positions.len() != new.positions.len() {
+    fn translation_miss_reason(&self, run: &Run, run_one_colour: bool) -> &'static str {
+        if self.positions.len() != run.positions.len() {
             "len"
-        } else if self.indices != new.indices {
-            "indices"
-        } else if self.uvs != new.uvs {
+        } else if self.uvs != run.uvs {
             "uvs"
-        } else if self.colors != new.colors {
+        } else if self.one_colour != run_one_colour
+            || (!run_one_colour && self.colors != run.colors)
+        {
             "colors"
         } else {
             "delta-nonuniform"
         }
     }
 
-    fn translation_from(&self, new: &StoredRun) -> Option<Vec2> {
-        if self.key != new.key
-            || self.z_bits != new.z_bits
-            || self.positions.len() != new.positions.len()
+    fn translation_from(&self, run: &Run, run_one_colour: bool) -> Option<Vec2> {
+        if self.positions.len() != run.positions.len()
             || self.positions.is_empty()
-            || self.indices != new.indices
-            || self.uvs != new.uvs
-            || self.colors != new.colors
+            || self.one_colour != run_one_colour
+            || self.uvs != run.uvs
+            || (!run_one_colour && self.colors != run.colors)
         {
             return None;
         }
         let d = Vec2::new(
-            new.positions[0][0] - self.positions[0][0],
-            new.positions[0][1] - self.positions[0][1],
+            run.positions[0][0] - self.positions[0][0],
+            run.positions[0][1] - self.positions[0][1],
         );
+        if d == Vec2::ZERO {
+            return (self.positions == run.positions).then_some(Vec2::ZERO);
+        }
         self.positions
             .iter()
-            .zip(&new.positions)
+            .zip(&run.positions)
             .all(|(b, n)| n[0] == b[0] + d.x && n[1] == b[1] + d.y && n[2] == b[2])
             .then_some(d)
+    }
+
+    fn copy_from_run(&mut self, run: &Run, one_colour: bool) {
+        self.positions.clone_from(&run.positions);
+        self.uvs.clone_from(&run.uvs);
+        self.one_colour = one_colour;
+        if one_colour {
+            self.colors.clear();
+        } else {
+            self.colors.clone_from(&run.colors);
+        }
     }
 }
 
@@ -747,13 +1110,11 @@ const UV_CLAMP_OFF: Vec4 = Vec4::new(1.0, 1.0, 0.0, 0.0);
 
 /// Despawn every pooled batch entity; mesh handles and the material cache stay, free to keep.
 fn retire_batches(pools: &mut BatchPools, commands: &mut Commands) {
-    for entity in pools.entities.drain(..) {
-        commands.entity(entity).despawn();
-    }
-    // The skip and pan gates forget with them: a retired slot's entity is gone, so unchanged
-    // content must not skip the respawn when the UI returns.
-    pools.stored.clear();
-    pools.offsets.clear();
+    pools.base.retire(commands);
+    pools.overlay.retire(commands);
+    pools.base_z_ranges.clear();
+    pools.base_valid = false;
+    pools.last_window = None;
 }
 
 /// The two asset stores [`rebuild_ui_mesh`] writes and the image-removal stream its material
@@ -850,6 +1211,7 @@ fn rebuild_ui_mesh(
             .map_or(0, |t| t.elapsed().as_micros())
     };
     let (meshes, materials) = (&mut stores.0, &mut stores.1);
+    let pools = &mut *pools;
     let q = quads.as_mut();
     if !q.dirty && q.overlays == q.last_overlays {
         return;
@@ -886,18 +1248,19 @@ fn rebuild_ui_mesh(
             }
         }
     }
+    let base_dirty = q.dirty;
     q.dirty = false;
     q.last_overlays.clone_from(&q.overlays);
 
     let (Ok(window), Some(white)) = (windows.single(), white) else {
         // No window, or the white texture not built yet: nothing to draw, and the flag stays
         // cleared rather than spinning.
-        retire_batches(&mut pools, &mut commands);
+        retire_batches(pools, &mut commands);
         return;
     };
     let lanes_empty = q.quads.is_empty() && q.overlays.is_empty();
     if lanes_empty {
-        retire_batches(&mut pools, &mut commands);
+        retire_batches(pools, &mut commands);
         q.dirty = false;
         q.last_overlays.clone_from(&q.overlays);
         return;
@@ -907,75 +1270,89 @@ fn rebuild_ui_mesh(
     // default `OrthographicProjection`, one unit per logical px, after the stretch across the
     // window a 4:3 interface takes with `widescreen` 0 ([`crate::ui_script::UiScreen`]).
     let stretch = crate::ui_script::UiScreen::of_window(window, widescreen.as_deref()).stretch;
+    let scale = window.scale_factor();
+    let window_key = [
+        window.width().to_bits(),
+        window.height().to_bits(),
+        scale.to_bits(),
+        stretch.to_bits(),
+    ];
     let (half_w, half_h) = (window.width() * 0.5, window.height() * 0.5);
     let to_world = move |p: Vec2| Vec2::new(p.x * stretch - half_w, half_h - p.y);
+    let white_id = white.0.id();
+    let one_tex = one_texture_probe();
 
-    // Stable, so equal keys keep producer order, the base lane before the append lane.
-    let mut sorted: Vec<&UiQuad> = q.quads.iter().chain(q.overlays.iter()).collect();
-    sorted.sort_by_key(|q| q.z_key);
-    let n_sorted = sorted.len();
-    let us_sort = lap();
+    // The material key set is unbounded (a resize moves every mask rect), so reset past a
+    // high-water mark well above a full addon UI's unique texture/flag count; live batches keep
+    // their materials through their own handles, which re-enter on the next miss.
+    if pools.materials.len() > 4096 {
+        pools.materials.clear();
+    }
 
-    // `WOW_UI_PROBE=1`: every quad's screen rect on each rebuild; the last block is current.
-    if *UI_PROBE {
-        {
-            info!(
-                "ui probe: window {}x{} logical",
-                window.width(),
-                window.height()
-            );
-            for q in &sorted {
-                info!(
-                    "ui probe: [{:.0},{:.0} {:.0}x{:.0}] tex={} z={:x}",
-                    q.rect.min.x,
-                    q.rect.min.y,
-                    q.rect.width(),
-                    q.rect.height(),
-                    q.texture.as_ref().map_or_else(
-                        || "-".into(),
-                        |h| {
-                            h.path()
-                                .map_or_else(|| format!("{:?}", h.id()), |p| p.to_string())
-                        }
-                    ),
-                    q.z_key
-                );
-            }
+    let need_base = base_dirty || !pools.base_valid || pools.last_window != Some(window_key);
+    let base_sorted = if need_base {
+        let s = q.quads.windows(2).all(|w| w[0].z_key <= w[1].z_key);
+        pools.base_sorted = s;
+        s
+    } else {
+        pools.base_sorted
+    };
+    let n_sorted = q.quads.len() + q.overlays.len();
+
+    // Sort only the small overlay slice when base is already sorted.
+    if base_sorted && !q.overlays.is_empty() {
+        pools.overlay_order.clear();
+        pools.overlay_order.extend(0..q.overlays.len());
+        if !q.overlays.windows(2).all(|w| w[0].z_key <= w[1].z_key) {
+            pools
+                .overlay_order
+                .sort_by_key(|&i| q.overlays[i].z_key);
         }
     }
 
-    // Split into contiguous runs, clipping each quad on the way in; a quad clipped to nothing is
-    // never pushed and does not break a run.
-    let mut runs: Vec<Run> = Vec::new();
-    for q in sorted {
-        // Explicit corners (the cooldown pie's wedge) are exact: no clip, rotation or reprojection.
+    // Helper to append one clipped quad into a run buffer (breaking runs on material state change
+    // or when `force_new_run` is true). Returns `true` when the quad was not clipped away.
+    let push_into_runs = |run_scratch: &mut Vec<Run>,
+                          run_len: &mut usize,
+                          q: &UiQuad,
+                          force_new_run: bool|
+     -> bool {
         let plain = if q.corners.is_none() {
             match q.clip {
                 Some(clip) => match clip_quad(q.rect, q.uv, q.vertex_colors(), clip) {
                     Some(clipped) => Some(clipped),
-                    None => continue,
+                    None => return false,
                 },
                 None => Some((q.rect, q.uv, q.vertex_colors())),
             }
         } else {
             None
         };
-        let texture = q.texture.clone().unwrap_or_else(|| white.0.clone());
-        let same_run = runs.last().is_some_and(|r| {
-            (r.texture == texture || one_texture_probe())
-                && r.blend == q.blend
-                && r.circular == q.circular
-                && r.desaturated == q.desaturated
-                && r.premultiplied == q.premultiplied
-                && r.gamma_texel == q.gamma_texel
-                && r.alpha_test == q.alpha_test
-                && r.mask == q.mask
-                && r.uv_clamp == q.uv_clamp
-        });
+        let tex_id = q.texture.as_ref().map_or(white_id, Handle::id);
+        let same_run = !force_new_run
+            && *run_len > 0
+            && {
+                let r = &run_scratch[*run_len - 1];
+                (r.texture.id() == tex_id || one_tex)
+                    && r.blend == q.blend
+                    && r.circular == q.circular
+                    && r.desaturated == q.desaturated
+                    && r.premultiplied == q.premultiplied
+                    && r.gamma_texel == q.gamma_texel
+                    && r.alpha_test == q.alpha_test
+                    && r.mask == q.mask
+                    && r.uv_clamp == q.uv_clamp
+            };
         if !same_run {
-            runs.push(Run::new(texture, q));
+            if *run_len < run_scratch.len() {
+                run_scratch[*run_len].reset_for(q, &white.0, tex_id);
+            } else {
+                let texture = q.texture.clone().unwrap_or_else(|| white.0.clone());
+                run_scratch.push(Run::new(texture, q));
+            }
+            *run_len += 1;
         }
-        let run = runs.last_mut().unwrap();
+        let run = &mut run_scratch[*run_len - 1];
         match (q.corners, plain) {
             (Some(c), _) => {
                 let [tl, tr, br, bl] = q.uv.corners;
@@ -995,234 +1372,319 @@ fn rebuild_ui_mesh(
             }
             (None, None) => unreachable!("plain is Some when corners is None"),
         }
+        true
+    };
+
+    // Split-pool fast path: when `q.quads` is sorted, base and overlay lanes commit into disjoint
+    // pools. Base runs break at any overlay `z_key` boundary so no overlay ever straddles a base
+    // run's `[z_min, z_max]`, letting overlay-only frames (minimap pan, combat text, portrait
+    // update) skip the ~4,000-quad base lane completely.
+    if base_sorted && !one_tex && !*UI_PROBE {
+        let us_sort = lap();
+        let mut need_base = need_base;
+        // If base is cached and a new overlay falls inside an existing base run's `[z_min, z_max]`,
+        // re-split base once with the updated overlay boundaries instead of abandoning split mode.
+        if !need_base && !q.overlays.is_empty() {
+            let b_len = pools.base_z_ranges.len();
+            let straddles = pools.overlay_order.iter().any(|&idx| {
+                let oz = q.overlays[idx].z_key;
+                let s = pools.base_z_ranges.partition_point(|&(_, z_max)| z_max <= oz);
+                s < b_len && oz >= pools.base_z_ranges[s].0
+            });
+            if straddles {
+                need_base = true;
+            }
+        }
+        let mut base_run_len = pools.base_z_ranges.len();
+        if need_base {
+            base_run_len = 0;
+            pools.base_z_ranges.clear();
+            let mut oi = 0usize;
+            let o_len = pools.overlay_order.len();
+            for quad in &q.quads {
+                // Break the base run whenever a sorted overlay lies in `[prev_z_max, quad.z_key)`,
+                // matching the merged tie-break `bq.z_key <= oq.z_key`. Advance `oi` past
+                // `quad.z_key` only if `quad` is not clipped away.
+                let mut force_new = false;
+                if let Some(&(_, prev_z_max)) = pools.base_z_ranges.last() {
+                    while oi < o_len && q.overlays[pools.overlay_order[oi]].z_key < prev_z_max {
+                        oi += 1;
+                    }
+                    if oi < o_len && q.overlays[pools.overlay_order[oi]].z_key < quad.z_key {
+                        force_new = true;
+                    }
+                }
+                let before = base_run_len;
+                if push_into_runs(
+                    &mut pools.base.run_scratch,
+                    &mut base_run_len,
+                    quad,
+                    force_new,
+                ) {
+                    if force_new {
+                        while oi < o_len && q.overlays[pools.overlay_order[oi]].z_key < quad.z_key {
+                            oi += 1;
+                        }
+                    }
+                    if base_run_len > before {
+                        pools.base_z_ranges.push((quad.z_key, quad.z_key));
+                    } else if let Some(range) = pools.base_z_ranges.last_mut() {
+                        range.1 = quad.z_key;
+                    }
+                }
+            }
+        }
+        let b_len = pools.base_z_ranges.len();
+        debug_assert!(
+            q.overlays.is_empty()
+                || !pools.overlay_order.iter().any(|&idx| {
+                    let oz = q.overlays[idx].z_key;
+                    let s = pools.base_z_ranges.partition_point(|&(_, z_max)| z_max <= oz);
+                    s < b_len && oz >= pools.base_z_ranges[s].0
+                }),
+            "base runs must not be straddled by any overlay after overlay-boundary splitting"
+        );
+        let mut overlay_run_len = 0usize;
+        pools.overlay_run_slots.clear();
+        let mut prev_slot = usize::MAX;
+        for &idx in &pools.overlay_order {
+            let quad = &q.overlays[idx];
+            let slot = pools
+                .base_z_ranges
+                .partition_point(|&(_, z_max)| z_max <= quad.z_key);
+            let force_new = slot != prev_slot;
+            let before = overlay_run_len;
+            if push_into_runs(
+                &mut pools.overlay.run_scratch,
+                &mut overlay_run_len,
+                quad,
+                force_new,
+            ) {
+                if overlay_run_len > before {
+                    pools.overlay_run_slots.push(slot);
+                    prev_slot = slot;
+                }
+            }
+        }
+        let us_split = lap();
+        let base_step = if need_base {
+            let step = if b_len <= 3000 {
+                0.25
+            } else {
+                880.0 / ((b_len + 1) as f32)
+            };
+            pools.base_z_step = step;
+            step
+        } else {
+            pools.base_z_step
+        };
+        let (base_used, base_rewrites) = if need_base {
+            let res = pools.base.commit_runs(
+                base_run_len,
+                |i| -440.0 + (i as f32) * base_step,
+                scale,
+                stretch,
+                &mut commands,
+                meshes,
+                materials,
+                &mut pools.materials,
+            );
+            pools.base_valid = true;
+            pools.last_window = Some(window_key);
+            res
+        } else {
+            (pools.base.entities.len(), 0)
+        };
+        // Assign strictly monotonic z values to overlay runs inside each inter-base gap.
+        pools.overlay_run_z.clear();
+        pools.overlay_run_z.resize(overlay_run_len, 0.0);
+        let mut gi = 0usize;
+        while gi < overlay_run_len {
+            let slot = pools.overlay_run_slots[gi];
+            let mut gj = gi + 1;
+            while gj < overlay_run_len && pools.overlay_run_slots[gj] == slot {
+                gj += 1;
+            }
+            let count = (gj - gi) as f32;
+            let z_lo = if slot == 0 {
+                -450.0
+            } else {
+                -440.0 + ((slot - 1) as f32) * base_step
+            };
+            let z_hi = if slot == b_len {
+                450.0
+            } else {
+                -440.0 + (slot as f32) * base_step
+            };
+            let span = z_hi - z_lo;
+            for k in 0..(gj - gi) {
+                pools.overlay_run_z[gi + k] = z_lo + span * ((k as f32 + 1.0) / (count + 1.0));
+            }
+            gi = gj;
+        }
+        let (overlay_used, overlay_rewrites) = pools.overlay.commit_runs(
+            overlay_run_len,
+            |i| pools.overlay_run_z[i],
+            scale,
+            stretch,
+            &mut commands,
+            meshes,
+            materials,
+            &mut pools.materials,
+        );
+        if cost_on {
+            let us_write = lap();
+            *mesh_cost = UiMeshCost {
+                rebuilt: true,
+                total: t_rebuild.map_or(0, |t| t.elapsed().as_micros()),
+                sort: us_sort,
+                split: us_split,
+                write: us_write,
+                quads: if need_base { n_sorted } else { q.overlays.len() },
+                runs: base_used + overlay_used,
+                rewrites: base_rewrites + overlay_rewrites,
+            };
+        }
+        return;
     }
 
-    // Across runs, ascending mesh z (`bevy_sprite_render`'s `Transparent2d` sort), spread over
-    // ±450, inside the camera's ±1000 near/far whatever the run count.
-    let us_split = lap();
-    let run_count = runs.len().max(1) as f32;
-    // The key set is unbounded (a resize moves every mask rect), so it resets; live batches keep
-    // their materials through their own handles, which re-enter on the next miss.
-    if pools.materials.len() > 256 {
-        pools.materials.clear();
-    }
-    let mut used = 0usize;
-    let mut n_rewrites = 0usize;
-    for (i, run) in runs.into_iter().enumerate() {
-        if run.indices.is_empty() {
-            continue;
+    // Merged fallback (`!base_sorted`, an overlay straddles a base run's z-interval, or probe on):
+    // retire the separate overlay pool and build both lanes together into `pools.base`.
+    pools.overlay.retire(&mut commands);
+    pools.base_valid = false;
+    pools.base_z_ranges.clear();
+    const OVERLAY_TAG: u32 = 1 << 31;
+    if !base_sorted {
+        pools.merge_order.clear();
+        let cap = pools.merge_order.capacity();
+        pools.merge_order.reserve(n_sorted.saturating_sub(cap));
+        for (i, quad) in q.quads.iter().enumerate() {
+            pools.merge_order.push((quad.z_key, i as u32));
         }
-        let z = -450.0 + (i as f32 / run_count) * 900.0;
-        let scale = window.scale_factor();
-        let (mask_rect, mask) = match &run.mask {
-            // The mask is tested in the target's device px, where the stretch has landed.
-            Some(m) => (
-                Vec4::new(
-                    m.rect.min.x * scale * stretch,
-                    m.rect.min.y * scale,
-                    m.rect.max.x * scale * stretch,
-                    m.rect.max.y * scale,
-                ),
-                Some(m.texture.clone()),
-            ),
-            None => (Vec4::new(0.0, 0.0, -1.0, -1.0), None),
-        };
-        let mask_rgb = run.mask.as_ref().is_some_and(|m| m.modulate_rgb);
-        if *UI_PROBE && run.mask.is_some() {
+        for (i, quad) in q.overlays.iter().enumerate() {
+            pools.merge_order.push((quad.z_key, (i as u32) | OVERLAY_TAG));
+        }
+        pools.merge_order.sort_by_key(|&(z, _)| z);
+    }
+    let us_sort = lap();
+
+    // `WOW_UI_PROBE=1`: every quad's screen rect on each rebuild; the last block is current.
+    if *UI_PROBE {
+        info!(
+            "ui probe: window {}x{} logical",
+            window.width(),
+            window.height()
+        );
+        let probe_quad = |q: &UiQuad| {
             info!(
-                "ui probe: masked run {i}: mask_rect={mask_rect:?} scale={scale} tex={:?}",
-                run.mask.as_ref().map(|m| m.texture.id())
+                "ui probe: [{:.0},{:.0} {:.0}x{:.0}] tex={} z={:x}",
+                q.rect.min.x,
+                q.rect.min.y,
+                q.rect.width(),
+                q.rect.height(),
+                q.texture.as_ref().map_or_else(
+                    || "-".into(),
+                    |h| {
+                        h.path()
+                            .map_or_else(|| format!("{:?}", h.id()), |p| p.to_string())
+                    }
+                ),
+                q.z_key
+            );
+        };
+        if base_sorted && q.overlays.is_empty() {
+            for quad in &q.quads {
+                probe_quad(quad);
+            }
+        } else if base_sorted {
+            let (mut bi, mut oi) = (0usize, 0usize);
+            while bi < q.quads.len() && oi < pools.overlay_order.len() {
+                let bq = &q.quads[bi];
+                let oq = &q.overlays[pools.overlay_order[oi]];
+                if bq.z_key <= oq.z_key {
+                    probe_quad(bq);
+                    bi += 1;
+                } else {
+                    probe_quad(oq);
+                    oi += 1;
+                }
+            }
+            for quad in &q.quads[bi..] {
+                probe_quad(quad);
+            }
+            for &idx in &pools.overlay_order[oi..] {
+                probe_quad(&q.overlays[idx]);
+            }
+        } else {
+            for &(_, tag) in &pools.merge_order {
+                let quad = if tag & OVERLAY_TAG != 0 {
+                    &q.overlays[(tag & !OVERLAY_TAG) as usize]
+                } else {
+                    &q.quads[tag as usize]
+                };
+                probe_quad(quad);
+            }
+        }
+    }
+
+    // Split into contiguous runs, clipping each quad on the way in; a quad clipped to nothing is
+    // never pushed and does not break a run.
+    let mut run_len = 0usize;
+    if base_sorted && q.overlays.is_empty() {
+        for quad in &q.quads {
+            push_into_runs(&mut pools.base.run_scratch, &mut run_len, quad, false);
+        }
+    } else if base_sorted {
+        let (mut bi, mut oi) = (0usize, 0usize);
+        while bi < q.quads.len() && oi < pools.overlay_order.len() {
+            let bq = &q.quads[bi];
+            let oq = &q.overlays[pools.overlay_order[oi]];
+            if bq.z_key <= oq.z_key {
+                push_into_runs(&mut pools.base.run_scratch, &mut run_len, bq, false);
+                bi += 1;
+            } else {
+                push_into_runs(&mut pools.base.run_scratch, &mut run_len, oq, false);
+                oi += 1;
+            }
+        }
+        for quad in &q.quads[bi..] {
+            push_into_runs(&mut pools.base.run_scratch, &mut run_len, quad, false);
+        }
+        for &idx in &pools.overlay_order[oi..] {
+            push_into_runs(
+                &mut pools.base.run_scratch,
+                &mut run_len,
+                &q.overlays[idx],
+                false,
             );
         }
-        let alpha_ref = run.alpha_test.unwrap_or(0.0);
-        let uv_clamp = run.uv_clamp.map_or(UV_CLAMP_OFF, Vec4::from_array);
-        let key: MatKey = (
-            run.texture.id(),
-            run.blend,
-            run.circular,
-            run.desaturated,
-            run.premultiplied,
-            run.gamma_texel,
-            alpha_ref.to_bits(),
-            mask.as_ref().map(bevy::asset::Handle::id),
-            mask_rect.to_array().map(f32::to_bits),
-            uv_clamp.to_array().map(f32::to_bits),
-            mask_rgb,
-        );
-        // The per-slot skip gate: a rebuild covers the whole stream, but a slot whose run matches
-        // its pooled mesh in full is not rewritten. A one-colour run stores white vertices and
-        // puts the colour on the batch's tag ([`tint_tag`]), so a pulse or a fade skips too.
-        let one_colour = run
-            .colors
-            .first()
-            .filter(|&&c| run.colors.iter().all(|&o| o == c))
-            .copied();
-        let tag = tint_tag(one_colour.unwrap_or([1.0; 4]));
-        let colors = match one_colour {
-            Some(_) => vec![[1.0; 4]; run.colors.len()],
-            None => run.colors,
-        };
-        let stored = StoredRun {
-            positions: run.positions,
-            uvs: run.uvs,
-            colors,
-            indices: run.indices,
-            z_bits: z.to_bits(),
-            key,
-        };
-        while pools.bound.len() <= used {
-            pools.bound.push(None);
-            pools.tags.push(None);
+    } else {
+        for &(_, tag) in pools.merge_order.iter() {
+            let quad = if tag & OVERLAY_TAG != 0 {
+                &q.overlays[(tag & !OVERLAY_TAG) as usize]
+            } else {
+                &q.quads[tag as usize]
+            };
+            push_into_runs(&mut pools.base.run_scratch, &mut run_len, quad, false);
         }
-        let material_handle = pools
-            .materials
-            .entry(key)
-            .or_insert_with(|| {
-                materials.add(UiQuadMaterial {
-                    blend: run.blend as u32,
-                    texture: Some(run.texture.clone()),
-                    circular: u32::from(run.circular),
-                    desaturate: u32::from(run.desaturated),
-                    premultiplied: u32::from(run.premultiplied),
-                    alpha_ref,
-                    gamma_texel: u32::from(run.gamma_texel),
-                    mask_rect,
-                    mask: mask.clone(),
-                    mask_rgb: u32::from(mask_rgb),
-                    uv_clamp,
-                })
-            })
-            .clone();
-        // The pan gate: a run matching its slot's base up to one XY delta moves on the entity's
-        // `Transform`, with no mesh write; the unchanged case, `Some(ZERO)`, writes it only to
-        // undo an earlier pan. A changed material or tag is one component write.
-        let pan = pools
-            .stored
-            .get(used)
-            .and_then(|prev| prev.translation_from(&stored).map(|d| (d, prev.z_bits)));
-        if let Some((d, z_bits)) = pan {
-            if pools.bound[used] != Some(material_handle.id()) {
-                pools.bound[used] = Some(material_handle.id());
-                if let Some(&entity) = pools.entities.get(used) {
-                    commands
-                        .entity(entity)
-                        .insert(MeshMaterial2d(material_handle.clone()));
-                }
-            }
-            if pools.tags[used] != Some(tag) {
-                pools.tags[used] = Some(tag);
-                if let Some(&entity) = pools.entities.get(used) {
-                    commands.entity(entity).insert(MeshTag(tag));
-                }
-            }
-            if pools.offsets[used] != d {
-                pools.offsets[used] = d;
-                if let Some(&entity) = pools.entities.get(used) {
-                    commands.entity(entity).insert(Transform::from_xyz(
-                        d.x,
-                        d.y,
-                        f32::from_bits(z_bits),
-                    ));
-                }
-            }
-            used += 1;
-            continue;
-        }
-        n_rewrites += 1;
-        // `WOW_UI_DIFF=1`, at most 3 lines a second: the check that sent this slot to a rewrite.
-        if *UI_DIFF {
-            use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-            static SHOWN: AtomicU32 = AtomicU32::new(0);
-            static LAST_SEC: AtomicU64 = AtomicU64::new(0);
-            static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-            let sec = START
-                .get_or_init(std::time::Instant::now)
-                .elapsed()
-                .as_secs();
-            if LAST_SEC.swap(sec, Ordering::Relaxed) != sec {
-                SHOWN.store(0, Ordering::Relaxed);
-            }
-            if SHOWN.fetch_add(1, Ordering::Relaxed) < 3 {
-                let why = pools
-                    .stored
-                    .get(used)
-                    .map_or("no-prev", |p| p.translation_miss_reason(&stored));
-                eprintln!(
-                    "[ui-pan] slot {used} rewrite: {why} (quads={}, key.tex={:?})",
-                    stored.positions.len() / 4,
-                    stored.key.0
-                );
-            }
-        }
-        // Main world too, not render world only: the pool rewrites this asset in place.
-        let mut mesh = Mesh::new(
-            PrimitiveTopology::TriangleList,
-            RenderAssetUsages::default(),
-        );
-        mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, stored.positions.clone());
-        mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, stored.uvs.clone());
-        mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, stored.colors.clone());
-        mesh.insert_indices(Indices::U32(stored.indices.clone()));
-        if pools.stored.len() > used {
-            pools.stored[used] = stored;
-        } else {
-            pools.stored.push(stored);
-        }
-        // A rebaked mesh holds absolute positions, so its pan resets (the entity gets `(0, 0, z)`).
-        if pools.offsets.len() > used {
-            pools.offsets[used] = Vec2::ZERO;
-        } else {
-            pools.offsets.push(Vec2::ZERO);
-        }
-        let mesh_handle = match pools.meshes.get(used) {
-            Some(handle) => {
-                // `WOW_FREEZE_UI_MESH=1` freezes the UI at its first build, pricing the hash probe
-                // one modified mesh arms over every `Mesh3d` row (bevy 0.18's `AssetChanged`).
-                if !ui_mesh_frozen() {
-                    let _ = meshes.insert(handle.id(), mesh);
-                }
-                handle.clone()
-            }
-            None => {
-                let handle = meshes.add(mesh);
-                pools.meshes.push(handle.clone());
-                handle
-            }
-        };
-        pools.bound[used] = Some(material_handle.id());
-        pools.tags[used] = Some(tag);
-        match pools.entities.get(used) {
-            Some(&entity) => {
-                commands.entity(entity).insert((
-                    Mesh2d(mesh_handle),
-                    MeshMaterial2d(material_handle),
-                    MeshTag(tag),
-                    Transform::from_xyz(0.0, 0.0, z),
-                ));
-            }
-            None => {
-                let entity = commands
-                    .spawn((
-                        UiQuadBatch,
-                        Mesh2d(mesh_handle),
-                        MeshMaterial2d(material_handle),
-                        MeshTag(tag),
-                        Transform::from_xyz(0.0, 0.0, z),
-                        ui_render_layers(),
-                    ))
-                    .id();
-                pools.entities.push(entity);
-            }
-        }
-        used += 1;
     }
-    // Entities past this frame's run count despawn; their meshes drop with the truncation.
-    for entity in pools.entities.drain(used..) {
-        commands.entity(entity).despawn();
-    }
-    pools.meshes.truncate(used);
-    pools.stored.truncate(used);
-    pools.offsets.truncate(used);
+
+    let us_split = lap();
+    let z_step = if run_len <= 9000 {
+        0.1
+    } else {
+        900.0 / (run_len as f32)
+    };
+    let (used, n_rewrites) = pools.base.commit_runs(
+        run_len,
+        |i| -450.0 + (i as f32) * z_step,
+        scale,
+        stretch,
+        &mut commands,
+        meshes,
+        materials,
+        &mut pools.materials,
+    );
     if cost_on {
         let us_write = lap();
         *mesh_cost = UiMeshCost {
@@ -1870,5 +2332,125 @@ mod tests {
         assert_eq!(crect, clip);
         let quarter = [1.0, 0.0, 0.0, 0.75];
         assert_eq!(colors, [quarter, quarter, bottom, bottom]);
+    }
+
+    #[test]
+    fn appending_a_late_run_does_not_rewrite_earlier_meshes() {
+        let mut app = rebuild_app();
+        app.world_mut()
+            .resource_mut::<crate::ui_script::UiCostWanted>()
+            .0 = true;
+        app.update();
+        assert_eq!(app.world().resource::<UiMeshCost>().rewrites, 1);
+
+        // Append a second run with a different blend mode at higher z_key.
+        {
+            let mut q = app.world_mut().resource_mut::<UiQuads>();
+            q.quads.push(UiQuad {
+                rect: Rect::new(64.0, 0.0, 128.0, 64.0),
+                z_key: 10,
+                blend: BlendMode::Add,
+                ..default()
+            });
+            q.dirty = true;
+        }
+        app.update();
+        let cost = app.world().resource::<UiMeshCost>();
+        assert_eq!(cost.runs, 2);
+        assert_eq!(
+            cost.rewrites, 1,
+            "only the newly appended run should write a mesh; earlier run keeps its mesh and z"
+        );
+    }
+
+    #[test]
+    fn material_only_change_skips_mesh_rewrite() {
+        let mut app = rebuild_app();
+        app.world_mut()
+            .resource_mut::<crate::ui_script::UiCostWanted>()
+            .0 = true;
+        app.update();
+        assert_eq!(app.world().resource::<UiMeshCost>().rewrites, 1);
+
+        // Same geometry, different material flag (desaturated).
+        {
+            let mut q = app.world_mut().resource_mut::<UiQuads>();
+            q.quads[0].desaturated = true;
+            q.dirty = true;
+        }
+        app.update();
+        let cost = app.world().resource::<UiMeshCost>();
+        assert_eq!(
+            cost.rewrites, 0,
+            "material-only swap on matching geometry must reuse the pooled mesh"
+        );
+    }
+
+    #[test]
+    fn straddling_overlay_splits_base_once_and_skips_base_on_next_overlay_frame() {
+        let mut app = rebuild_app();
+        app.world_mut()
+            .resource_mut::<crate::ui_script::UiCostWanted>()
+            .0 = true;
+        {
+            let mut q = app.world_mut().resource_mut::<UiQuads>();
+            q.quads = vec![
+                UiQuad {
+                    rect: Rect::new(0.0, 0.0, 32.0, 32.0),
+                    z_key: 10,
+                    ..default()
+                },
+                // Clipped away between z=10 and z=30: must not defeat the overlay cut at z=15.
+                UiQuad {
+                    rect: Rect::new(200.0, 200.0, 232.0, 232.0),
+                    clip: Some(Rect::new(0.0, 0.0, 50.0, 50.0)),
+                    z_key: 20,
+                    ..default()
+                },
+                UiQuad {
+                    rect: Rect::new(40.0, 0.0, 72.0, 32.0),
+                    z_key: 30,
+                    ..default()
+                },
+            ];
+            q.overlays = vec![UiQuad {
+                rect: Rect::new(10.0, 10.0, 20.0, 20.0),
+                z_key: 15,
+                ..default()
+            }];
+            q.dirty = true;
+        }
+        app.update();
+        {
+            let cost = app.world().resource::<UiMeshCost>();
+            assert_eq!(cost.runs, 3, "two split base runs + one overlay run");
+            assert_eq!(cost.quads, 4);
+        }
+        // Verify strictly increasing z: base[0] < overlay < base[1].
+        let mut zs: Vec<f32> = app
+            .world_mut()
+            .query_filtered::<&Transform, With<UiQuadBatch>>()
+            .iter(app.world())
+            .map(|t| t.translation.z)
+            .collect();
+        zs.sort_by(f32::total_cmp);
+        assert_eq!(zs.len(), 3);
+        assert!(zs[0] < zs[1] && zs[1] < zs[2], "strict z ordering: {zs:?}");
+
+        // Next frame: move only the overlay (non-uniform resize so it rewrites). Base must be
+        // skipped completely (`cost.quads == 1`, `cost.rewrites == 1`).
+        {
+            let mut q = app.world_mut().resource_mut::<UiQuads>();
+            q.overlays[0].rect = Rect::new(10.0, 10.0, 28.0, 24.0);
+        }
+        app.update();
+        let cost = app.world().resource::<UiMeshCost>();
+        assert!(cost.rebuilt);
+        assert_eq!(cost.runs, 3);
+        assert_eq!(
+            cost.quads, 1,
+            "overlay-only frame must skip the base lane completely"
+        );
+        assert_eq!(cost.rewrites, 1, "only the resized overlay run rewrites");
     }
 }

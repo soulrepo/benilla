@@ -215,29 +215,34 @@ impl Plate {
 pub(crate) struct NamePlates {
     plates: Vec<Plate>,
     /// Each live unit's pool slot, by [`PlateState::key`]: the reference's `[unit+0xe60]`.
-    assigned: std::collections::HashMap<u64, usize>,
+    assigned: crate::fast_map::FastHashMap<u64, usize>,
     /// Frame to pool slot, never removed: plates are never destroyed.
-    by_frame: std::collections::HashMap<FrameHandle, usize>,
+    by_frame: crate::fast_map::FastHashMap<FrameHandle, usize>,
     /// World-render shows after the WORLD batch build; these plates join the next UI tick.
-    pending_paint: std::collections::HashSet<FrameHandle>,
+    pending_paint: crate::fast_map::FastHashSet<FrameHandle>,
     /// Plates this sync hid while they were in the built batch: re-shown in the same pass, they
     /// still draw from the records the batch copied (`0x772fd0`).
-    retired_in_batch: std::collections::HashSet<FrameHandle>,
+    retired_in_batch: crate::fast_map::FastHashSet<FrameHandle>,
     /// The hit-test veto (`0x7cba30`). Not the mouse-enabled bit: it leaves `IsMouseEnabled()`
     /// true, where freelook (`0x60f830`) clears the bit.
     hit_test_vetoed: bool,
     geometry: Option<PlateGeometry>,
     /// The fills of the lit plates, which draw boosted ([`lit_fill_boost`]).
-    lit_fills: std::collections::HashSet<RegionHandle>,
+    lit_fills: crate::fast_map::FastHashSet<RegionHandle>,
     /// Bit `0x4` of `[0xc4da34]` (`0x605550`): the next sync refreshes the level and skull of each
     /// plate it keeps (`0x60875f` → `0x7cbb40`), then the latch clears (`0x48362e`).
     levels_due: bool,
+    /// Bumped whenever `pending_paint` membership changes, invalidating [`super::extract::PaintCache`].
+    pub(super) paint_gen: u64,
 }
 
 impl NamePlates {
     /// The next UI update precedes the next batch build (`0x764340`, `0x764347`).
     pub(super) fn begin_update(&mut self) {
-        self.pending_paint.clear();
+        if !self.pending_paint.is_empty() {
+            self.pending_paint.clear();
+            self.paint_gen = self.paint_gen.wrapping_add(1);
+        }
     }
 
     /// Whether `frame` is a plate, whose leave publishes the empty mouseover (`0x7cb8b0`).
@@ -252,6 +257,10 @@ impl NamePlates {
     }
 
     /// Whether the `0x7cba30` veto refuses `frame`: only a plate, only while the veto stands.
+    pub(crate) fn is_vetoed(&self) -> bool {
+        self.hit_test_vetoed
+    }
+
     pub(crate) fn vetoes(&self, frame: FrameHandle) -> bool {
         self.hit_test_vetoed && self.by_frame.contains_key(&frame)
     }
@@ -942,8 +951,10 @@ fn sync(
             // the world callback's allocations (`0x765896`, `0x7658e2`).
             None => {
                 let frame = model.nameplates.plates[slot].frame;
-                if !model.nameplates.retired_in_batch.contains(&frame) {
-                    model.nameplates.pending_paint.insert(frame);
+                if !model.nameplates.retired_in_batch.contains(&frame)
+                    && model.nameplates.pending_paint.insert(frame)
+                {
+                    model.nameplates.paint_gen = model.nameplates.paint_gen.wrapping_add(1);
                 }
                 Plate::bind(
                     model,
@@ -1220,7 +1231,9 @@ impl Plate {
 
         // The lit boost is the frame's to set again ([`Self::frame`]).
         if let Some(fill) = fill {
-            model.nameplates.lit_fills.remove(&fill);
+            if model.nameplates.lit_fills.remove(&fill) {
+                model.paint_dirty_regions.push(fill);
+            }
         }
         Plate::colour(model, i, unit.bar_colour);
         Plate::level(model, i, unit);
@@ -1258,10 +1271,13 @@ impl Plate {
         // ([`lit_fill_boost`]), as it can pass 1, which the packed colour cannot hold.
         if shown.lit != Some(state.lit) {
             if let Some(fill) = fill {
-                if state.lit {
-                    model.nameplates.lit_fills.insert(fill);
+                let changed = if state.lit {
+                    model.nameplates.lit_fills.insert(fill)
                 } else {
-                    model.nameplates.lit_fills.remove(&fill);
+                    model.nameplates.lit_fills.remove(&fill)
+                };
+                if changed {
+                    model.paint_dirty_regions.push(fill);
                 }
             }
         }
@@ -1353,7 +1369,9 @@ impl Plate {
             return;
         }
         let frame = model.nameplates.plates[i].frame;
-        if !model.nameplates.pending_paint.remove(&frame) {
+        if model.nameplates.pending_paint.remove(&frame) {
+            model.nameplates.paint_gen = model.nameplates.paint_gen.wrapping_add(1);
+        } else {
             model.nameplates.retired_in_batch.insert(frame);
         }
         effects.shown(frame, false);
@@ -1423,7 +1441,8 @@ fn font_string(
 /// slide, and their text must follow that rect, not the UI's coarser grid, or it jumps. Asked of
 /// the frame so an addon's strings on one get it too; a string on the plate's health bar does not.
 pub(super) fn is_world_seated(model: &Model, frame: FrameHandle) -> bool {
-    model.nameplates.by_frame.contains_key(&frame) || super::chat_bubble::is_bubble(model, frame)
+    (!model.nameplates.by_frame.is_empty() && model.nameplates.by_frame.contains_key(&frame))
+        || super::chat_bubble::is_bubble(model, frame)
 }
 
 /// Whether this is the plate's own glow art on its ADD mode, which the quad walk
@@ -1436,10 +1455,7 @@ pub(super) fn is_unpainted_glow(data: &RegionData) -> bool {
 
 /// The draw-time multiply of plate fill `rh`'s tint: [`LIT_BOOST`] while its plate is lit.
 pub(super) fn lit_fill_boost(model: &Model, rh: RegionHandle) -> Option<f32> {
-    model
-        .nameplates
-        .lit_fills
-        .contains(&rh)
+    (!model.nameplates.lit_fills.is_empty() && model.nameplates.lit_fills.contains(&rh))
         .then_some(LIT_BOOST)
 }
 

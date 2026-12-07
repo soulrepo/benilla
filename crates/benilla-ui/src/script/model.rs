@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
+use crate::fast_map::{FastHashMap, FastHashSet};
 use crate::layout::{LayoutInput, LayoutSolver, Rect};
 use crate::widget::{FrameHandle, RegionHandle, WidgetArena};
 
@@ -98,6 +99,111 @@ pub(crate) struct StoredMouseEvent {
     pub(crate) at: (f32, f32),
 }
 
+/// Wrapper around `FastHashMap<RegionHandle, RegionData>` that automatically records every mutated
+/// handle for [`super::extract::PaintCache`]'s incremental updates. Read operations have zero
+/// overhead.
+#[derive(Clone, Default)]
+pub(crate) struct DirtyRegionMap {
+    map: FastHashMap<RegionHandle, RegionData>,
+    dirty: Vec<RegionHandle>,
+    all_dirty: bool,
+}
+
+impl DirtyRegionMap {
+    #[inline]
+    pub(crate) fn get(&self, k: &RegionHandle) -> Option<&RegionData> {
+        self.map.get(k)
+    }
+
+    #[inline]
+    pub(crate) fn contains_key(&self, k: &RegionHandle) -> bool {
+        self.map.contains_key(k)
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    #[inline]
+    pub(crate) fn iter(&self) -> std::collections::hash_map::Iter<'_, RegionHandle, RegionData> {
+        self.map.iter()
+    }
+
+    #[inline]
+    pub(crate) fn keys(&self) -> std::collections::hash_map::Keys<'_, RegionHandle, RegionData> {
+        self.map.keys()
+    }
+
+    #[inline]
+    pub(crate) fn values(
+        &self,
+    ) -> std::collections::hash_map::Values<'_, RegionHandle, RegionData> {
+        self.map.values()
+    }
+
+    #[inline]
+    pub(crate) fn get_mut(&mut self, k: &RegionHandle) -> Option<&mut RegionData> {
+        let v = self.map.get_mut(k)?;
+        self.dirty.push(*k);
+        Some(v)
+    }
+
+    #[inline]
+    pub(crate) fn entry(
+        &mut self,
+        k: RegionHandle,
+    ) -> std::collections::hash_map::Entry<'_, RegionHandle, RegionData> {
+        self.dirty.push(k);
+        self.map.entry(k)
+    }
+
+    #[inline]
+    pub(crate) fn insert(&mut self, k: RegionHandle, v: RegionData) -> Option<RegionData> {
+        self.dirty.push(k);
+        self.map.insert(k, v)
+    }
+
+    #[inline]
+    pub(crate) fn remove(&mut self, k: &RegionHandle) -> Option<RegionData> {
+        let out = self.map.remove(k);
+        if out.is_some() {
+            self.dirty.push(*k);
+        }
+        out
+    }
+
+    #[inline]
+    pub(crate) fn iter_mut(
+        &mut self,
+    ) -> std::collections::hash_map::IterMut<'_, RegionHandle, RegionData> {
+        self.all_dirty = true;
+        self.map.iter_mut()
+    }
+
+    #[inline]
+    pub(crate) fn values_mut(
+        &mut self,
+    ) -> std::collections::hash_map::ValuesMut<'_, RegionHandle, RegionData> {
+        self.all_dirty = true;
+        self.map.values_mut()
+    }
+
+    pub(crate) fn take_dirty(&mut self, out: &mut Vec<RegionHandle>) -> bool {
+        out.append(&mut self.dirty);
+        std::mem::take(&mut self.all_dirty)
+    }
+}
+
+impl std::ops::Index<&RegionHandle> for DirtyRegionMap {
+    type Output = RegionData;
+
+    #[inline]
+    fn index(&self, k: &RegionHandle) -> &Self::Output {
+        &self.map[k]
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct Model {
     /// Which FrameScript state this VM is: it picks the event table and the frame types.
@@ -163,7 +269,7 @@ pub(crate) struct Model {
     pub(crate) load_log: crate::status::LoadLog,
     pub(crate) arena: WidgetArena,
     /// Per-frame anchors, size and scale; every live frame has one from creation on.
-    pub(crate) layout_inputs: HashMap<FrameHandle, LayoutInput>,
+    pub(crate) layout_inputs: FastHashMap<FrameHandle, LayoutInput>,
     /// Per dragged frame, its anchors and size as the scripts last set them: as they stood before
     /// its first drag pin (`0x768430`), then each script `SetPoint`, `SetAllPoints`,
     /// `ClearAllPoints`, `SetWidth` and `SetHeight` applied to it too, the engine's own writes
@@ -180,7 +286,7 @@ pub(crate) struct Model {
     /// Each resolvable frame's rect from the last resolve, in layout units: the resolver's own,
     /// which its keep test, its getters and its anchors read; everything else reads
     /// [`Self::frame_rect`].
-    pub(crate) frame_rects: HashMap<FrameHandle, Rect>,
+    pub(crate) frame_rects: FastHashMap<FrameHandle, Rect>,
     /// The anchor solver, kept across resolves so a steady round allocates nothing; scratch only.
     pub(crate) solver: LayoutSolver,
     /// Tier 2 of the resolve gate, the last converged inputs' fingerprint; `None` forces a resolve.
@@ -200,6 +306,16 @@ pub(crate) struct Model {
     /// Per message frame, `(lines_gen, env hash)` at its last request-free sweep; a match skips it.
     /// A destroyed frame's entry is inert: generational handles never match again.
     pub(crate) msg_swept: std::collections::HashMap<crate::widget::FrameHandle, (u64, u64)>,
+    /// Bumped whenever any frame's resolved rect in [`Self::frame_rects`] is inserted, updated,
+    /// or removed, or when XML `<HitRectInsets>` changes: keys [`Self::hover_cache`] without
+    /// invalidating on region-only or unchanged layout passes.
+    pub(crate) mouse_rect_gen: u64,
+    /// `layout_solves` value at the last `editbox::reseat_resized` pass, so unchanged frames skip
+    /// scanning EditBoxes on every resolve.
+    pub(crate) last_editbox_reseat_solves: Option<u64>,
+    /// Cache key for the still-cursor fast path in `pointer::mouse_move`:
+    /// `((x.to_bits(), y.to_bits()), mouse_rect_gen, layout_units_bits, pick_order_mutations, hit_test_vetoed, mouseover)`.
+    pub(crate) hover_cache: Option<((u32, u32), u64, u64, u64, bool, Option<FrameHandle>)>,
     /// Lines the message sweep hashed; a settled second sweep hashes none.
     pub(crate) msg_lines_hashed: u64,
     /// Layout ids whose next resolve stores the rect without the keep test
@@ -262,17 +378,26 @@ pub(crate) struct Model {
     /// Fixpoint rounds run across all solves.
     pub(crate) layout_rounds: u64,
     /// Per text frame, its hyperlink buttons, live and free ([`super::hyperlink::LinkPool`]).
-    pub(crate) link_buttons: HashMap<FrameHandle, super::hyperlink::LinkPool>,
+    pub(crate) link_buttons: FastHashMap<FrameHandle, super::hyperlink::LinkPool>,
     /// Region visuals (texture, colour, text) and layout (anchors, size, justify).
-    pub(crate) region_data: HashMap<RegionHandle, RegionData>,
+    pub(crate) region_data: DirtyRegionMap,
+    /// Frames whose resolved rect or message-frame lines changed since the last paint extract.
+    pub(crate) paint_dirty_frames: Vec<FrameHandle>,
+    /// Regions whose resolved rect or nameplate lit state changed since the last paint extract.
+    pub(crate) paint_dirty_regions: Vec<RegionHandle>,
+    /// Set when a non-local change (e.g. ScrollFrame rect resize, full layout derive) requires a
+    /// full paint extract rebuild.
+    pub(crate) paint_full_dirty: bool,
+    /// Incremental paint-only extract cache (`UiScript::with_paint_cache`).
+    pub(crate) paint_cache: super::extract::PaintCache,
     /// The textures the regions' slots hold, with their creation stamps ([`super::texel`]).
     pub(crate) texels: super::texel::Texels,
     /// Each frame's backdrop plate (`<Backdrop>` or `SetBackdrop`, the client's `frame+0x1ac`):
     /// its spec and the nine Texture regions it built.
-    pub(crate) backdrops: HashMap<FrameHandle, backdrop::Installed>,
+    pub(crate) backdrops: FastHashMap<FrameHandle, backdrop::Installed>,
     /// The own font of each EditBox, MessageFrame and ScrollingMessageFrame whose XML made one
     /// (`+0x300`, `+0x320`, `+0x338`; [`super::font_block::own_font`]).
-    pub(crate) own_fonts: HashMap<FrameHandle, super::font::FontId>,
+    pub(crate) own_fonts: FastHashMap<FrameHandle, super::font::FontId>,
     /// `CSimpleHTML`'s state: element fonts `+0x350`, link format `+0x360`, content nodes `+0x340`.
     pub(crate) simple_html: simplehtml::SimpleHtmlStates,
     /// Every font object, named or a widget's own, with its links ([`super::font::Fonts`]).
@@ -281,25 +406,25 @@ pub(crate) struct Model {
     /// read (`GetRect 0x768320`, `0x7730b7`). A cleared region keeps its rect until its own next
     /// invalidate, as `ClearAllPoints` queues no resolve (`0x767620`). In layout units, as
     /// [`Self::frame_rects`]; [`Self::region_rect`] reads it in the root's.
-    pub(crate) region_rects: HashMap<RegionHandle, Rect>,
+    pub(crate) region_rects: FastHashMap<RegionHandle, Rect>,
     /// A Texture whose resolve failed: the rect its last good resolve placed it at, which it keeps
     /// drawing, as the failed resolve (`0x768d55`) leaves the quad `0x770670` wrote and its emit
     /// checks only its texture (`0x7706e0`). Dropped when it resolves again. In layout units.
-    pub(crate) region_kept_rects: HashMap<RegionHandle, Rect>,
+    pub(crate) region_kept_rects: FastHashMap<RegionHandle, Rect>,
 
     /// The next object id to mint; ids start at 1, since 0 is `SCREEN`.
     pub(crate) next_id: u32,
     pub(crate) id_to_frame: IdMap<FrameHandle>,
-    pub(crate) frame_to_id: HashMap<FrameHandle, u32>,
+    pub(crate) frame_to_id: FastHashMap<FrameHandle, u32>,
     pub(crate) id_to_region: IdMap<RegionHandle>,
-    pub(crate) region_to_id: HashMap<RegionHandle, u32>,
+    pub(crate) region_to_id: FastHashMap<RegionHandle, u32>,
     /// Region name to the first region that took it, for name lookups only (`SetPoint` anchoring
     /// to a sibling by name, after frames): first come, as the `_G` entry is (`0x701bd0`). A
     /// region's own name, for `GetName` and error strings, is [`crate::widget::Region::name`].
     pub(crate) region_by_name: HashMap<String, u32>,
 
     /// Which handlers each frame has; the closures themselves live in Lua's `REG_SCRIPTS` table.
-    pub(crate) scripts: HashMap<FrameHandle, HashSet<&'static str>>,
+    pub(crate) scripts: FastHashMap<FrameHandle, FastHashSet<&'static str>>,
     /// Frames with an `OnUpdate` script, kept by `SetScript`, from which the update walk starts.
     pub(crate) on_update_frames: Vec<FrameHandle>,
     /// Bumped each time a frame joins [`Self::on_update_frames`], so the walk notices a frame that
@@ -319,7 +444,7 @@ pub(crate) struct Model {
     /// dispatches in that order across frames. Re-registering keeps a frame's position, and
     /// `RegisterAllEvents` (`0x7023e0`) appends a frame to every event's list like a named one.
     pub(crate) event_to_frames: HashMap<String, Vec<FrameHandle>>,
-    pub(crate) frame_events: HashMap<FrameHandle, HashSet<String>>,
+    pub(crate) frame_events: FastHashMap<FrameHandle, HashSet<String>>,
 
     /// The focused edit box (`0xcf4dc8`), taking all keys while visible; `None` admits `autoFocus`.
     pub(crate) focused_editbox: Option<FrameHandle>,
@@ -357,7 +482,7 @@ pub(crate) struct Model {
     /// Per frame, when its last single `OnClick` fired: the client's `[CButton+0x334]`, the whole
     /// double-click state. It has no button identity (left then right makes a double), is zeroed
     /// when a double fires, and nothing else clears it, not hide, disable or the cursor leaving.
-    pub(crate) last_click: HashMap<FrameHandle, f64>,
+    pub(crate) last_click: FastHashMap<FrameHandle, f64>,
 
     /// Frames the last resolve resized, `(id, width, height)` in layout units, owed `OnSizeChanged`
     /// outside it.
@@ -390,16 +515,16 @@ pub(crate) struct Model {
     /// The snapshot of a unit by guid, a no-host fallback a harness seats
     /// ([`super::UiScript::set_unit_by_guid`]): a token with a hop that no push names reads its
     /// resolved guid's entry here.
-    pub(crate) units_by_guid: HashMap<u64, UnitState>,
+    pub(crate) units_by_guid: FastHashMap<u64, UnitState>,
     /// Every unit `TargetByName` can pick, by guid, as the app's by-name scan sees it this frame:
     /// the binding resolves against it so the rest of its chunk reads the new selection.
-    pub(crate) name_candidates: HashMap<u64, super::NameCandidate>,
+    pub(crate) name_candidates: FastHashMap<u64, super::NameCandidate>,
     /// The player's auras in the reference cache's insertion order (`0xbc6040`), durations joined:
     /// the `GetPlayerBuff` family's list.
     pub(crate) player_auras: Vec<AuraState>,
     /// Every unit's auras by guid, the player's too, ascending aura slot: one list per unit,
     /// whatever token names it.
-    pub(crate) unit_auras: HashMap<u64, super::UnitAuraList>,
+    pub(crate) unit_auras: FastHashMap<u64, super::UnitAuraList>,
     /// The unit-token resolver's no-host stand-in and its mouseover global (`0x515970`).
     pub(crate) unit_guids: super::UnitGuids,
     /// The player's active tracking aura, behind `GetTrackingTexture`.
@@ -580,9 +705,9 @@ pub(crate) struct Model {
     pub(crate) keybinds: super::keybind::KeybindState,
 
     /// Action slots by Lua action id, 1..120.
-    pub(crate) actions: HashMap<u32, ActionSlot>,
+    pub(crate) actions: FastHashMap<u32, ActionSlot>,
     /// Per action, its usable, range, current and cooldown state; an absent one reads cold.
-    pub(crate) action_states: HashMap<u32, super::action::StoredActionState>,
+    pub(crate) action_states: FastHashMap<u32, super::action::StoredActionState>,
     pub(crate) bonus_bar_offset: u8,
     /// GlobalStrings keys of refusals this crate raises, fired by the app as `UI_ERROR_MESSAGE`
     /// (the reference's `DisplayError` `0x496720`), each a literal from `0xb4b498` (stride `0x14`).
@@ -705,7 +830,7 @@ pub(crate) struct Model {
 
     /// `RegisterForDrag` buttons per frame, compared case-insensitively. Nothing destroys a frame,
     /// so this, `scripts` and `frame_events` are never pruned; a destroy path must prune all three.
-    pub(crate) drag_registered: HashMap<FrameHandle, HashSet<String>>,
+    pub(crate) drag_registered: FastHashMap<FrameHandle, HashSet<String>>,
     /// The drag gesture, armed by a press on a drag-registered frame, started past the threshold.
     pub(crate) drag: Option<cursor::DragGesture>,
     /// The one move or size in flight, the client's `root+0xcfc` slot with its grip (`+0xd04`),
@@ -916,7 +1041,7 @@ pub(crate) struct Model {
     /// The selected quest's minimap blip (static slot 0).
     pub(crate) quest_blip: Option<quest_log::QuestBlip>,
     /// Item id to its tooltip view.
-    pub(crate) item_templates: HashMap<u32, ItemTemplateView>,
+    pub(crate) item_templates: FastHashMap<u32, ItemTemplateView>,
     /// Item ids `GetItemInfo` read and missing: its lookup passes no callback (`0x48e185`), so
     /// the app answers from its cache only.
     pub(crate) item_stat_reads: HashSet<u32>,
@@ -940,11 +1065,11 @@ pub(crate) struct Model {
     pub(crate) lock_openers: Option<super::LockOpeners>,
     pub(crate) lock_type_names: HashMap<u32, String>,
     /// Spell id to its tooltip view, and the misses asked for.
-    pub(crate) spell_tooltips: HashMap<u32, super::SpellTooltipView>,
+    pub(crate) spell_tooltips: FastHashMap<u32, super::SpellTooltipView>,
     pub(crate) spell_tooltip_asks: HashSet<u32>,
     /// The same for the views built against the player's pet, which the spell builder's unit
     /// selector asks for (`0x52e610`'s fourth argument).
-    pub(crate) pet_spell_tooltips: HashMap<u32, super::SpellTooltipView>,
+    pub(crate) pet_spell_tooltips: FastHashMap<u32, super::SpellTooltipView>,
     pub(crate) pet_spell_tooltip_asks: HashSet<u32>,
     /// Each aura's view by the aura builder's arguments, and the misses asked for.
     pub(crate) aura_tooltips: HashMap<super::AuraKey, super::AuraTooltipView>,
@@ -1050,7 +1175,7 @@ pub(crate) struct Model {
     /// Another player's visible items by guid, from its public `PLAYER_VISIBLE_ITEM_*` fields,
     /// slots 1..=19 as the doll numbers them: the slot getters' other-unit leg (`0x4c8420` →
     /// `0x5f0d60`).
-    pub(crate) visible_equipment: HashMap<u64, char_stats::InventorySlots>,
+    pub(crate) visible_equipment: FastHashMap<u64, char_stats::InventorySlots>,
     /// Tabard designs per `TabardModel`, the app's preview five, the host facts and queued calls.
     pub(crate) tabard_designs: HashMap<crate::widget::FrameHandle, [i32; 5]>,
     pub(crate) tabard_preview: Option<[i32; 5]>,
@@ -1357,7 +1482,7 @@ impl Model {
             framexml_debug: Default::default(),
             load_log: Default::default(),
             arena: WidgetArena::new(),
-            layout_inputs: HashMap::new(),
+            layout_inputs: FastHashMap::default(),
             drag_authored: HashMap::new(),
             solver: LayoutSolver::new(),
             layout_fingerprint: None,
@@ -1365,6 +1490,9 @@ impl Model {
             layout_touched: None,
             measure_dirty: None,
             msg_swept: std::collections::HashMap::new(),
+            mouse_rect_gen: 0,
+            last_editbox_reseat_solves: None,
+            hover_cache: None,
             msg_lines_hashed: 0,
             layout_verify_recheck: false,
             layout_derives: 0,
@@ -1374,23 +1502,27 @@ impl Model {
             layout_solves: 0,
             layout_gate_walks: 0,
             layout_rounds: 0,
-            frame_rects: HashMap::new(),
-            link_buttons: HashMap::new(),
-            region_data: HashMap::new(),
+            frame_rects: FastHashMap::default(),
+            link_buttons: FastHashMap::default(),
+            region_data: DirtyRegionMap::default(),
+            paint_dirty_frames: Vec::new(),
+            paint_dirty_regions: Vec::new(),
+            paint_full_dirty: true,
+            paint_cache: super::extract::PaintCache::default(),
             texels: super::texel::Texels::default(),
-            backdrops: HashMap::new(),
-            own_fonts: HashMap::new(),
+            backdrops: FastHashMap::default(),
+            own_fonts: FastHashMap::default(),
             simple_html: simplehtml::SimpleHtmlStates::new(),
             fonts: super::font::Fonts::default(),
-            region_rects: HashMap::new(),
-            region_kept_rects: HashMap::new(),
+            region_rects: FastHashMap::default(),
+            region_kept_rects: FastHashMap::default(),
             next_id: 1,
             id_to_frame: IdMap::default(),
-            frame_to_id: HashMap::new(),
+            frame_to_id: FastHashMap::default(),
             id_to_region: IdMap::default(),
-            region_to_id: HashMap::new(),
+            region_to_id: FastHashMap::default(),
             region_by_name: HashMap::new(),
-            scripts: HashMap::new(),
+            scripts: FastHashMap::default(),
             on_update_frames: Vec::new(),
             on_update_joins: 0,
             on_size_changed_frames: Vec::new(),
@@ -1399,7 +1531,7 @@ impl Model {
             model_facts_wanted: Vec::new(),
             model_instances: 0,
             event_to_frames: HashMap::new(),
-            frame_events: HashMap::new(),
+            frame_events: FastHashMap::default(),
             focused_editbox: None,
             alt_down: false,
             key_consumers: HashMap::new(),
@@ -1410,7 +1542,7 @@ impl Model {
             mouse_down_on: HashMap::new(),
             mouse_capture: None,
             press_hooked: false,
-            last_click: HashMap::new(),
+            last_click: FastHashMap::default(),
             pending_size_changed: Vec::new(),
             content_writes: Vec::new(),
             layout_force: Vec::new(),
@@ -1434,10 +1566,10 @@ impl Model {
             ),
             ui_scale_request: None,
             units_by_lower: HashMap::new(),
-            units_by_guid: HashMap::new(),
-            name_candidates: HashMap::new(),
+            units_by_guid: FastHashMap::default(),
+            name_candidates: FastHashMap::default(),
             player_auras: Vec::new(),
-            unit_auras: HashMap::new(),
+            unit_auras: FastHashMap::default(),
             unit_guids: Default::default(),
             tracking: None,
             script_calls: Vec::new(),
@@ -1512,8 +1644,8 @@ impl Model {
             held_saved_files: Vec::new(),
             loaded_saved_files: Vec::new(),
             keybinds: super::keybind::KeybindState::default(),
-            actions: HashMap::new(),
-            action_states: HashMap::new(),
+            actions: FastHashMap::default(),
+            action_states: FastHashMap::default(),
             bonus_bar_offset: 0,
             ui_errors: Vec::new(),
             spellbook: spellbook::SpellBookState::default(),
@@ -1562,7 +1694,7 @@ impl Model {
             ui_cursor: None,
             ui_cursor_dirty: false,
             custom_cursor_name: String::new(),
-            drag_registered: HashMap::new(),
+            drag_registered: FastHashMap::default(),
             drag: None,
             moving: None,
             rects_moved: 0,
@@ -1644,7 +1776,7 @@ impl Model {
             quest_log_selection: 0,
             quest_log_abandon_mark: 0,
             quest_blip: None,
-            item_templates: HashMap::new(),
+            item_templates: FastHashMap::default(),
             item_sets: HashMap::new(),
             random_properties: HashMap::new(),
             enchant_names: HashMap::new(),
@@ -1654,9 +1786,9 @@ impl Model {
             lock_rows: HashMap::new(),
             lock_openers: None,
             lock_type_names: HashMap::new(),
-            spell_tooltips: HashMap::new(),
+            spell_tooltips: FastHashMap::default(),
             spell_tooltip_asks: HashSet::new(),
-            pet_spell_tooltips: HashMap::new(),
+            pet_spell_tooltips: FastHashMap::default(),
             pet_spell_tooltip_asks: HashSet::new(),
             aura_tooltips: HashMap::new(),
             aura_tooltip_asks: HashSet::new(),
@@ -1726,7 +1858,7 @@ impl Model {
             bank_bag_slots: Default::default(),
             inventory_alerts: [0; 12],
             weapon_enchants: [None; 2],
-            visible_equipment: HashMap::new(),
+            visible_equipment: FastHashMap::default(),
             tabard_designs: HashMap::new(),
             tabard_preview: None,
             tabard_host: Default::default(),
@@ -2314,6 +2446,9 @@ impl Model {
     /// layout step of its start or stop drawing: out of the owner's load window it undefers
     /// (`0x77fcb0` → `0x77fce6`) or defers (`0x77fc60` → `0x77fc82`).
     pub(crate) fn set_region_hidden(&mut self, rh: RegionHandle, hidden: bool) {
+        if self.region_data.get(&rh).is_some_and(|d| d.hidden) == hidden {
+            return;
+        }
         let was = self.region_draws(rh);
         self.region_data.entry(rh).or_default().hidden = hidden;
         self.note_region_draw(rh, was);

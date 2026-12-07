@@ -43,6 +43,21 @@ impl super::UiScript {
     }
 }
 
+/// Runs `f` over a GameTooltip's state under one short read borrow, leaving paint dirty tracking
+/// untouched.
+pub(super) fn with_tip_ref<T>(
+    lua: &Lua,
+    this: &Table,
+    f: impl FnOnce(&TooltipState) -> T,
+) -> mlua::Result<T> {
+    let h = frame_handle_of(lua, this)?;
+    let model = lua.app_data_ref::<Model>().expect("model app_data");
+    match model.arena.frame(h).map(|f| &f.kind_state) {
+        Some(KindState::Tooltip(t)) => Ok(f(t)),
+        _ => Err(mlua::Error::runtime(crate::script::object::ERR_WRONG_TYPE)),
+    }
+}
+
 /// Runs `f` over a GameTooltip's state under one short write borrow.
 fn with_tip<T>(lua: &Lua, this: &Table, f: impl FnOnce(&mut TooltipState) -> T) -> mlua::Result<T> {
     let h = frame_handle_of(lua, this)?;
@@ -553,7 +568,7 @@ pub(super) fn append_line(
     }
     let wrap = wrap && right_empty;
     let h = frame_handle_of(lua, this)?;
-    let (cap, have) = with_tip(lua, this, |t| (t.left_lines.len(), t.num_lines))?;
+    let (cap, have) = with_tip_ref(lua, this, |t| (t.left_lines.len(), t.num_lines))?;
     // A full line array adds nothing (`0x530291`).
     if have >= cap {
         return Ok(());
