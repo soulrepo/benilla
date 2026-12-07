@@ -238,8 +238,8 @@ fn place_raid_marks(
             &anchor_q.3,
             &anchor_q.4,
         );
-        *mtf = place;
-        *mglobal = GlobalTransform::from(place);
+        mtf.set_if_neq(place);
+        mglobal.set_if_neq(GlobalTransform::from(place));
     }
 }
 

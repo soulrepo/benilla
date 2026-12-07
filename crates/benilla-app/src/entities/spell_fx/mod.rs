@@ -427,22 +427,36 @@ pub(super) fn arm_effect_rig(
     if let Some(anims) = dm.animations.as_ref() {
         // The caller's sequence (a thrown weapon's InFlight), else the bootstrap's `Stand`.
         if let Some(clip) = anims.preferred_clip(preferred_anim) {
-            let mut player = AnimationPlayer::default();
-            // The stage owns the repeat policy (`0x60ed00` repeats a clamping precast).
-            let life = FxAnimLife::arm(&mut player, clip, stage.unwrap_or(FxStage::OneShot));
-            commands
-                .entity(root)
-                .insert((player, AnimationGraphHandle(anims.graph.clone())));
-            // The lifecycle watcher, on a `CEffect` only.
-            if stage.is_some() {
-                commands.entity(root).insert((life, anims.clone()));
-            }
-            for (i, &j) in joints.iter().enumerate() {
+            // Pure-emitter item glows (`stage.is_none()`) with no bone-posing clip never need an
+            // `AnimationPlayer`, `AnimationGraphHandle`, or `AnimatedBy` targets.
+            if stage.is_some() || clip.poses_bones {
+                let mut player = AnimationPlayer::default();
+                // The stage owns the repeat policy (`0x60ed00` repeats a clamping precast).
+                let life = FxAnimLife::arm(&mut player, clip, stage.unwrap_or(FxStage::OneShot));
                 commands
-                    .entity(j)
-                    .insert((bone_target_id(i as u16), AnimatedBy(root)));
+                    .entity(root)
+                    .insert((player, AnimationGraphHandle(anims.graph.clone())));
+                // The lifecycle watcher, on a `CEffect` only.
+                if stage.is_some() {
+                    commands.entity(root).insert((life, anims.clone()));
+                }
+                // Only attach `AnimatedBy` to joints actually keyed by at least one clip in this
+                // model's pose source, keeping unkeyed bones out of `bevy_animation::animate_targets`.
+                for (i, &j) in joints.iter().enumerate() {
+                    let b = i as u16;
+                    if anims
+                        .pose
+                        .clips
+                        .iter()
+                        .any(|c| c.bones.iter().any(|pb| pb.bone == b))
+                    {
+                        commands
+                            .entity(j)
+                            .insert((bone_target_id(b), AnimatedBy(root)));
+                    }
+                }
+                armed = true;
             }
-            armed = true;
         }
         if let Some(drive) =
             benilla_world::rig_anim::GlobalSeqDrive::new(&anims.global_bones, &joints)

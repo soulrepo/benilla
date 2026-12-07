@@ -348,6 +348,9 @@ pub(crate) struct BoneAttach {
 pub(crate) struct HeldAttached {
     applied: HeldItems,
     spawned: [Option<Entity>; ATTACH_SLOTS],
+    /// True when at least one desired slot could not yet spawn (model still loading or `RigPose`
+    /// not yet attached), so `attach_held_items` retries when `ItemDisplays` updates.
+    has_pending: bool,
 }
 
 impl HeldAttached {
@@ -361,6 +364,7 @@ impl HeldAttached {
         Self {
             applied: HeldItems::default(),
             spawned,
+            has_pending: false,
         }
     }
 }

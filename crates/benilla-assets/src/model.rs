@@ -116,17 +116,18 @@ pub struct Stage1 {
 }
 
 /// Bake a [`RenderSubmesh`] to a Bevy-space [`Mesh`]: authored normals, else flat ones.
-fn build_submesh_mesh(sub: &RenderSubmesh, usages: RenderAssetUsages) -> Mesh {
+/// A submesh's vertex positions as its mesh carries them, for the bound of a mesh not yet built.
+pub fn submesh_positions(sub: &RenderSubmesh) -> impl Iterator<Item = Vec3> + '_ {
     // A billboard batch is centred on its bone pivot, so the spawn site turns it in place.
     let center = sub
         .billboard
         .as_ref()
         .map_or(Vec3::ZERO, |b| wow_to_bevy(b.pivot));
-    let positions: Vec<[f32; 3]> = sub
-        .positions
-        .iter()
-        .map(|p| (wow_to_bevy(*p) - center).to_array())
-        .collect();
+    sub.positions.iter().map(move |p| wow_to_bevy(*p) - center)
+}
+
+fn build_submesh_mesh(sub: &RenderSubmesh, usages: RenderAssetUsages) -> Mesh {
+    let positions: Vec<[f32; 3]> = submesh_positions(sub).map(|p| p.to_array()).collect();
     let mut mesh = Mesh::new(PrimitiveTopology::TriangleList, usages);
     mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
     mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, sub.uvs.clone());
@@ -565,37 +566,85 @@ pub struct GlobalSeqChannel<T> {
     pub keys: Vec<(f32, T)>,
 }
 
-impl<T: Copy> GlobalSeqChannel<T> {
+impl<T: Copy + PartialEq> GlobalSeqChannel<T> {
+    /// The keys around `t` (already wrapped into `[0, period)`), clamped at the end keys, which
+    /// sit on the loop's ends. O(1) on both clamped ends (covering ~98% of eyelid blink cycles)
+    /// and binary-searched for dense tracks.
+    #[inline]
+    fn bracket_wrapped(&self, t: f32) -> (T, T, f32) {
+        let keys = &self.keys;
+        let len = keys.len();
+        if len <= 1 || t <= keys[0].0 {
+            return (keys[0].1, keys[0].1, 0.0);
+        }
+        let last = len - 1;
+        if t >= keys[last].0 {
+            return (keys[last].1, keys[last].1, 0.0);
+        }
+        let idx = if len <= 8 {
+            let mut i = 1;
+            while i < len && keys[i].0 < t {
+                i += 1;
+            }
+            i
+        } else {
+            keys.partition_point(|(kt, _)| *kt < t)
+        };
+        let a = keys[idx - 1];
+        let b = keys[idx];
+        if a.1 == b.1 {
+            return (a.1, a.1, 0.0);
+        }
+        let span = (b.0 - a.0).max(1e-6);
+        (a.1, b.1, (t - a.0) / span)
+    }
+
     /// The keys around `t` mod the period, clamped at the end keys, which sit on the loop's ends.
     fn bracket(&self, t: f32) -> (T, T, f32) {
         let period = self.period.max(1e-3);
-        let t = t.rem_euclid(period);
-        let keys = &self.keys;
-        if t <= keys[0].0 {
-            return (keys[0].1, keys[0].1, 0.0);
-        }
-        for w in keys.windows(2) {
-            if t <= w[1].0 {
-                let span = (w[1].0 - w[0].0).max(1e-6);
-                return (w[0].1, w[1].1, (t - w[0].0) / span);
-            }
-        }
-        let last = keys[keys.len() - 1].1;
-        (last, last, 0.0)
+        self.bracket_wrapped(t.rem_euclid(period))
     }
 }
 
 impl GlobalSeqChannel<Vec3> {
+    #[inline]
+    pub fn sample_wrapped(&self, t: f32) -> Vec3 {
+        let (a, b, f) = self.bracket_wrapped(t);
+        if f == 0.0 {
+            a
+        } else {
+            a.lerp(b, f)
+        }
+    }
+
     pub fn sample(&self, t: f32) -> Vec3 {
         let (a, b, f) = self.bracket(t);
-        a.lerp(b, f)
+        if f == 0.0 {
+            a
+        } else {
+            a.lerp(b, f)
+        }
     }
 }
 
 impl GlobalSeqChannel<Quat> {
+    #[inline]
+    pub fn sample_wrapped(&self, t: f32) -> Quat {
+        let (a, b, f) = self.bracket_wrapped(t);
+        if f == 0.0 {
+            a
+        } else {
+            a.slerp(b, f)
+        }
+    }
+
     pub fn sample(&self, t: f32) -> Quat {
         let (a, b, f) = self.bracket(t);
-        a.slerp(b, f)
+        if f == 0.0 {
+            a
+        } else {
+            a.slerp(b, f)
+        }
     }
 }
 

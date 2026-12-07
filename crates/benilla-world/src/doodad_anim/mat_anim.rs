@@ -5,10 +5,26 @@ use bevy::prelude::*;
 
 use benilla_assets::ModelAnimations;
 
+/// ZST marker inserted automatically on any [`MatAnim`] born frozen (constant alpha across its
+/// active/all sequences), allowing [`sample_mat_anim`] to exclude frozen doodad and unit batches
+/// at the archetype level.
+#[derive(Component)]
+pub struct MatAnimFrozen;
+
+fn mark_frozen_mat_anim(
+    mut world: bevy::ecs::world::DeferredWorld,
+    ctx: bevy::ecs::lifecycle::HookContext,
+) {
+    if world.get::<MatAnim>(ctx.entity).is_some_and(|m| m.frozen) {
+        world.commands().entity(ctx.entity).insert(MatAnimFrozen);
+    }
+}
+
 /// Per-submesh animated material alpha: the batch's per-sequence colour-alpha and weight loops,
 /// sampled into [`Self::current`]. The visibility authority multiplies that into the render-alpha
 /// `MeshTag` and hides the batch at 0, the reference's `A ≤ 0` cull (`0x707b3a`–`0x707b5c`).
 #[derive(Component)]
+#[component(on_add = mark_frozen_mat_anim)]
 pub struct MatAnim {
     anim: std::sync::Arc<benilla_formats::AlphaAnim>,
     /// The entity whose `AnimationPlayer` names the sequence to read, re-resolved every frame (the
@@ -47,6 +63,7 @@ impl MatAnim {
     ) -> Self {
         // Seed at both clocks' 0: nothing is armed, and the gseq cursor opens at its anchor.
         let current = anim.sample(None, 0.0, 0.0);
+        let frozen = frozen || anim.seq(None).is_constant();
         Self {
             anim,
             host: None,
@@ -60,18 +77,27 @@ impl MatAnim {
         }
     }
 
-    /// The spell-effect lane: never frozen, driving the part's tag itself, and pinned to the
-    /// sequence its rig plays (`seq`: the missile's InFlight, else the file-order-first clip).
+    /// The spell-effect lane: never frozen unless its pinned sequence is constant, driving the
+    /// part's tag itself, and pinned to the sequence its rig plays (`seq`: the missile's InFlight,
+    /// else the file-order-first clip).
     pub fn driving_tag(
         anim: std::sync::Arc<benilla_formats::AlphaAnim>,
         now: f32,
         seq: Option<usize>,
     ) -> Self {
-        let mut m = Self::new(anim, now, false);
-        m.drives_tag = true;
-        m.seq = seq;
-        m.current = m.anim.sample(seq, 0.0, 0.0);
-        m
+        let frozen = anim.seq(seq).is_constant();
+        let current = anim.sample(seq, 0.0, 0.0);
+        Self {
+            anim,
+            host: None,
+            seq,
+            spawned_at: now,
+            frozen,
+            drives_tag: true,
+            unit_lane: false,
+            gseq_attach: None,
+            current,
+        }
     }
 
     /// Read the sequence and clock from `host`'s live `AnimationPlayer` each frame, for an effect
@@ -79,14 +105,19 @@ impl MatAnim {
     /// leg with its own alpha loops. It keeps [`Self::drives_tag`]; `None` leaves it pinned.
     pub fn following_host(mut self, host: Option<Entity>) -> Self {
         self.host = host;
+        if host.is_some() {
+            self.frozen = self.anim.is_always_constant();
+        }
         self
     }
 
     /// The unit lane: sequence and clock come from `host`'s live `AnimationPlayer`, and the tag is
     /// composed by `entities::apply_unit_mat_alpha`, not driven here.
     pub fn following(anim: std::sync::Arc<benilla_formats::AlphaAnim>, host: Entity) -> Self {
+        let frozen = anim.is_always_constant();
         Self {
             host: Some(host),
+            frozen,
             ..Self::new(anim, 0.0, false)
         }
     }
@@ -129,45 +160,92 @@ pub fn playing_seq(player: &AnimationPlayer, anims: &ModelAnimations) -> Option<
         .or_else(|| anims.idle_seq().map(|seq| (seq, 0.0)))
 }
 
-/// What a hosted alpha reads off its host: the rig that names its sequence and clip time, and the
-/// scene clock its global sequences run on, either absent.
+/// What a hosted alpha reads off its host: the rig that names its sequence and clip time, the
+/// scene clock its global sequences run on, and whether the host is currently animation-parked.
 type AlphaHost = (
     Option<(&'static AnimationPlayer, &'static ModelAnimations)>,
     Option<&'static crate::rig_anim::SceneClock>,
+    Has<crate::rig_anim::AnimParked>,
 );
 
-/// Sample every instance: a hosted one on its host's sequence and clip clock, and its global
-/// sequences on the host's scene clock when it stands in one ([`crate::rig_anim::SceneClock`]);
-/// a pinned one on its spawn clock; frozen ones keep their t = 0 sample. Hidden instances sample too, as the reference
-/// evaluates the tracks every frame regardless of the cull (`0x707b3a`–`0x707b5c`), or a batch
-/// born at weight 0 would stay hidden. Runs before the visibility authority.
-pub fn sample_mat_anim(time: Res<Time>, hosts: Query<AlphaHost>, mut q: Query<&mut MatAnim>) {
+/// Sample every non-frozen instance: a hosted one on its host's sequence and clip clock, and its
+/// global sequences on the host's scene clock when it stands in one ([`crate::rig_anim::SceneClock`]);
+/// a pinned one on its spawn clock; frozen ones carry [`MatAnimFrozen`] and are excluded at the
+/// archetype level. Hidden instances sample too, as the reference evaluates the tracks every frame
+/// regardless of the cull (`0x707b3a`–`0x707b5c`), or a batch born at weight 0 would stay hidden.
+/// Runs before the visibility authority.
+pub fn sample_mat_anim(
+    time: Res<Time>,
+    hosts: Query<AlphaHost>,
+    mut q: Query<&mut MatAnim, Without<MatAnimFrozen>>,
+    mut host_cache: Local<
+        bevy::platform::collections::HashMap<Entity, (Option<(usize, f32)>, Option<f64>, bool)>,
+    >,
+) {
     let now = time.elapsed_secs();
     // The world clock in f64: a long-uptime f32 drifts whole milliseconds.
     let world = time.elapsed_secs_f64();
+    host_cache.clear();
     for mut m in &mut q {
         if m.frozen {
             continue;
         }
-        // A host with no player yet keeps its last slot at t = 0, a bind-posed model's pose.
-        let (rig, clock) = m
-            .host
-            .and_then(|h| hosts.get(h).ok())
-            .unwrap_or((None, None));
-        let played = rig.and_then(|(p, a)| playing_seq(p, a));
+        let (played, shared, parked) = match m.host {
+            Some(h) => {
+                let (played, clock, parked) = *host_cache.entry(h).or_insert_with(|| {
+                    match hosts.get(h) {
+                        Ok((rig, clock, parked)) => {
+                            let played = if parked {
+                                None
+                            } else {
+                                rig.and_then(|(p, a)| playing_seq(p, a))
+                            };
+                            (played, clock.map(|c| c.0), parked)
+                        }
+                        Err(_) => (None, None, false),
+                    }
+                });
+                (played, clock.unwrap_or(world), parked)
+            }
+            None => (None, world, false),
+        };
+        // Offscreen/PVS-parked hosted units keep their last sample once initialized; since tracks
+        // are purely clock-indexed, un-parking resyncs immediately on frame 1.
+        if parked && m.gseq_attach.is_some() {
+            continue;
+        }
+        let prev_seq = m.seq;
         let (seq, elapsed) = match played {
             Some((seq, t)) => {
-                m.seq = Some(seq);
+                if prev_seq != Some(seq) {
+                    m.bypass_change_detection().seq = Some(seq);
+                }
                 (Some(seq), t)
             }
-            None if m.host.is_some() => (m.seq, 0.0),
-            None => (m.seq, now - m.spawned_at),
+            None if m.host.is_some() => (prev_seq, 0.0),
+            None => (prev_seq, now - m.spawned_at),
         };
         // The gseq cursor is sceneNow − attach, the anchor stamped on the first pass, on the
         // host's own scene clock when it has one.
-        let shared = clock.map_or(world, |c| c.0);
-        let attach = *m.gseq_attach.get_or_insert(shared);
-        m.current = m.anim.sample(seq, elapsed, shared - attach);
+        let initialized = m.gseq_attach.is_some();
+        let attach = match m.gseq_attach {
+            Some(a) => a,
+            None => {
+                m.bypass_change_detection().gseq_attach = Some(shared);
+                shared
+            }
+        };
+        // Once initialized in a constant sequence (e.g. constant 1.0 in Stand, varying only in
+        // Death), skip re-sampling until the sequence actually changes.
+        if initialized && seq == prev_seq && m.anim.seq(seq).is_constant() {
+            continue;
+        }
+        let next = m.anim.sample(seq, elapsed, shared - attach);
+        // Only mark `Changed<MatAnim>` when `current` actually moves so `apply_model_visibility`
+        // skips unchanged animated submeshes under a still camera.
+        if next.to_bits() != m.current.to_bits() {
+            m.current = next;
+        }
     }
 }
 
@@ -961,6 +1039,7 @@ impl UvLoops {
 /// sampling is clock-indexed, so a re-appearing one has nothing to catch up. Drawn is
 /// `Visibility != Hidden` after `model_render::ModelVisSet`. Captures skip this, except the
 /// spell-effect lane ([`UvAnimEntry::instance_lane`]).
+#[allow(clippy::too_many_arguments)]
 pub(super) fn tick_anim_materials(
     time: Res<Time>,
     clocks: Query<&crate::rig_anim::SceneClock>,
@@ -968,6 +1047,7 @@ pub(super) fn tick_anim_materials(
     mut uv_reg: ResMut<UvAnimMaterials>,
     mut tint_reg: ResMut<TintAnimMaterials>,
     materials: Res<Assets<benilla_assets::materials::WowModelMaterial>>,
+    mut asset_events: MessageReader<AssetEvent<benilla_assets::materials::WowModelMaterial>>,
     mut table: ResMut<crate::mat_anim_table::MatAnimTable>,
     parts: Query<
         (
@@ -981,8 +1061,10 @@ pub(super) fn tick_anim_materials(
     mut drawn: Local<
         bevy::platform::collections::HashSet<AssetId<benilla_assets::materials::WowModelMaterial>>,
     >,
+    mut last_sweep: Local<f32>,
 ) {
     if uv_reg.0.is_empty() && tint_reg.0.is_empty() {
+        asset_events.clear();
         // Marked parts beside an empty registry mean this lane is dead, not that nothing animates.
         if parts.iter().next().is_some() {
             bevy::log::warn_once!(
@@ -990,6 +1072,56 @@ pub(super) fn tick_anim_materials(
             );
         }
         return;
+    }
+    // Evict immediately on asset `Unused`/`Removed` events without touching the global `lazy`
+    // mutex every frame; fall back to a 1 Hz liveness sweep for handles dropped without an event.
+    for event in asset_events.read() {
+        if let AssetEvent::Unused { id } | AssetEvent::Removed { id } = *event {
+            if uv_reg.0.contains_key(&id) {
+                if let Some(entry) = uv_reg.0.remove(&id) {
+                    for slot in entry.slots() {
+                        table.free(slot);
+                    }
+                }
+            }
+            if tint_reg.0.contains_key(&id) {
+                if let Some(entry) = tint_reg.0.remove(&id) {
+                    table.free(entry.slot);
+                }
+            }
+        }
+    }
+    let real_now = real.elapsed_secs();
+    if real_now - *last_sweep >= 1.0 {
+        *last_sweep = real_now;
+        if uv_reg
+            .0
+            .keys()
+            .any(|id| !crate::model_render::lazy::holds(&materials, *id))
+        {
+            uv_reg.0.retain(|id, entry| {
+                if !crate::model_render::lazy::holds(&materials, *id) {
+                    for slot in entry.slots() {
+                        table.free(slot);
+                    }
+                    return false;
+                }
+                true
+            });
+        }
+        if tint_reg
+            .0
+            .keys()
+            .any(|id| !crate::model_render::lazy::holds(&materials, *id))
+        {
+            tint_reg.0.retain(|id, entry| {
+                if !crate::model_render::lazy::holds(&materials, *id) {
+                    table.free(entry.slot);
+                    return false;
+                }
+                true
+            });
+        }
     }
     if matanim_off(&real) {
         return;
@@ -1013,15 +1145,7 @@ pub(super) fn tick_anim_materials(
     // Rows are deltas from each entry's seed, so no material changes per frame and its far twin
     // shares the row; quantized (1/4096, 1/255 for tint) so an unchanged row is not re-uploaded.
     let gseq_now = f64::from(now);
-    uv_reg.0.retain(|id, entry| {
-        // Alive means either half holds it: a material parked by `model_render::lazy` is not in
-        // the store, and registration happens once, at spawn.
-        if !crate::model_render::lazy::holds(&materials, *id) {
-            for slot in entry.slots() {
-                table.free(slot);
-            }
-            return false;
-        }
+    for (id, entry) in &uv_reg.0 {
         // The effect lane skips the draw gate: its parts carry no `AnimMatPart`, and an effect
         // lives about a second, so an undrawn one costs little.
         let fx = entry.instance_lane();
@@ -1031,13 +1155,8 @@ pub(super) fn tick_anim_materials(
                 table.set(slot, row);
             }
         }
-        true
-    });
-    tint_reg.0.retain(|id, entry| {
-        if !crate::model_render::lazy::holds(&materials, *id) {
-            table.free(entry.slot);
-            return false;
-        }
+    }
+    for (id, entry) in &tint_reg.0 {
         if drawn.contains(id) && !frozen {
             let scene = entry.clock.and_then(|e| clocks.get(e).ok()).map(|c| c.0);
             table.set(
@@ -1045,8 +1164,7 @@ pub(super) fn tick_anim_materials(
                 entry.row(scene, now, gseq_now, host_seq(&hosts, entry.host())),
             );
         }
-        true
-    });
+    }
 }
 
 /// `WOW_MATANIM_DUTY=<start_s>:<period_s>` turns [`tick_anim_materials`] off and on every `period`

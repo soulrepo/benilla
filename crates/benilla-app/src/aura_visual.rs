@@ -109,6 +109,15 @@ impl AuraNodes {
         self.current < 1.0 - ALPHA_EPS
     }
 
+    /// True when the ramp is already converged at opaque white (`1.0`) and not authoring parts.
+    fn is_settled_opaque(&self) -> bool {
+        !self.authoring
+            && !self.translucent()
+            && (self.current - 1.0).abs() <= f32::EPSILON
+            && (self.to - 1.0).abs() <= f32::EPSILON
+            && (self.from - 1.0).abs() <= f32::EPSILON
+    }
+
     /// The head tint node's RGB, which the reference's per-frame apply reads (`0x60cbd9`).
     pub(crate) fn head_tint(&self) -> Option<[u8; 3]> {
         self.tint.first().map(|(_, rgb)| *rgb)
@@ -131,9 +140,19 @@ impl AuraNodes {
 
 /// Publish every rig's head tint to [`benilla_world::instance_tint`], keyed on its rig slot. The
 /// reference writes the tint as it changes, with none of the alpha's ramp (`unit+0xd04` →
-/// `0x710cf0`). Every `RigSkin` is rewritten each frame so a recycled slot never keeps a colour.
+/// `0x710cf0`). When no `AuraNodes` or `ParentModel` changed/removed this frame, only newly added
+/// `RigSkin`s (including recycled slots) need painting.
+#[allow(clippy::type_complexity)]
 pub(crate) fn apply_aura_tint(
     rigs: Query<(Entity, &benilla_world::rig_palette::RigSkin)>,
+    new_rigs: Query<
+        (Entity, &benilla_world::rig_palette::RigSkin),
+        Added<benilla_world::rig_palette::RigSkin>,
+    >,
+    changed_auras: Query<(), Changed<AuraNodes>>,
+    changed_parents: Query<(), Changed<benilla_world::model_fade::ParentModel>>,
+    mut removed_auras: RemovedComponents<AuraNodes>,
+    mut removed_parents: RemovedComponents<benilla_world::model_fade::ParentModel>,
     chain: Query<(
         Option<&AuraNodes>,
         Option<&benilla_world::model_fade::ParentModel>,
@@ -142,14 +161,31 @@ pub(crate) fn apply_aura_tint(
     mut probe_logged: Local<bool>,
 ) {
     let probe = tint_probe();
+    let any_removed =
+        removed_auras.read().next().is_some() | removed_parents.read().next().is_some();
+    let full_scan = probe.is_some()
+        || any_removed
+        || !changed_auras.is_empty()
+        || !changed_parents.is_empty();
     let mut painted = 0usize;
-    for (root, rig) in &rigs {
-        let word = probe.or_else(|| chained_tint(&chain, root)).map_or(
-            benilla_world::instance_tint::IDENTITY,
-            benilla_world::instance_tint::pack,
-        );
-        tints.set(rig.slot, word);
-        painted += 1;
+    if full_scan {
+        for (root, rig) in &rigs {
+            let word = probe.or_else(|| chained_tint(&chain, root)).map_or(
+                benilla_world::instance_tint::IDENTITY,
+                benilla_world::instance_tint::pack,
+            );
+            tints.set(rig.slot, word);
+            painted += 1;
+        }
+    } else {
+        for (root, rig) in &new_rigs {
+            let word = chained_tint(&chain, root).map_or(
+                benilla_world::instance_tint::IDENTITY,
+                benilla_world::instance_tint::pack,
+            );
+            tints.set(rig.slot, word);
+            painted += 1;
+        }
     }
     if probe.is_some() && !*probe_logged {
         *probe_logged = true;
@@ -515,9 +551,15 @@ pub(crate) fn apply_aura_alpha(
         Option<&benilla_world::doodad_anim::MatAnim>,
     )>,
     mut reauthor: ResMut<benilla_world::interior::InteriorReauthor>,
+    mut walked_alpha: Local<bevy::ecs::entity::EntityHashMap<f32>>,
+    mut walked_scratch: Local<bevy::ecs::entity::EntityHashSet>,
 ) {
     let now = time.elapsed_secs();
+    walked_alpha.clear();
     for (root, mut n, declared) in &mut roots {
+        if n.as_ref().is_settled_opaque() && declared.is_some_and(|d| d.0 == 1.0) {
+            continue;
+        }
         let alpha = n.tick(now);
         // Declared to the engine's composed model alpha (`model_fade::ModelFade`) before the
         // settled-opaque early-out, so the ramp's arrival at 1.0 is declared too.
@@ -531,7 +573,7 @@ pub(crate) fn apply_aura_alpha(
             continue; // settled opaque: not ours, nothing to release
         }
         // The walked set tells the card pass which anchors are this unit's.
-        let mut walked = bevy::ecs::entity::EntityHashSet::default();
+        walked_scratch.clear();
         author_descendants(
             root,
             alpha,
@@ -540,20 +582,24 @@ pub(crate) fn apply_aura_alpha(
             &mut parts,
             &far_twins,
             &mut reauthor,
-            &mut walked,
+            &mut walked_scratch,
         );
-        author_cards(alpha, &walked, &mut cards);
+        for &anchor in walked_scratch.iter() {
+            walked_alpha.insert(anchor, alpha);
+        }
         // A frame written at opaque was the release; the latch drops after it.
         n.authoring = translucent;
     }
+    if !walked_alpha.is_empty() {
+        author_cards(&walked_alpha, &mut cards);
+    }
 }
 
-/// Fold the unit's aura alpha into its billboard cards, world-root entities that follow an anchor
-/// in the model and so escape the descendant walk (a stealthed night elf's eye glow would stay
-/// lit). A card is the unit's when its follow anchor is in `walked`.
+/// Fold each active unit's aura alpha into its billboard cards, world-root entities that follow an
+/// anchor in the model and so escape the descendant walk (a stealthed night elf's eye glow would
+/// stay lit). Runs at most once per frame across all translucent/releasing units.
 fn author_cards(
-    alpha: f32,
-    walked: &bevy::ecs::entity::EntityHashSet,
+    walked_alpha: &bevy::ecs::entity::EntityHashMap<f32>,
     cards: &mut Query<(
         &benilla_world::billboard::BillboardCard,
         &mut MeshTag,
@@ -561,9 +607,9 @@ fn author_cards(
     )>,
 ) {
     for (card, mut tag, anim) in cards.iter_mut() {
-        if !card.follows().is_some_and(|a| walked.contains(&a)) {
+        let Some(&alpha) = card.follows().and_then(|a| walked_alpha.get(&a)) else {
             continue;
-        }
+        };
         // From the animation's own factor, not the tag, so the card's alpha animation survives and
         // the release lands on the card's own value.
         let authored = anim.map_or(1.0, |a| a.current);

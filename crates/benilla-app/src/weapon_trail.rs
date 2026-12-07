@@ -283,12 +283,15 @@ fn draw_weapon_trails(
     world_cam: Query<Entity, With<WorldCamera>>,
     // The wearer's committed ambient word, present only while its light node is indoors.
     indoors: Query<&benilla_world::interior::NodeAmbient>,
+    poses: Query<&benilla_world::rig_anim::RigPose>,
+    globals: Query<&GlobalTransform, Without<WeaponTrail>>,
     mut trails: Query<(
         Entity,
         &mut WeaponTrail,
         &GlobalTransform,
         &InheritedVisibility,
         &benilla_world::model_fade::ParentModel,
+        Option<&benilla_world::rig_rider::RigRider>,
     )>,
 ) {
     let Ok(cam) = world_cam.single() else {
@@ -298,7 +301,7 @@ fn draw_weapon_trails(
     // resolve, the authored colour.
     let scene = lighting.as_deref().map_or([1.0; 3], |l| l.ambient);
     let now_ms = time.elapsed().as_millis() as u32;
-    for (entity, mut trail, prop, vis, wearer) in &mut trails {
+    for (entity, mut trail, prop, vis, wearer, rider) in &mut trails {
         // Checked through `&` first, so an idle weapon is not marked changed.
         if trail.swing.is_none() {
             continue;
@@ -309,8 +312,22 @@ fn draw_weapon_trails(
             .get(wearer.0)
             .map_or(scene, |a| a.0)
             .map(|c| c.clamp(0.0, 1.0));
-        let bottom = prop.transform_point(trail.bottom);
-        let top = prop.transform_point(trail.top);
+        // Pure `RigRider` weapons parent directly under `joints_root` (without a live `RigAnchor`),
+        // so evaluate the blade frame directly from `RigPose::model[bone]` during active swings.
+        let blade_affine = rider
+            .and_then(|r| {
+                let pose = poses.get(r.host).ok()?;
+                let root_g = globals.get(pose.joints_root).ok()?;
+                let bone = pose.model.get(r.bone as usize)?;
+                let mut frame = root_g.affine() * *bone;
+                if r.local != Vec3::ZERO {
+                    frame.translation += frame.matrix3 * bevy::math::Vec3A::from(r.local);
+                }
+                Some(frame)
+            })
+            .unwrap_or_else(|| prop.affine());
+        let bottom = blade_affine.transform_point3(trail.bottom);
+        let top = blade_affine.transform_point3(trail.top);
         let Some(swing) = trail.swing.as_mut() else {
             continue;
         };

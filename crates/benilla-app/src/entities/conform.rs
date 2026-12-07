@@ -69,14 +69,26 @@ fn conform_rotation(mode: u8, n_local: Vec3) -> Quat {
 /// that bounds the cost at one ray per flagged unit on screen. Nothing shows: an unflagged unit's
 /// vector is never read, and a first-sight seed at the slope seats a mount-up at once, as the
 /// reference does.
+/// Per-unit smoothed ground-normal state cached across frames so stationary settled units skip
+/// both the Avian down-ray and `conform_rotation` until their position or collision epoch moves.
+pub(super) struct ConformState {
+    up: Vec3,
+    target: Option<Vec3>,
+    last_pos: Vec3,
+    epoch: u64,
+    settled: bool,
+}
+
 #[allow(clippy::type_complexity)] // one Bevy system's full input set
 pub(super) fn conform_units(
     time: Res<Time>,
     spatial: SpatialQuery,
     decals: benilla_world::decal::WorldDecal,
-    units: Query<(&Transform, Has<benilla_world::rig_anim::AnimParked>), Without<ConformNode>>,
+    epoch: Res<benilla_world::collision::ColliderEpoch>,
+    units: Query<(Ref<Transform>, Has<benilla_world::rig_anim::AnimParked>), Without<ConformNode>>,
     mut nodes: Query<(&ConformNode, &mut Transform)>,
-    mut ups: Local<EntityHashMap<Vec3>>,
+    mut ups: Local<EntityHashMap<ConformState>>,
+    mut seen: Local<EntityHashSet>,
     mut disabled: Local<Option<bool>>,
     mut census_at: Local<f32>,
 ) {
@@ -85,7 +97,9 @@ pub(super) fn conform_units(
     }
     let filter = benilla_world::collision::WorldCollision::body_filter();
     let decay = TILT_DECAY.powf(time.delta_secs());
-    let mut seen = EntityHashSet::default();
+    let cur_epoch = epoch.get();
+    let debug_census = bevy::log::tracing::enabled!(bevy::log::tracing::Level::DEBUG);
+    seen.clear();
     let mut max_pitch: Option<(Entity, f32)> = None;
     let mut count = 0usize;
     for (node, mut node_tf) in &mut nodes {
@@ -98,11 +112,15 @@ pub(super) fn conform_units(
         }
         // Sample and smooth once per unit per frame: a unit can host two flagged visuals (a
         // flagged body over a mount), and stepping twice would square the decay.
+        let mut up_changed = false;
         if seen.insert(node.unit) {
-            // A unit on a flying spline eases level here: its flying pitch and bank are on the unit
-            // transform, from `sample_splines` (`0x7c5490`'s flying branch), whatever the model
-            // flags. The probe misses in the air, so `tilt_target` yields world-up.
-            let target = {
+            let needs_ray = ups
+                .get(&node.unit)
+                .is_none_or(|st| st.last_pos != unit_tf.translation || st.epoch != cur_epoch);
+            if needs_ray {
+                // A unit on a flying spline eases level here: its flying pitch and bank are on the
+                // unit transform, from `sample_splines` (`0x7c5490`'s flying branch), whatever the
+                // model flags. The probe misses in the air, so `tilt_target` yields world-up.
                 let origin = unit_tf.translation + Vec3::Y * TILT_PROBE_UP;
                 let sampled = spatial
                     .cast_ray_predicate(
@@ -114,35 +132,76 @@ pub(super) fn conform_units(
                         &|e| decals.receives(e),
                     )
                     .map(|hit| hit.normal);
-                tilt_target(sampled)
-            };
-            let s = ups
-                .entry(node.unit)
-                .or_insert_with(|| target.unwrap_or(Vec3::Y));
-            if let Some(t) = target {
-                *s = t + (*s - t) * decay;
+                let target = tilt_target(sampled);
+                match ups.get_mut(&node.unit) {
+                    Some(st) => {
+                        st.target = target;
+                        st.last_pos = unit_tf.translation;
+                        st.epoch = cur_epoch;
+                        st.settled = false;
+                    }
+                    None => {
+                        let initial = target.unwrap_or(Vec3::Y);
+                        ups.insert(
+                            node.unit,
+                            ConformState {
+                                up: initial,
+                                target,
+                                last_pos: unit_tf.translation,
+                                epoch: cur_epoch,
+                                settled: true,
+                            },
+                        );
+                        up_changed = true;
+                    }
+                }
             }
+            if let Some(st) = ups.get_mut(&node.unit) {
+                if !st.settled {
+                    if let Some(t) = st.target {
+                        st.up = t + (st.up - t) * decay;
+                        if (st.up - t).length_squared() < 1e-8 {
+                            st.up = t;
+                            st.settled = true;
+                        }
+                        up_changed = true;
+                    } else {
+                        st.settled = true;
+                    }
+                }
+            }
+        } else if let Some(st) = ups.get(&node.unit) {
+            up_changed = !st.settled;
         }
-        let Some(&s) = ups.get(&node.unit) else {
+        let Some(st) = ups.get(&node.unit) else {
             continue;
         };
-        let n_local = unit_tf.rotation.inverse() * s;
-        node_tf.rotation = conform_rotation(node.mode, n_local);
-        count += 1;
-        let pitch = n_local.z.atan2(n_local.y);
-        if max_pitch.is_none_or(|(_, p)| pitch.abs() > p.abs()) {
-            max_pitch = Some((node.unit, pitch));
+        if up_changed || unit_tf.is_changed() || node_tf.is_added() || debug_census {
+            let n_local = unit_tf.rotation.inverse() * st.up;
+            let next_rot = conform_rotation(node.mode, n_local);
+            if node_tf.as_ref().rotation != next_rot {
+                node_tf.rotation = next_rot;
+            }
+            if debug_census {
+                let pitch = n_local.z.atan2(n_local.y);
+                if max_pitch.is_none_or(|(_, p)| pitch.abs() > p.abs()) {
+                    max_pitch = Some((node.unit, pitch));
+                }
+            }
         }
+        count += 1;
     }
     ups.retain(|e, _| seen.contains(e));
-    let now = time.elapsed_secs();
-    if now >= *census_at {
-        *census_at = now + 1.0;
-        if let Some((e, p)) = max_pitch {
-            debug!(
-                "terrain conform: {count} conforming units, max pitch {p:+.3} rad on {e} ({} tracked)",
-                ups.len(),
-            );
+    if debug_census {
+        let now = time.elapsed_secs();
+        if now >= *census_at {
+            *census_at = now + 1.0;
+            if let Some((e, p)) = max_pitch {
+                debug!(
+                    "terrain conform: {count} conforming units, max pitch {p:+.3} rad on {e} ({} tracked)",
+                    ups.len(),
+                );
+            }
         }
     }
 }

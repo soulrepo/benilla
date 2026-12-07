@@ -111,6 +111,7 @@ pub(super) fn fire_anim_events(
         Has<benilla_world::rig_anim::AnimParked>,
         // Read only for `OBJECT_FIELD_ENTRY`, the key of the cached creature template.
         Option<&crate::net::ObjectStore>,
+        Option<&crate::net::NetEntity>,
         &GlobalTransform,
         Option<&benilla_world::rig_anim::RigPose>,
     )>,
@@ -125,53 +126,81 @@ pub(super) fn fire_anim_events(
     names: Res<crate::names::NameCache>,
 ) {
     let catalog = anim_data.as_deref().map(|d| &d.0);
-    for (entity, anims, player, drv, parked, store, world, pose) in &units {
+    for (entity, anims, player, drv, parked, store, net, world, pose) in &units {
         // A parked unit's tracks are not scanned, as the reference's second walk never ticks it
         // (`0x683dd0` skips `0x710b90`), unless its template carries `MORE_AUDIBLE` (the
-        // `0x607da0` re-link); a missing template reads not audible (`0x623b70`). Dropping the
-        // memories makes a waking track re-arm rather than scan the whole parked gap.
-        if parked
-            && !store
-                .and_then(|s| s.0.object_entry())
-                .and_then(|entry| names.creature_record(entry))
-                .is_some_and(|r| r.type_flags & MORE_AUDIBLE != 0)
-        {
-            last.remove(&entity);
-            last_overlay.remove(&entity);
-            continue;
+        // `0x607da0` re-link); a missing template reads not audible (`0x623b70`). Players never
+        // carry a creature template, so skip the `NameCache` probe for them.
+        if parked {
+            let audible = !matches!(net.map(|n| n.kind), Some(benilla_protocol::EntityKind::Player))
+                && store
+                    .and_then(|s| s.0.object_entry())
+                    .and_then(|entry| names.creature_record(entry))
+                    .is_some_and(|r| r.type_flags & MORE_AUDIBLE != 0);
+            if !audible {
+                if !last.is_empty() {
+                    last.remove(&entity);
+                }
+                if !last_overlay.is_empty() {
+                    last_overlay.remove(&entity);
+                }
+                continue;
+            }
         }
-        // Base track: the resolved id's playing variation, each variation its own node and event
-        // track; in a same-id cross-fade the newest play (the smallest seek) is scanned.
-        let frame = EventFrame {
-            world,
-            rig: pose.and_then(|p| Some((p, globals.get(p.joints_root).ok()?))),
-        };
+        // Build `EventFrame` (and its `globals.get` lookup) lazily only when a clip with events
+        // actually fires this frame: Stand and most idle clips have empty `clip.events`.
+        let mut frame: Option<EventFrame<'_>> = None;
+        // Base track: iterate only the 1–3 playing nodes and resolve each in O(1) via `clip_at`
+        // instead of linearly scanning all ~150–200 clips in `anims.clips`.
         if let Some(id) = drv.resolved_anim(anims, catalog) {
-            let playing = anims
-                .clips
-                .iter()
-                .filter(|c| c.anim_id == id)
-                .filter_map(|c| player.animation(c.node).map(|a| (c, a.seek_time())))
-                .min_by(|a, b| a.1.total_cmp(&b.1));
+            let mut playing: Option<(&AnimClip, f32)> = None;
+            for (&node, active) in player.playing_animations() {
+                let Some(clip) = anims.clip_at(node) else {
+                    continue;
+                };
+                if clip.anim_id != id {
+                    continue;
+                }
+                let seek = active.seek_time();
+                if playing.is_none_or(|(_, best)| seek < best) {
+                    playing = Some((clip, seek));
+                }
+            }
             if let Some((clip, cur)) = playing {
-                if let Some(prev) = advance_track(&mut last, entity, clip.node, cur) {
-                    scan_events(clip, entity, prev, cur, &frame, &mut out);
+                if !clip.events.is_empty() {
+                    if let Some(prev) = advance_track(&mut last, entity, clip.node, cur) {
+                        let f = frame.get_or_insert_with(|| EventFrame {
+                            world,
+                            rig: pose.and_then(|p| Some((p, globals.get(p.joints_root).ok()?))),
+                        });
+                        scan_events(clip, entity, prev, cur, f, &mut out);
+                    }
+                } else if !last.is_empty() {
+                    last.remove(&entity);
                 }
             }
         }
         // Masked overlay track: its node matched back to the variation whose `upper_node` it is.
         if let Some(ov) = drv.overlay {
-            let id = resolved_id(anims, ov.id, catalog);
-            let clip = anims
-                .clips
-                .iter()
-                .filter(|c| c.anim_id == id)
-                .find(|c| c.upper_node == Some(ov.node));
-            if let Some(clip) = clip {
-                if let Some(active) = player.animation(ov.node) {
-                    let cur = active.seek_time();
-                    if let Some(prev) = advance_track(&mut last_overlay, entity, ov.node, cur) {
-                        scan_events(clip, entity, prev, cur, &frame, &mut out);
+            if let Some(active) = player.animation(ov.node) {
+                let id = resolved_id(anims, ov.id, catalog);
+                let clip = anims
+                    .clips
+                    .iter()
+                    .filter(|c| c.anim_id == id)
+                    .find(|c| c.upper_node == Some(ov.node));
+                if let Some(clip) = clip {
+                    if !clip.events.is_empty() {
+                        let cur = active.seek_time();
+                        if let Some(prev) = advance_track(&mut last_overlay, entity, ov.node, cur) {
+                            let f = frame.get_or_insert_with(|| EventFrame {
+                                world,
+                                rig: pose.and_then(|p| Some((p, globals.get(p.joints_root).ok()?))),
+                            });
+                            scan_events(clip, entity, prev, cur, f, &mut out);
+                        }
+                    } else if !last_overlay.is_empty() {
+                        last_overlay.remove(&entity);
                     }
                 }
             }

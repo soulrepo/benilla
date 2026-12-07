@@ -403,15 +403,15 @@ pub(super) fn run(
                     }
                     _ => target,
                 };
-                // Each candidate in priority order, through the model's baked fallback first.
-                let clip = cands
-                    .iter()
-                    .find_map(|&id| find_resolved(anims, id, catalog));
                 // Whether the base took a clip; only the lock refuses, skipping the bookkeeping.
                 let mut armed = true;
                 if drv.gait == Some(target) {
-                    // Already armed; the per-frame rate write keeps its rate.
-                } else if let Some(c) = clip {
+                    // Already armed; the per-frame rate write keeps its rate. Skip the linear
+                    // `find_resolved` clip scan on steady frames.
+                } else if let Some(c) = cands
+                    .iter()
+                    .find_map(|&id| find_resolved(anims, id, catalog))
+                {
                     // The death pose (`0x5fc563`) and the mount attach (`0x607b44`) arm past the
                     // lock in the reference; here they are gait targets, so they drop it first.
                     if target == DEATH || target == select::MOUNT {

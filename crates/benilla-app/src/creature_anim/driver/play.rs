@@ -223,14 +223,30 @@ pub(super) fn sync_base_rate(
     };
     if drv.frozen != Some(node) {
         drv.frozen = None;
-        if let Some(rate) = anims
-            .clips
-            .iter()
-            .find(|c| c.node == node)
-            .and_then(|c| select::scaled_rate(c, speed, model_scale))
-        {
-            if let Some(active) = player.animation_mut(node) {
-                active.set_speed(rate);
+        let graph_id = anims.graph.id();
+        let move_speed = match drv.rate_cache {
+            Some((cached_graph, cached_node, ms))
+                if cached_graph == graph_id && cached_node == node =>
+            {
+                ms
+            }
+            _ => {
+                let ms = anims
+                    .clips
+                    .iter()
+                    .find(|c| c.node == node)
+                    .filter(|c| select::is_rate_scaled(c))
+                    .map(|c| c.move_speed);
+                drv.rate_cache = Some((graph_id, node, ms));
+                ms
+            }
+        };
+        if let Some(ms) = move_speed {
+            let divisor = ms * model_scale.abs();
+            if divisor > 0.0 {
+                if let Some(active) = player.animation_mut(node) {
+                    active.set_speed(speed / divisor);
+                }
             }
         }
     }

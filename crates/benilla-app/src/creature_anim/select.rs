@@ -817,6 +817,12 @@ pub(super) fn playback_rate(clip: &AnimClip, speed: f32, model_scale: f32) -> f3
 /// [`playback_rate`], `Some` only where both guards pass, so the per-frame write spares clips
 /// other producers own (the combat 2×, the whiff 0.5×, an airborne 0×). Only the scale takes
 /// `abs()`: `moveSpeed` is signed, and a backwards gait (-2.5) must stay at 1×.
+/// Whether `clip` scales its playback rate by live movement speed (`0x5fe2f0`).
+#[inline]
+pub(super) fn is_rate_scaled(clip: &AnimClip) -> bool {
+    clip.move_speed > 0.0 && RATE_SCALED.contains(&clip.anim_id)
+}
+
 pub(super) fn scaled_rate(clip: &AnimClip, speed: f32, model_scale: f32) -> Option<f32> {
     let divisor = clip.move_speed * model_scale.abs();
     (divisor > 0.0 && RATE_SCALED.contains(&clip.anim_id)).then(|| speed / divisor)

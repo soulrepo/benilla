@@ -88,22 +88,45 @@ fn rebuild_edges(
 pub(super) fn refresh_live_display(
     mut commands: Commands,
     creatures: Option<Res<Creatures>>,
-    mut entities: Query<
-        (
-            Entity,
-            &Guid,
-            &mut NetEntity,
-            &ObjectStore,
-            &AppliedDisplay,
-            Option<&CollisionHeight>,
-            &Transform,
-        ),
-        // A torn-down unit is freed, not rebuilt (`0x464920`).
-        (
-            With<VisualAttached>,
-            Without<benilla_world::model_fade::DespawnFade>,
-        ),
-    >,
+    mut entities: ParamSet<(
+        Query<
+            (
+                Entity,
+                &Guid,
+                &mut NetEntity,
+                &ObjectStore,
+                &AppliedDisplay,
+                Option<&CollisionHeight>,
+                &Transform,
+            ),
+            // A torn-down unit is freed, not rebuilt (`0x464920`).
+            (
+                With<VisualAttached>,
+                Without<benilla_world::model_fade::DespawnFade>,
+            ),
+        >,
+        Query<
+            (
+                Entity,
+                &Guid,
+                &mut NetEntity,
+                &ObjectStore,
+                &AppliedDisplay,
+                Option<&CollisionHeight>,
+                &Transform,
+            ),
+            (
+                With<VisualAttached>,
+                Without<benilla_world::model_fade::DespawnFade>,
+                Or<(
+                    Changed<ObjectStore>,
+                    Changed<NetEntity>,
+                    Added<VisualAttached>,
+                    Without<CollisionHeight>,
+                )>,
+            ),
+        >,
+    )>,
     mut unattached: Query<
         &mut NetEntity,
         (
@@ -115,35 +138,47 @@ pub(super) fn refresh_live_display(
     mut swapped: MessageWriter<DisplaySwapped>,
     mut fx: super::spell_fx::RebuildFx,
     mut kit_sounds: MessageWriter<crate::creature_anim::SpellKitSound>,
+    mut rebuilt: Local<bevy::ecs::entity::EntityHashMap<(crate::lanes::Stamp, u32)>>,
 ) {
     // This frame's unit rebuilds, the latest of each unit's with the row it resolved: it ends
     // whatever came before it.
-    let mut rebuilt: bevy::ecs::entity::EntityHashMap<(crate::lanes::Stamp, u32)> = default();
+    rebuilt.clear();
     for r in rebuilds.read() {
         let latest = rebuilt.entry(r.entity).or_insert((r.at, r.display_id));
         if r.at >= latest.0 {
             *latest = (r.at, r.display_id);
         }
     }
-    for (&entity, &(at, row)) in &rebuilt {
-        // A unit with no body yet rebuilds all the same, short of the teardown: what it held
-        // ends, the morph latch replays, and the body built later is the row's.
-        if let Ok(mut net) = unattached.get_mut(entity) {
-            net.display_id = Some(row);
-            rebuild_edges(
-                &mut commands,
-                &mut fx,
-                &mut swapped,
-                &mut kit_sounds,
-                entity,
-                at,
-            );
+    let creatures_changed = creatures.as_ref().is_some_and(|c| c.is_changed());
+    let creatures_ref = creatures.as_deref();
+    if !rebuilt.is_empty() {
+        for (&entity, &(at, row)) in rebuilt.iter() {
+            // A unit with no body yet rebuilds all the same, short of the teardown: what it held
+            // ends, the morph latch replays, and the body built later is the row's.
+            if let Ok(mut net) = unattached.get_mut(entity) {
+                net.display_id = Some(row);
+                rebuild_edges(
+                    &mut commands,
+                    &mut fx,
+                    &mut swapped,
+                    &mut kit_sounds,
+                    entity,
+                    at,
+                );
+            }
         }
     }
-    for (entity, guid, mut net, store, applied, height, tf) in &mut entities {
+    let mut process = |entity: Entity,
+                       guid: &Guid,
+                       mut net: Mut<'_, NetEntity>,
+                       store: &ObjectStore,
+                       applied: &AppliedDisplay,
+                       height: Option<&CollisionHeight>,
+                       tf: &Transform,
+                       swap: Option<(crate::lanes::Stamp, u32)>| {
         // ── The display swap ─────────────────────────────────────────────────────────────────
         // A unit takes the row its update's rebuild resolved; only a unit's display is watched.
-        if let Some(&(at, to)) = rebuilt.get(&entity) {
+        if let Some((at, to)) = swap {
             info!(
                 "display swap: guid {:016x} {:?} {:?} -> {} (instant, the 0x60abe0 rebuild)",
                 guid.0, net.kind, applied.0, to
@@ -211,7 +246,7 @@ pub(super) fn refresh_live_display(
         // above; recomputed and diffed each frame, as no change gate covers both. It snaps to the
         // target scale: easing it would drag the depth lines through two seconds of depths.
         let prism = super::collision_height::prism_display_id(Some(store), net.display_id);
-        let h = collision_height_for(creatures.as_deref(), prism, net.scale);
+        let h = collision_height_for(creatures_ref, prism, net.scale);
         if height != Some(&h) {
             debug!(
                 "collision height restamp: guid {:016x} {:?} -> {:.3} (native display {:?}, \
@@ -224,6 +259,29 @@ pub(super) fn refresh_live_display(
                 net.scale
             );
             commands.entity(entity).insert(h);
+        }
+    };
+    if creatures_changed {
+        for (entity, guid, net, store, applied, height, tf) in entities.p0().iter_mut() {
+            let swap = rebuilt.get(&entity).copied();
+            process(entity, guid, net, store, applied, height, tf, swap);
+        }
+    } else {
+        // Apply any display swaps first (typically 0-2 entities), then scan only reactive
+        // changed/added entities instead of every attached unit in the city.
+        if !rebuilt.is_empty() {
+            let mut all = entities.p0();
+            for (&entity, &swap) in rebuilt.iter() {
+                if let Ok((entity, guid, net, store, applied, height, tf)) = all.get_mut(entity) {
+                    process(entity, guid, net, store, applied, height, tf, Some(swap));
+                }
+            }
+        }
+        for (entity, guid, net, store, applied, height, tf) in entities.p1().iter_mut() {
+            if rebuilt.contains_key(&entity) {
+                continue;
+            }
+            process(entity, guid, net, store, applied, height, tf, None);
         }
     }
 }

@@ -471,7 +471,7 @@ fn bake_seat_scale(
     joints: Query<&GlobalTransform, Without<MarkerSeat>>,
 ) {
     for (mut seat, parent, mut tf) in &mut seats {
-        if seat.scaled {
+        if seat.as_ref().scaled {
             continue;
         }
         let Ok(joint) = joints.get(parent.parent()) else {
@@ -492,7 +492,7 @@ fn bake_seat_scale(
 /// Re-seats every card from its seat's world placement. Runs in PostUpdate after propagation and
 /// before [`benilla_world::billboard::BillboardPlace`], so a card rides the same frame's seat.
 fn re_seat_cards(
-    seats: Query<&GlobalTransform, With<MarkerSeat>>,
+    seats: Query<Ref<GlobalTransform>, With<MarkerSeat>>,
     roots: Query<(&QuestMarkerRoot, &Children)>,
     mut cards: Query<(&mut BillboardCard, &MarkerCardPivot)>,
 ) {
@@ -501,10 +501,15 @@ fn re_seat_cards(
         let Ok(seat_global) = seats.get(seat_e) else {
             continue;
         };
-        let placement = seat_global.compute_transform();
+        let seat_changed = seat_global.is_changed();
+        let mut placement: Option<Transform> = None;
         for &child in children {
             if let Ok((mut card, pivot)) = cards.get_mut(child) {
-                card.re_place(placement, pivot.0);
+                if !seat_changed && !card.is_added() {
+                    continue;
+                }
+                let p = *placement.get_or_insert_with(|| seat_global.compute_transform());
+                card.re_place(p, pivot.0);
             }
         }
     }

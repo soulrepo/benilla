@@ -16,9 +16,21 @@ use bevy::prelude::*;
 use crate::rig_anim::RigPose;
 use crate::rig_palette::{rebase_origin, RigPalettes, RigSkin};
 
+/// Per-rider last-written version cache, auto-required by [`RigRider`] so `write_rig_riders` skips
+/// unchanged riders in O(1) without a `Local<EntityHashMap>` or `RemovedComponents` sweep.
+#[derive(Component, Default)]
+pub(crate) struct RigRiderCache {
+    valid: bool,
+    host_world_version: u32,
+    host_model_version: u32,
+    own_model_version: Option<u32>,
+    fallback_root_affine: Option<bevy::math::Affine3A>,
+}
+
 /// An attached model placed from a bone of `host`'s rig, in that rig's frame; it sits beside the
 /// [`crate::rig_palette::RigSkin`] that owns its palette slot, so both go on one despawn.
 #[derive(Component, Clone, Copy)]
+#[require(RigRiderCache)]
 pub struct RigRider {
     /// The rig this model hangs off.
     pub host: Entity,
@@ -37,39 +49,68 @@ pub struct RigRider {
 /// unit's riders cost a compare. A rider with its own pose, the ranged weapon the reference
 /// re-arms on `[CGUnit+0xd24]`'s instance (BowPull 160 at `$BWP`, BowRelease 161 or Stand 0 at
 /// `$BWR`), writes row `b` as `F × own.model[b] × ibp[b]`, every frame.
+#[allow(clippy::type_complexity)]
 pub(crate) fn write_rig_riders(
-    riders: Query<(Entity, &RigRider)>,
+    mut riders: Query<(
+        &mut RigRiderCache,
+        Ref<RigRider>,
+        Option<&RigPose>,
+        Option<&RigSkin>,
+    )>,
     poses: Query<&RigPose>,
-    skins: Query<&RigSkin>,
     frames: Query<&GlobalTransform>,
     ibps: Res<Assets<SkinnedMeshInverseBindposes>>,
     // Row scratch for the posed arm, reused across frames and riders.
     mut scratch: Local<Vec<GlobalTransform>>,
     mut palettes: ResMut<RigPalettes>,
 ) {
-    for (entity, rider) in &riders {
+    for (mut cache, rider, own_pose, own_skin) in &mut riders {
         let Ok(pose) = poses.get(rider.host) else {
-            continue;
-        };
-        // `joints_root`, never the host entity: the rig's frame is the seat anchor when mounted
-        // and the conform node when terrain-tilted, and the body's rows are written from it too.
-        let Ok(root_g) = frames.get(pose.joints_root) else {
             continue;
         };
         let Some(bone) = pose.model.get(rider.bone as usize) else {
             continue;
         };
-        let origin = rebase_origin(root_g.translation());
-        let mut basis = root_g.affine();
+        let own_pose = own_pose.filter(|own| !own.model.is_empty());
+        let own_ver = own_pose.map(|own| own.model_version);
+        let (root_affine, origin, used_finalize_cache) =
+            if let Some(root_affine) = pose.last_root_affine {
+                if !rider.is_changed()
+                    && cache.valid
+                    && cache.fallback_root_affine.is_none()
+                    && cache.host_world_version == pose.world_version
+                    && cache.host_model_version == pose.model_version
+                    && cache.own_model_version == own_ver
+                {
+                    continue;
+                }
+                (root_affine, pose.palette_origin, true)
+            } else {
+                // Standalone test or pre-finalize fallback: read `joints_root`'s `GlobalTransform`.
+                let Ok(root_g) = frames.get(pose.joints_root) else {
+                    continue;
+                };
+                let root_affine = root_g.affine();
+                if !rider.is_changed()
+                    && cache.valid
+                    && cache.host_model_version == pose.model_version
+                    && cache.own_model_version == own_ver
+                    && cache.fallback_root_affine == Some(root_affine)
+                {
+                    continue;
+                }
+                (root_affine, rebase_origin(root_g.translation()), false)
+            };
+        let mut basis = root_affine;
         basis.translation -= bevy::math::Vec3A::from(origin);
-        let frame = basis * *bone * bevy::math::Affine3A::from_translation(rider.local);
+        let mut frame = basis * *bone;
+        if rider.local != Vec3::ZERO {
+            frame.translation += frame.matrix3 * bevy::math::Vec3A::from(rider.local);
+        }
         // A prop with its own pose: its bone frames compose onto the placement and are written as
         // a body's rows.
-        let posed = poses
-            .get(entity)
-            .ok()
-            .filter(|own| !own.model.is_empty())
-            .zip(skins.get(entity).ok())
+        let posed = own_pose
+            .zip(own_skin)
             .and_then(|(own, skin)| Some((own, skin, ibps.get(&skin.ibp)?)));
         match posed {
             Some((own, skin, ibp)) => {
@@ -79,6 +120,16 @@ pub(crate) fn write_rig_riders(
             }
             None => palettes.write_rider(rider.slot, frame, origin),
         }
+        let c = cache.bypass_change_detection();
+        c.valid = true;
+        c.host_world_version = pose.world_version;
+        c.host_model_version = pose.model_version;
+        c.own_model_version = own_ver;
+        c.fallback_root_affine = if used_finalize_cache {
+            None
+        } else {
+            Some(root_affine)
+        };
     }
 }
 

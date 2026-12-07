@@ -49,6 +49,20 @@ impl AlphaSeq {
     fn is_empty(&self) -> bool {
         self.color.is_none() && self.weight.is_none()
     }
+
+    /// True when neither channel varies over time (no keys, single key, zero period, or all keys
+    /// bit-identical), so an unhosted instance pinned to this sequence never changes from t = 0.
+    pub fn is_constant(&self) -> bool {
+        let const_scalar = |a: &ScalarAnim| {
+            a.period <= 0.0
+                || a.keys.len() <= 1
+                || a.keys
+                    .first()
+                    .is_some_and(|(_, v0)| a.keys.iter().all(|(_, v)| v.to_bits() == v0.to_bits()))
+        };
+        self.color.as_ref().is_none_or(const_scalar)
+            && self.weight.as_ref().is_none_or(const_scalar)
+    }
 }
 
 /// A batch's animated alpha for the whole model, one [`AlphaSeq`] per file sequence slot (the
@@ -100,6 +114,15 @@ impl AlphaAnim {
                 .flatten()
                 .any(|a| a.keys.iter().any(|&(_, v)| v <= 0.0))
         })
+    }
+
+    /// True when every sequence slot is constant and produces the same bit-identical value at
+    /// `t = 0`, so even a hosted instance that switches sequences can freeze at spawn.
+    pub fn is_always_constant(&self) -> bool {
+        let base = self.sample(None, 0.0, 0.0).to_bits();
+        self.per_seq
+            .iter()
+            .all(|s| s.is_constant() && s.sample(0.0, 0.0).to_bits() == base)
     }
 }
 

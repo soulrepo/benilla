@@ -64,6 +64,8 @@ pub struct RigPalettes {
     rows: Arc<Vec<[f32; 4]>>,
     /// The row buffer retired by the last clone (`rows_make_mut`), reused once unshared.
     spare: Option<Arc<Vec<[f32; 4]>>>,
+    /// Reusable staging buffer for packed dirty palette rows handed to the render world.
+    staged_spare: Option<Arc<Vec<[f32; 4]>>>,
     /// Slot → base bone index. Slot 0 is the tag's "no rig" sentinel and never allocated.
     table: Arc<Vec<u32>>,
     /// Slot → the world position its rows are measured from, written with the rows.
@@ -101,6 +103,7 @@ impl Default for RigPalettes {
         Self {
             rows: Arc::new(vec![[0.0; 4]; 3 * MAX_PALETTE_BONES]),
             spare: None,
+            staged_spare: None,
             table: Arc::new(vec![0; MAX_RIG_SLOTS]),
             origins: Arc::new(vec![[0.0; 4]; MAX_RIG_SLOTS]),
             origin_generation: 0,
@@ -353,7 +356,20 @@ impl RigPalettes {
             &mut self.cost_copy_us,
         );
         for b in 0..n as usize {
-            let m = worlds[b].affine() * Affine3A::from_mat4(ibp[b]);
+            let ibp_m = &ibp[b];
+            let w = worlds[b].affine();
+            let m = if ibp_m.x_axis == Vec4::X
+                && ibp_m.y_axis == Vec4::Y
+                && ibp_m.z_axis == Vec4::Z
+            {
+                Affine3A {
+                    matrix3: w.matrix3,
+                    translation: w.matrix3 * bevy::math::Vec3A::from(ibp_m.w_axis.truncate())
+                        + w.translation,
+                }
+            } else {
+                w * Affine3A::from_mat4(*ibp_m)
+            };
             let (m3, t) = (m.matrix3, m.translation);
             let r = 3 * (base as usize + b);
             rows[r] = [m3.x_axis.x, m3.y_axis.x, m3.z_axis.x, t.x];
@@ -364,6 +380,36 @@ impl RigPalettes {
             let mirrored = self.mirrored.get(slot as usize).copied().unwrap_or(false);
             self.dirty.push((base, n, mirrored));
         }
+    }
+
+    /// Write precomputed rig-relative palette rows (`3 * n` entries) into `rig`'s slice.
+    pub(crate) fn write_rig_rows(
+        &mut self,
+        rig: &RigSkin,
+        src_rows: &[[f32; 4]],
+        n: u32,
+        origin: Vec3,
+    ) {
+        let n = n.min(rig.len).min((src_rows.len() / 3) as u32);
+        let (slot, base) = (rig.slot, rig.base);
+        self.cost_rows += n;
+        self.set_origin(slot, origin);
+        if n == 0 {
+            return;
+        }
+        let wm = self.bone_watermark();
+        let rows = rows_make_mut(
+            &mut self.rows,
+            &mut self.spare,
+            wm,
+            &mut self.cost_copies,
+            &mut self.cost_copy_us,
+        );
+        let dst0 = 3 * base as usize;
+        let count = 3 * n as usize;
+        rows[dst0..dst0 + count].copy_from_slice(&src_rows[..count]);
+        let mirrored = self.mirrored.get(slot as usize).copied().unwrap_or(false);
+        self.dirty.push((base, n, mirrored));
     }
 
     /// The rider write: every row of `slot` gets one rigid frame in the host rig's space (a model
@@ -416,6 +462,22 @@ impl RigPalettes {
         // Push the origin table to the mirrors unconditionally: the generation only moves for an
         // already-mirrored slot, so an origin written before this call would never reach them.
         self.origin_mirror_generation += 1;
+    }
+
+    /// Zero-allocation read of a slot's rig origin and contiguous 3×4 joint rows (`3 * len`
+    /// `[f32; 4]` rows, row-major affine per bone in rig-relative space).
+    pub fn slot_rows(&self, slot: u16, bones: usize) -> Option<(Vec3, &[[f32; 4]])> {
+        let s = slot as usize;
+        let len = (*self.slot_len.get(s)? as usize).min(bones);
+        if len == 0 {
+            return None;
+        }
+        let base = *self.table.get(s)? as usize;
+        let start = 3 * base;
+        let end = start + 3 * len;
+        let rows = self.rows.get(start..end)?;
+        let o = *self.origins.get(s)?;
+        Some((Vec3::new(o[0], o[1], o[2]), rows))
     }
 
     /// The mouseover picker's read: the slot's world-space palette, origin added back.
@@ -642,13 +704,20 @@ fn compute_rig_palettes(
     }
 }
 
-/// The render-world mirror: `Arc` bumps and the frame's dirty ranges.
+/// The render-world mirror: packed dirty rows and `Arc`-shared slot/origin tables.
+/// Keeping the full `RigPalettes::rows` table unshared avoids a per-frame copy-on-write clone
+/// of every live and parked rig's rows on the main thread.
 #[derive(Resource, Clone, ExtractResource)]
 struct RigPaletteExtract {
-    rows: Arc<Vec<[f32; 4]>>,
+    /// Packed dirty rows for this frame's coalesced bone ranges (`3 * len` per range).
+    staged_rows: Arc<Vec<[f32; 4]>>,
+    /// Coalesced `(dst_base_bone, len_bones, src_row_offset)` for the shared world buffer.
+    staged_all: Arc<Vec<(u32, u32, usize)>>,
+    /// Coalesced `(dst_base_bone, len_bones, src_row_offset)` for booth mirror buffers.
+    staged_mirrored: Arc<Vec<(u32, u32, usize)>>,
     table: Arc<Vec<u32>>,
     origins: Arc<Vec<[f32; 4]>>,
-    dirty: Arc<Vec<(u32, u32, bool)>>,
+    dirty_generation: u64,
     table_generation: u64,
     origin_generation: u64,
     origin_mirror_generation: u64,
@@ -657,10 +726,12 @@ struct RigPaletteExtract {
 impl Default for RigPaletteExtract {
     fn default() -> Self {
         Self {
-            rows: Arc::new(Vec::new()),
+            staged_rows: Arc::new(Vec::new()),
+            staged_all: Arc::new(Vec::new()),
+            staged_mirrored: Arc::new(Vec::new()),
             table: Arc::new(Vec::new()),
             origins: Arc::new(Vec::new()),
-            dirty: Arc::new(Vec::new()),
+            dirty_generation: 0,
             // != RigPalettes' initial 0, so the first publish uploads even an empty table.
             table_generation: u64::MAX,
             origin_generation: u64::MAX,
@@ -669,7 +740,51 @@ impl Default for RigPaletteExtract {
     }
 }
 
-/// Main world, after the compute: hand the frame's dirty ranges and the shared rows to extraction.
+/// Pack coalesced dirty ranges from `p.rows` into a compact staging buffer without sharing `p.rows`.
+fn stage_dirty_rows(
+    p: &mut RigPalettes,
+    prev_staged: &mut Arc<Vec<[f32; 4]>>,
+) -> (Arc<Vec<(u32, u32, usize)>>, Arc<Vec<(u32, u32, usize)>>) {
+    let dirty = std::mem::take(&mut p.dirty);
+    let all_ranges = coalesce_ranges(dirty.iter().map(|&(b, l, _)| (b, l)).collect());
+    let mirrored_ranges = coalesce_ranges(
+        dirty
+            .iter()
+            .filter(|&&(_, _, m)| m)
+            .map(|&(b, l, _)| (b, l))
+            .collect(),
+    );
+    let total_rows: usize = all_ranges.iter().map(|&(_, l)| 3 * l as usize).sum();
+    let mut staged = match p.staged_spare.take().and_then(|a| Arc::try_unwrap(a).ok()) {
+        Some(mut v) => {
+            v.clear();
+            v
+        }
+        None => Vec::with_capacity(total_rows),
+    };
+    staged.reserve(total_rows.saturating_sub(staged.capacity()));
+    let mut staged_all: Vec<(u32, u32, usize)> = Vec::with_capacity(all_ranges.len());
+    for &(base, len) in &all_ranges {
+        let src0 = 3 * base as usize;
+        let count = 3 * len as usize;
+        let off = staged.len();
+        staged.extend_from_slice(&p.rows[src0..src0 + count]);
+        staged_all.push((base, len, off));
+    }
+    let mut staged_mirrored: Vec<(u32, u32, usize)> = Vec::with_capacity(mirrored_ranges.len());
+    for &(m_base, m_len) in &mirrored_ranges {
+        if let Some(&(a_base, _, a_off)) = staged_all
+            .iter()
+            .find(|&&(ab, al, _)| ab <= m_base && m_base + m_len <= ab + al)
+        {
+            staged_mirrored.push((m_base, m_len, a_off + 3 * (m_base - a_base) as usize));
+        }
+    }
+    p.staged_spare = Some(std::mem::replace(prev_staged, Arc::new(staged)));
+    (Arc::new(staged_all), Arc::new(staged_mirrored))
+}
+
+/// Main world, after the compute: pack only dirty palette rows and hand tables to extraction.
 fn publish_rig_palettes(mut palettes: ResMut<RigPalettes>, mut out: ResMut<RigPaletteExtract>) {
     if palettes.dirty.is_empty()
         && out.table_generation == palettes.table_generation
@@ -688,12 +803,20 @@ fn publish_rig_palettes(mut palettes: ResMut<RigPalettes>, mut out: ResMut<RigPa
         );
         (p.cost_copies, p.cost_copy_us, p.cost_rows) = (0, 0.0, 0);
     }
-    out.rows = Arc::clone(&p.rows);
-    out.table = Arc::clone(&p.table);
-    out.origins = Arc::clone(&p.origins);
-    out.dirty = Arc::new(std::mem::take(&mut p.dirty));
-    out.table_generation = p.table_generation;
-    out.origin_generation = p.origin_generation;
+    if !p.dirty.is_empty() {
+        let (all, mirrored) = stage_dirty_rows(p, &mut out.staged_rows);
+        out.staged_all = all;
+        out.staged_mirrored = mirrored;
+        out.dirty_generation = out.dirty_generation.wrapping_add(1);
+    }
+    if out.table_generation != p.table_generation {
+        out.table = Arc::clone(&p.table);
+        out.table_generation = p.table_generation;
+    }
+    if out.origin_generation != p.origin_generation {
+        out.origins = Arc::clone(&p.origins);
+        out.origin_generation = p.origin_generation;
+    }
     out.origin_mirror_generation = p.origin_mirror_generation;
 }
 
@@ -703,7 +826,7 @@ pub struct RigPaletteMirrors(
     pub std::collections::HashMap<&'static str, bevy::render::render_resource::Buffer>,
 );
 
-/// What the last upload put on the GPU; `dirty` is the published `Arc`'s pointer.
+/// What the last upload put on the GPU.
 #[derive(Default)]
 struct UploadedGenerations {
     table: Option<u64>,
@@ -723,9 +846,8 @@ fn upload_rig_palettes(
 ) {
     let Some(data) = data else { return };
     // The extract clones every frame, so gate on content.
-    let dirty_ptr = Arc::as_ptr(&data.dirty) as u64;
     let table_new = last.table != Some(data.table_generation);
-    let dirty_new = last.dirty != dirty_ptr && !data.dirty.is_empty();
+    let dirty_new = last.dirty != data.dirty_generation && !data.staged_all.is_empty();
     // The 32 KB origin table is written whole; the mirrors gate on their own generation.
     let origin_new = last.origin != Some(data.origin_generation) && !data.origins.is_empty();
     let origin_mirror_new =
@@ -735,22 +857,13 @@ fn upload_rig_palettes(
     }
     *last = UploadedGenerations {
         table: Some(data.table_generation),
-        dirty: dirty_ptr,
+        dirty: data.dirty_generation,
         origin: Some(data.origin_generation),
         origin_mirror: Some(data.origin_mirror_generation),
     };
     let cost_t0 = rig_cost_enabled().then(std::time::Instant::now);
     let mut cost_calls = 0u32;
     let mut cost_bytes = 0u64;
-    // Coalesce first: each `write_buffer` call costs far more than its bytes.
-    let all = coalesce_ranges(data.dirty.iter().map(|&(b, l, _)| (b, l)).collect());
-    let mirrored_only = coalesce_ranges(
-        data.dirty
-            .iter()
-            .filter(|&&(_, _, m)| m)
-            .map(|&(b, l, _)| (b, l))
-            .collect(),
-    );
     // Every target takes the slot table; the booth mirrors take only the mirrored ranges.
     let targets = shared
         .iter()
@@ -778,9 +891,13 @@ fn upload_rig_palettes(
             cost_bytes += rig_origin_region_bytes();
         }
         if dirty_new {
-            let ranges = if mirror_only { &mirrored_only } else { &all };
-            for &(base, len) in ranges {
-                let rows = &data.rows[3 * base as usize..3 * (base + len) as usize];
+            let ranges = if mirror_only {
+                &data.staged_mirrored
+            } else {
+                &data.staged_all
+            };
+            for &(base, len, src_off) in ranges.iter() {
+                let rows = &data.staged_rows[src_off..src_off + 3 * len as usize];
                 queue.write_buffer(
                     buffer,
                     palette_region_offset() + base as u64 * BONE_BYTES,

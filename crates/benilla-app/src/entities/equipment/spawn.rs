@@ -91,6 +91,30 @@ impl SeatWriters<'_, '_> {
     }
 }
 
+/// ZST marker on an attached item root whose children/components read its `GlobalTransform` and
+/// therefore require a live [`benilla_world::rig_anim::RigAnchor`] parent (enchant glows,
+/// bowstrings, fishing tips, billboard cards, emitters/ribbons/lights, item rigs, or slotless
+/// static meshes). Pure [`benilla_world::rig_rider::RigRider`] equipment (most helms, shoulders,
+/// shields, and weapons) parents directly under `pose.joints_root`, avoiding per-frame
+/// `RigAnchor` transform dirtying and whole-unit Bevy transform re-propagation.
+#[derive(Component)]
+pub(in crate::entities) struct NeedsBoneAnchor;
+
+type AttachUnitRow<'w> = (
+    &'w HeldItems,
+    &'w BoneAttach,
+    Option<&'w mut HeldAttached>,
+    Entity,
+    Option<&'w UnitAppearFade>,
+    Option<&'w benilla_world::interior::BodyBakeCenter>,
+    Option<&'w Transform>,
+    // The wearer's slot, which a slotless item's parts carry so the body tint reaches them;
+    // an attached model inherits its parent's computed colours (`0x714000`).
+    Option<&'w benilla_world::rig_palette::RigSkin>,
+    // The attach joint spawns on demand from the live pose, never the rest pose.
+    Option<&'w mut benilla_world::rig_anim::RigPose>,
+);
+
 /// Spawn each changed slot's item model under its attachment's joint once the model has built.
 /// The diff is per slot, and a new attach point alone moves the root: the reference's sheath
 /// paths touch only the weapon and quiver ids (`0x611770`) and stow a melee weapon by re-parenting
@@ -98,38 +122,53 @@ impl SeatWriters<'_, '_> {
 #[allow(clippy::type_complexity)]
 pub(in crate::entities) fn attach_held_items(
     mut commands: Commands,
-    mut units: Query<
-        (
-            &HeldItems,
-            &BoneAttach,
-            Option<&mut HeldAttached>,
-            Entity,
-            Option<&UnitAppearFade>,
-            Option<&benilla_world::interior::BodyBakeCenter>,
-            Option<&Transform>,
-            // The wearer's slot, which a slotless item's parts carry so the body tint reaches them;
-            // an attached model inherits its parent's computed colours (`0x714000`).
-            Option<&benilla_world::rig_palette::RigSkin>,
-            // The attach joint spawns on demand from the live pose, never the rest pose.
-            Option<&mut benilla_world::rig_anim::RigPose>,
-        ),
-        // A torn-down wearer gets no new item model: the reference frees it at once (`0x464920`).
-        Without<benilla_world::model_fade::DespawnFade>,
-    >,
+    mut units: ParamSet<(
+        Query<AttachUnitRow<'static>, Without<benilla_world::model_fade::DespawnFade>>,
+        Query<
+            AttachUnitRow<'static>,
+            (
+                Without<benilla_world::model_fade::DespawnFade>,
+                Or<(
+                    Changed<HeldItems>,
+                    Changed<BoneAttach>,
+                    Added<benilla_world::rig_anim::RigPose>,
+                    Without<HeldAttached>,
+                )>,
+            ),
+        >,
+    )>,
     held: Option<Res<ItemDisplays>>,
     time: Res<Time>,
     mut seats: SeatWriters,
     // A move keeps the item alive but changes the bone its palette frame is composed from.
-    mut movers: Query<&mut benilla_world::rig_rider::RigRider>,
+    mut movers: Query<(&mut benilla_world::rig_rider::RigRider, Has<NeedsBoneAnchor>)>,
+    anchored_only: Query<(), (With<NeedsBoneAnchor>, Without<benilla_world::rig_rider::RigRider>)>,
     mut palettes: ResMut<benilla_world::rig_palette::RigPalettes>,
 ) {
     let Some(held) = held else {
         return;
     };
+    let held_changed = held.is_changed();
     let now = time.elapsed_secs();
-    for (items, bones, attached, entity, unit_fade, body_center, unit_tf, skin, mut pose) in
-        &mut units
-    {
+    let mut process = |(items, bones, attached, entity, unit_fade, body_center, unit_tf, skin, mut pose): (
+        &HeldItems,
+        &BoneAttach,
+        Option<Mut<'_, HeldAttached>>,
+        Entity,
+        Option<&UnitAppearFade>,
+        Option<&benilla_world::interior::BodyBakeCenter>,
+        Option<&Transform>,
+        Option<&benilla_world::rig_palette::RigSkin>,
+        Option<Mut<'_, benilla_world::rig_anim::RigPose>>,
+    )| {
+        // When invoked via the full scan (`held_changed`), skip already-settled wearers immediately.
+        if held_changed
+            && attached
+                .as_ref()
+                .is_some_and(|a| !a.has_pending && a.applied == *items)
+        {
+            return;
+        }
         // The reference fades a unit and its attachments as one, so a late part joins the ramp.
         let ctx = WearerCtx {
             wearer: entity,
@@ -142,19 +181,25 @@ pub(in crate::entities) fn attach_held_items(
         };
         // A slot whose model has not built stays unapplied, and attaches once it has.
         let mut next = items.clone();
+        let mut has_pending = pose.is_none();
         for slot in next.slots.iter_mut() {
-            let ready = slot.is_some_and(|hs| {
-                held.models
+            if let Some(hs) = *slot {
+                let ready = held
+                    .models
                     .get(&(hs.display, hs.kind))
                     .and_then(|dm| dm.parts.as_ref())
-                    .is_some()
-            });
-            if !ready {
-                *slot = None;
+                    .is_some();
+                if !ready {
+                    *slot = None;
+                    has_pending = true;
+                }
             }
         }
-        if attached.as_ref().is_some_and(|a| a.applied == next) {
-            continue;
+        if attached
+            .as_ref()
+            .is_some_and(|a| a.applied == next && a.has_pending == has_pending)
+        {
+            return;
         }
         let (applied, mut roots) = attached.as_ref().map_or_else(
             || (HeldItems::default(), [None; ATTACH_SLOTS]),
@@ -183,6 +228,21 @@ pub(in crate::entities) fn attach_held_items(
                         .get(&n.attach)
                         .zip(ctx.bones.points.get(&w.attach))
                     {
+                        let needs_anchor = movers
+                            .get(root)
+                            .map_or_else(|_| anchored_only.contains(root), |(_, a)| a);
+                        if !needs_anchor {
+                            if let Ok((mut rider, _)) = movers.get_mut(root) {
+                                rider.bone = bone;
+                                rider.local = offset;
+                            }
+                            seats.reseat(root, bone, n.attach, offset - old);
+                            debug!(
+                                "held move: unit {entity} display {} → attach {} (bone {bone})",
+                                n.display, n.attach
+                            );
+                            continue;
+                        }
                         if let Some(joint) = pose
                             .as_mut()
                             .and_then(|p| p.anchor_for(&mut commands, entity, bone))
@@ -192,7 +252,7 @@ pub(in crate::entities) fn attach_held_items(
                                 .entity(root)
                                 .insert(Transform::from_translation(offset));
                             // The rider's frame is composed from (bone, offset): carry it too.
-                            if let Ok(mut rider) = movers.get_mut(root) {
+                            if let Ok((mut rider, _)) = movers.get_mut(root) {
                                 rider.bone = bone;
                                 rider.local = offset;
                             }
@@ -221,16 +281,29 @@ pub(in crate::entities) fn attach_held_items(
                     &hs,
                 )
             });
+            if wants.is_some() && root.is_none() {
+                has_pending = true;
+            }
         }
         let applied = HeldAttached {
             applied: next,
             spawned: roots,
+            has_pending,
         };
         match attached {
             Some(mut a) => *a = applied,
             None => {
                 commands.entity(entity).insert(applied);
             }
+        }
+    };
+    if held_changed {
+        for row in units.p0().iter_mut() {
+            process(row);
+        }
+    } else {
+        for row in units.p1().iter_mut() {
+            process(row);
         }
     }
 }
@@ -250,10 +323,70 @@ fn spawn_slot(
     let dm = held.models.get(&(hs.display, hs.kind))?;
     let parts = dm.parts.as_ref()?;
     let &(bone, offset) = bones.points.get(&hs.attach)?;
-    let joint = pose?.anchor_for(commands, entity, bone)?;
+    let pose = pose?;
+    // Pre-allocate the rider palette skin when eligible so we know upfront whether this item
+    // renders purely through `RigRider` (parenting directly under `pose.joints_root` without a
+    // per-frame-mutated `RigAnchor`) or needs a live bone anchor for static meshes / world FX.
+    let flexes = slot_idx == 2
+        && !dm.skeleton.joints.is_empty()
+        && dm.animations.as_ref().is_some_and(|a| {
+            a.owns(crate::ranged_flex::BOW_PULL) || a.owns(crate::ranged_flex::BOW_RELEASE)
+        });
+    let idle_poses = !dm.skeleton.joints.is_empty()
+        && dm
+            .animations
+            .as_ref()
+            .is_some_and(|a| a.posing_idle().is_some());
+    let posed = flexes || idle_poses;
+    let will_try_item_rig = dm.inverse_bindposes.is_some()
+        && dm.welds_billboard()
+        && !dm.skeleton.joints.is_empty();
+    let pre_rider_skin = if !will_try_item_rig
+        && !dm.skeleton.joints.is_empty()
+        && parts
+            .iter()
+            .any(|p| p.billboard.is_none() && p.skinned_mesh.is_some())
+    {
+        benilla_world::rig_palette::RigSkin::allocate_bones(
+            palettes,
+            dm.skeleton.joints.len() as u32,
+            if posed {
+                dm.inverse_bindposes.clone().unwrap_or_default()
+            } else {
+                Handle::default()
+            },
+        )
+    } else {
+        None
+    };
+    let has_bowstring =
+        slot_idx == 2 && hs.attach == attach_id::HAND_LEFT && dm.string_anchors.is_some();
+    let has_fishing_tip = slot_idx == 0 && dm.cch_marker.is_some();
+    let has_billboard_cards = parts.iter().any(|p| p.billboard.is_some());
+    let needs_anchor = hs.visual != NO_GLOW
+        || has_bowstring
+        || has_fishing_tip
+        || will_try_item_rig
+        || pre_rider_skin.is_none()
+        || has_billboard_cards
+        || !dm.emitters.is_empty()
+        || !dm.ribbons.is_empty()
+        || !dm.lights.is_empty();
+    let parent_entity = if needs_anchor {
+        pose.anchor_for(commands, entity, bone)?
+    } else {
+        if (bone as usize) >= pose.model.len() {
+            return None;
+        }
+        pose.joints_root
+    };
     let root = commands
         .spawn((
-            Transform::from_translation(offset),
+            if needs_anchor {
+                Transform::from_translation(offset)
+            } else {
+                Transform::IDENTITY
+            },
             Visibility::default(),
             // Chained to the wearer (`0x712f70` sets `[model+0x1cc]`): the wearer's render alpha
             // multiplies everything under this root, glow instances included.
@@ -261,7 +394,10 @@ fn spawn_slot(
         ))
         .vis_chain_only()
         .id();
-    commands.entity(joint).add_child(root);
+    if needs_anchor {
+        commands.entity(root).insert(NeedsBoneAnchor);
+    }
+    commands.entity(parent_entity).add_child(root);
     // The glow hangs off the item's own attachment points, so it lives and dies with this root.
     if hs.visual != NO_GLOW {
         commands
@@ -308,23 +444,6 @@ fn spawn_slot(
                 .insert(crate::fishing_line::FishingPoleTip { owner: entity, tip });
         }
     }
-    // The ranged prop (`[CGUnit+0xd24]`) animates off the body's `$BWP`/`$BWR` keys: BowPull (160)
-    // on the pull, then Stand or BowRelease (161), a firearm's muzzle blast (`crate::ranged_flex`).
-    // So it gets a pose, a player and bone anchors; only bows, crossbows and firearms author them.
-    let flexes = slot_idx == 2
-        && !dm.skeleton.joints.is_empty()
-        && dm.animations.as_ref().is_some_and(|a| {
-            a.owns(crate::ranged_flex::BOW_PULL) || a.owns(crate::ranged_flex::BOW_RELEASE)
-        });
-    // Every M2 is armed with animation 0 at load (`0x710153`-`0x71019b`), else its first record's
-    // id, and an attached model is animated by its parent's pass (`0x718684`, `0x71875c`): an item
-    // whose idle poses a bone (`ModelAnimations::posing_idle`) is posed from it.
-    let idle_poses = !dm.skeleton.joints.is_empty()
-        && dm
-            .animations
-            .as_ref()
-            .is_some_and(|a| a.posing_idle().is_some());
-    let posed = flexes || idle_poses;
     // The item rig, for geometry welded to a billboard bone (an R14 pauldron's spikes): the
     // reference billboards an attached model like a standalone one (`0x718657`..`0x71876f`),
     // blending the bone's camera-replaced row per vertex (`0x71a460`). All seven such models are
@@ -357,26 +476,7 @@ fn spawn_slot(
     // jitter. A boneless display, or a full palette, keeps the static mesh.
     let rider = match item_rig {
         Some(_) => None,
-        // Only when some drawn part has a skinned twin to index the slot.
-        None => (!dm.skeleton.joints.is_empty()
-            && parts
-                .iter()
-                .any(|p| p.billboard.is_none() && p.skinned_mesh.is_some()))
-        .then(|| {
-            benilla_world::rig_palette::RigSkin::allocate_bones(
-                palettes,
-                dm.skeleton.joints.len() as u32,
-                // A resting rider's rows are the placement alone; a posed prop's are
-                // `F × model[b] × ibp[b]`.
-                if posed {
-                    dm.inverse_bindposes.clone().unwrap_or_default()
-                } else {
-                    Handle::default()
-                },
-            )
-        })
-        .flatten()
-        .map(|skin| {
+        None => pre_rider_skin.map(|skin| {
             let slot = skin.slot;
             commands.entity(root).insert((
                 skin,
@@ -1701,29 +1801,35 @@ mod tests {
             app.world().get_entity(shoulder_root).is_ok(),
             "…and its root really is alive: every effect riding it survives the swap"
         );
+        // Pure `RigRider` items stay parented directly under `joints_root` without minting a
+        // per-frame-mutated `RigAnchor`; their `RigRider` and `PortraitRider` carry the move.
         assert_eq!(
             app.world()
                 .entity(weapon)
                 .get::<ChildOf>()
                 .map(|c| c.parent()),
-            app.world()
-                .entity(wearer)
-                .get::<benilla_world::rig_anim::RigPose>()
-                .unwrap()
-                .anchors
-                .iter()
-                .find(|&&(b, _)| b == 2)
-                .map(|&(_, j)| j),
-            "re-parented onto the sheath point's joint"
+            Some(
+                app.world()
+                    .entity(wearer)
+                    .get::<benilla_world::rig_anim::RigPose>()
+                    .unwrap()
+                    .joints_root
+            ),
+            "pure RigRider weapon stays under joints_root without a RigAnchor"
         );
-        assert_eq!(
-            app.world()
-                .entity(weapon)
-                .get::<Transform>()
-                .unwrap()
-                .translation,
-            BACK_AT,
-            "…at the new attach point's offset"
+        let anchors = &app
+            .world()
+            .entity(wearer)
+            .get::<benilla_world::rig_anim::RigPose>()
+            .unwrap()
+            .anchors;
+        assert!(
+            !anchors.iter().any(|&(bone, _)| bone == 1 || bone == 2),
+            "no RigAnchor minted for pure RigRider weapon (hand bone 1 or back bone 2)"
+        );
+        assert!(
+            anchors.iter().any(|&(bone, _)| bone == 3),
+            "shoulder with particle emitter keeps its RigAnchor on bone 3"
         );
         let seat = app
             .world_mut()
