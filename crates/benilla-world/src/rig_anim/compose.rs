@@ -5,6 +5,7 @@
 //! subtrees. The arm runs in both passes, each on its own chain, so it is not applied twice; it
 //! must run in the model pass, since the anchors are seated from it.
 
+use bevy::math::Affine3A;
 use bevy::mesh::skinning::SkinnedMeshInverseBindposes;
 use bevy::prelude::*;
 
@@ -31,7 +32,7 @@ fn compose_rig_models(
 ) {
     // Parallel with fixed small batches so 150-bone players spread evenly across threads.
     rigs.par_iter_mut()
-        .batching_strategy(bevy::ecs::batching::BatchingStrategy::fixed(4))
+        .batching_strategy(bevy::ecs::batching::BatchingStrategy::fixed(16))
         .for_each(|rig| {
         if !rig.pose_dirty || rig.lod_skip {
             return;
@@ -83,6 +84,7 @@ fn shift(g: GlobalTransform, origin: Vec3) -> GlobalTransform {
 #[allow(clippy::too_many_arguments)]
 fn rig_worlds_slices(
     locals: &[Transform],
+    model: Option<&[Affine3A]>,
     parents: &[i16],
     arms: &[Option<benilla_formats::ParentArm>],
     binds: &[Vec3],
@@ -97,8 +99,18 @@ fn rig_worlds_slices(
     worlds.reserve(n.saturating_sub(worlds.capacity()));
     touched.clear();
     touched.resize(n, false);
+    let root_aff = root_g.affine();
     for i in 0..n {
         let parent = usize::try_from(parents[i]).ok().filter(|&p| p < i);
+        let parent_touched = parent.is_some_and(|p| touched[p]);
+        // Untouched bone with neither arm nor billboard: reuse the already-composed model affine
+        // when the caller guarantees `rig.compose()` has already run for this pose.
+        if let Some(model_mats) = model {
+            if arms[i].is_none() && kinds[i].is_none() && !parent_touched {
+                worlds.push(GlobalTransform::from(root_aff * model_mats[i]));
+                continue;
+            }
+        }
         let parent_world = match parent {
             Some(p) => worlds[p],
             None => root_g,
@@ -110,7 +122,7 @@ fn rig_worlds_slices(
                 GlobalTransform::from(parent_arm_matrix(
                     arm,
                     parent_world.affine(),
-                    root_g.affine(),
+                    root_aff,
                     binds[i],
                 ))
             }
@@ -126,7 +138,7 @@ fn rig_worlds_slices(
             });
             touched[i] = true;
         } else if !touched[i] {
-            touched[i] = parent.is_some_and(|p| touched[p]);
+            touched[i] = parent_touched;
         }
         worlds.push(g);
     }
@@ -141,6 +153,7 @@ fn rig_worlds_into(
 ) {
     rig_worlds_slices(
         &rig.locals,
+        None,
         &rig.parents,
         &rig.arms,
         &rig.binds,
@@ -264,7 +277,7 @@ pub fn finalize_rig_worlds(
                 continue;
             }
             refresh.push(holder);
-            if rig.has_special && !rig.anchors.is_empty() {
+            if rig.needs_world_walk && !rig.anchors.is_empty() {
                 special_anchors.push(holder);
             }
         }
@@ -280,96 +293,112 @@ pub fn finalize_rig_worlds(
     {
         let globals_ro = globals.as_readonly();
         let ibps_ref = &*ibps;
-        rigs.par_iter_mut()
-            .batching_strategy(bevy::ecs::batching::BatchingStrategy::fixed(4))
-            .for_each(|(_, rig, skin, rider)| {
-                if !rig.needs_finalize {
-                    return;
-                }
-                let rig = rig.into_inner();
-                rig.needs_finalize = false;
-                rig.palette_n = 0;
-                let was_pose_dirty = rig.pose_dirty;
-                rig.pose_dirty = false;
-                let billboard_dirty =
-                    rig.has_billboard && !rig.lod_skip && rig.last_cam_basis != cam_basis;
-                if rig.has_billboard {
-                    rig.last_cam_basis = cam_basis;
-                }
-                let skin = skin.filter(|_| !rider);
-                if skin.is_none() && !rig.has_special {
-                    return;
-                }
-                let Ok((_, root_g)) = globals_ro.get(rig.joints_root) else {
-                    rig.worlds_scratch.clear();
+        let eval_one = |rig: &mut RigPose, skin: Option<&RigSkin>, rider: bool| {
+            rig.needs_finalize = false;
+            rig.palette_n = 0;
+            let was_pose_dirty = rig.pose_dirty;
+            rig.pose_dirty = false;
+            let billboard_dirty =
+                rig.has_billboard && !rig.lod_skip && rig.last_cam_basis != cam_basis;
+            if rig.has_billboard {
+                rig.last_cam_basis = cam_basis;
+            }
+            let skin = skin.filter(|_| !rider);
+            let Ok((_, root_g)) = globals_ro.get(rig.joints_root) else {
+                rig.worlds_scratch.clear();
+                return;
+            };
+            // Ignore spurious `Changed<GlobalTransform>` ticks on stationary roots when neither
+            // pose nor camera billboard orientation moved.
+            let root_affine = root_g.affine();
+            if !was_pose_dirty && !billboard_dirty && rig.last_root_affine == Some(root_affine) {
+                rig.worlds_scratch.clear();
+                return;
+            }
+            rig.last_root_affine = Some(root_affine);
+            rig.world_version = rig.world_version.wrapping_add(1);
+            // Rig-relative, which translation-equivariant steps allow: at ~9.5 k yards an f32 ULP
+            // (~1 mm) per matmul, fresh each frame, shimmers. `WOW_NO_RIG_REBASE=1` turns it off.
+            let origin = crate::rig_palette::rebase_origin(root_g.translation());
+            let root_rel = crate::rig_palette::rebase_global(*root_g, origin);
+            rig.palette_origin = origin;
+            if skin.is_none() && !rig.needs_world_walk {
+                return;
+            }
+            if !rig.needs_world_walk {
+                let Some(skin) = skin else { return };
+                let Some(ibp) = ibps_ref.get(&skin.ibp) else {
                     return;
                 };
-                // Ignore spurious `Changed<GlobalTransform>` ticks on stationary roots when
-                // neither pose nor camera billboard orientation moved.
-                let root_affine = root_g.affine();
-                if !was_pose_dirty && !billboard_dirty && rig.last_root_affine == Some(root_affine)
+                let root_aff = root_rel.affine();
+                let n = (rig.model.len().min(ibp.len()) as u32).min(skin.bones()) as usize;
+                let row_count = 3 * n;
+                rig.palette_scratch.resize(row_count, [0.0; 4]);
+                for ((dst, &model_m), ibp_m) in rig.palette_scratch[..row_count]
+                    .chunks_exact_mut(3)
+                    .zip(&rig.model[..n])
+                    .zip(&ibp[..n])
                 {
-                    rig.worlds_scratch.clear();
-                    return;
+                    let m = mul_ibp(root_aff * model_m, ibp_m);
+                    let (m3, t) = (m.matrix3, m.translation);
+                    dst[0] = [m3.x_axis.x, m3.y_axis.x, m3.z_axis.x, t.x];
+                    dst[1] = [m3.x_axis.y, m3.y_axis.y, m3.z_axis.y, t.y];
+                    dst[2] = [m3.x_axis.z, m3.y_axis.z, m3.z_axis.z, t.z];
                 }
-                rig.last_root_affine = Some(root_affine);
-                // Rig-relative, which translation-equivariant steps allow: at ~9.5 k yards an f32 ULP
-                // (~1 mm) per matmul, fresh each frame, shimmers. `WOW_NO_RIG_REBASE=1` turns it off.
-                let origin = crate::rig_palette::rebase_origin(root_g.translation());
-                let root_rel = crate::rig_palette::rebase_global(*root_g, origin);
-                rig.palette_origin = origin;
-                if !rig.has_special {
-                    let Some(skin) = skin else { return };
-                    let Some(ibp) = ibps_ref.get(&skin.ibp) else {
-                        return;
-                    };
-                    let root_aff = root_rel.affine();
-                    let n = (rig.model.len().min(ibp.len()) as u32).min(skin.bones()) as usize;
-                    let row_count = 3 * n;
-                    rig.palette_scratch.resize(row_count, [0.0; 4]);
-                    for b in 0..n {
-                        let m = mul_ibp(root_aff * rig.model[b], &ibp[b]);
-                        let (m3, t) = (m.matrix3, m.translation);
-                        let r = 3 * b;
-                        rig.palette_scratch[r] = [m3.x_axis.x, m3.y_axis.x, m3.z_axis.x, t.x];
-                        rig.palette_scratch[r + 1] = [m3.x_axis.y, m3.y_axis.y, m3.z_axis.y, t.y];
-                        rig.palette_scratch[r + 2] = [m3.x_axis.z, m3.y_axis.z, m3.z_axis.z, t.z];
-                    }
-                    rig.palette_n = n as u32;
-                } else {
-                    rig_worlds_slices(
-                        &rig.locals,
-                        &rig.parents,
-                        &rig.arms,
-                        &rig.binds,
-                        &rig.kinds,
-                        root_rel,
-                        cam_basis,
-                        &mut rig.worlds_scratch,
-                        &mut rig.touched_scratch,
-                    );
-                    if let Some(skin) = skin {
-                        if let Some(ibp) = ibps_ref.get(&skin.ibp) {
-                            let n = (rig.worlds_scratch.len().min(ibp.len()) as u32)
-                                .min(skin.bones()) as usize;
-                            let row_count = 3 * n;
-                            rig.palette_scratch.resize(row_count, [0.0; 4]);
-                            for b in 0..n {
-                                let m = mul_ibp(rig.worlds_scratch[b].affine(), &ibp[b]);
-                                let (m3, t) = (m.matrix3, m.translation);
-                                let r = 3 * b;
-                                rig.palette_scratch[r] =
-                                    [m3.x_axis.x, m3.y_axis.x, m3.z_axis.x, t.x];
-                                rig.palette_scratch[r + 1] =
-                                    [m3.x_axis.y, m3.y_axis.y, m3.z_axis.y, t.y];
-                                rig.palette_scratch[r + 2] =
-                                    [m3.x_axis.z, m3.y_axis.z, m3.z_axis.z, t.z];
-                            }
-                            rig.palette_n = n as u32;
+                rig.palette_n = n as u32;
+            } else {
+                rig_worlds_slices(
+                    &rig.locals,
+                    Some(&rig.model),
+                    &rig.parents,
+                    &rig.arms,
+                    &rig.binds,
+                    &rig.kinds,
+                    root_rel,
+                    cam_basis,
+                    &mut rig.worlds_scratch,
+                    &mut rig.touched_scratch,
+                );
+                if let Some(skin) = skin {
+                    if let Some(ibp) = ibps_ref.get(&skin.ibp) {
+                        let n = (rig.worlds_scratch.len().min(ibp.len()) as u32)
+                            .min(skin.bones()) as usize;
+                        let row_count = 3 * n;
+                        rig.palette_scratch.resize(row_count, [0.0; 4]);
+                        for ((dst, world_g), ibp_m) in rig.palette_scratch[..row_count]
+                            .chunks_exact_mut(3)
+                            .zip(&rig.worlds_scratch[..n])
+                            .zip(&ibp[..n])
+                        {
+                            let m = mul_ibp(world_g.affine(), ibp_m);
+                            let (m3, t) = (m.matrix3, m.translation);
+                            dst[0] = [m3.x_axis.x, m3.y_axis.x, m3.z_axis.x, t.x];
+                            dst[1] = [m3.x_axis.y, m3.y_axis.y, m3.z_axis.y, t.y];
+                            dst[2] = [m3.x_axis.z, m3.y_axis.z, m3.z_axis.z, t.z];
                         }
+                        rig.palette_n = n as u32;
                     }
                 }
-            });
+            }
+        };
+        if refresh.len() <= 8 {
+            for &holder in refresh.iter() {
+                if let Ok((_, mut rig, skin, rider)) = rigs.get_mut(holder) {
+                    if rig.needs_finalize {
+                        eval_one(&mut rig, skin, rider);
+                    }
+                }
+            }
+        } else {
+            rigs.par_iter_mut()
+                .batching_strategy(bevy::ecs::batching::BatchingStrategy::fixed(16))
+                .for_each(|(_, rig, skin, rider)| {
+                    if !rig.needs_finalize {
+                        return;
+                    }
+                    eval_one(rig.into_inner(), skin, rider);
+                });
+        }
     }
 
     // Serial copy of precomputed rows into `RigPalettes`.
@@ -451,6 +480,9 @@ pub fn finalize_rig_worlds(
                 };
                 let origin = crate::rig_palette::rebase_origin(root_g.translation());
                 let root_rel = crate::rig_palette::rebase_global(root_g, origin);
+                rig.last_root_affine = Some(root_g.affine());
+                rig.palette_origin = origin;
+                rig.world_version = rig.world_version.wrapping_add(1);
                 rig_worlds_into(rig, root_rel, cam_basis, worlds, touched);
                 if let Some(skin) = skin {
                     if let Some(ibp) = ibps.get(&skin.ibp) {

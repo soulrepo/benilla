@@ -25,9 +25,10 @@ impl<T> Default for PoseTrack<T> {
     }
 }
 
-impl<T: Animatable + Clone> PoseTrack<T> {
+impl<T: Animatable + Clone + PartialEq> PoseTrack<T> {
     /// Mirrors `keyframe_curve`: one key is a constant, and keys that dedup to fewer than two
-    /// times are absent, since Bevy's constructor refuses them.
+    /// times are absent, since Bevy's constructor refuses them. Multi-key constant tracks collapse
+    /// to a single key so sampling skips binary search and interpolation.
     pub fn new(keys: &[(f32, T)]) -> Self {
         match keys.len() {
             0 => Self::default(),
@@ -41,6 +42,12 @@ impl<T: Animatable + Clone> PoseTrack<T> {
                 sorted.dedup_by_key(|(t, _)| *t);
                 if sorted.len() < 2 {
                     return Self::default();
+                }
+                if sorted.windows(2).all(|w| w[0].1 == w[1].1) {
+                    return Self {
+                        times: vec![sorted[0].0],
+                        values: vec![sorted[0].1.clone()],
+                    };
                 }
                 let (times, values) = sorted.into_iter().unzip();
                 Self { times, values }
@@ -64,8 +71,13 @@ impl<T: Animatable + Clone> PoseTrack<T> {
             return Some(self.values[last].clone());
         }
         if len == 2 {
+            let a = &self.values[0];
+            let b = &self.values[1];
+            if a == b {
+                return Some(a.clone());
+            }
             let s = (t - times[0]) / (times[1] - times[0]);
-            return Some(T::interpolate(&self.values[0], &self.values[1], s));
+            return Some(T::interpolate(a, b, s));
         }
         let i = times.partition_point(|&pt| pt < t);
         if i == 0 {
@@ -74,8 +86,13 @@ impl<T: Animatable + Clone> PoseTrack<T> {
         if times[i] == t {
             return Some(self.values[i].clone());
         }
+        let a = &self.values[i - 1];
+        let b = &self.values[i];
+        if a == b {
+            return Some(a.clone());
+        }
         let s = (t - times[i - 1]) / (times[i] - times[i - 1]);
-        Some(T::interpolate(&self.values[i - 1], &self.values[i], s))
+        Some(T::interpolate(a, b, s))
     }
 
     pub fn is_empty(&self) -> bool {

@@ -356,7 +356,20 @@ impl RigPalettes {
             &mut self.cost_copy_us,
         );
         for b in 0..n as usize {
-            let m = worlds[b].affine() * Affine3A::from_mat4(ibp[b]);
+            let ibp_m = &ibp[b];
+            let w = worlds[b].affine();
+            let m = if ibp_m.x_axis == Vec4::X
+                && ibp_m.y_axis == Vec4::Y
+                && ibp_m.z_axis == Vec4::Z
+            {
+                Affine3A {
+                    matrix3: w.matrix3,
+                    translation: w.matrix3 * bevy::math::Vec3A::from(ibp_m.w_axis.truncate())
+                        + w.translation,
+                }
+            } else {
+                w * Affine3A::from_mat4(*ibp_m)
+            };
             let (m3, t) = (m.matrix3, m.translation);
             let r = 3 * (base as usize + b);
             rows[r] = [m3.x_axis.x, m3.y_axis.x, m3.z_axis.x, t.x];

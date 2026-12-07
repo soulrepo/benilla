@@ -31,8 +31,12 @@ pub struct RigPose {
     /// Bind-pose local translations, the pivots the arm preserves; `locals` hold the animated ones.
     pub(crate) binds: Vec<Vec3>,
     pub(crate) has_billboard: bool,
-    /// A bone billboards or carries a parent arm, so the world pass's override walk runs.
-    pub(crate) has_special: bool,
+    /// A bone carries a `flags & 0x7` parent arm, so [`Self::compose`] runs the arm loop.
+    pub(crate) has_parent_arm: bool,
+    /// A bone billboards or uses `ParentBasis::UnitNormalize` (which does not commute with
+    /// non-unit root scale), so the world pass must run `rig_worlds_slices` instead of
+    /// `root_aff * model[b]`.
+    pub(crate) needs_world_walk: bool,
     /// Consumer anchors by bone, children of [`Self::joints_root`], re-seated by the compose pass.
     pub anchors: Vec<(u16, Entity)>,
     /// Pre-decomposed anchor transforms written in parallel by `compose_rig_models`.
@@ -67,6 +71,8 @@ pub struct RigPose {
     /// Bumped each time [`Self::compose`] writes `model`, letting `write_rig_riders` skip
     /// stationary rigs without recomposing attachment transforms.
     pub(crate) model_version: u32,
+    /// Bumped each time `finalize_rig_worlds` refreshes this rig's world pose or `last_root_affine`.
+    pub(crate) world_version: u32,
 }
 
 impl RigPose {
@@ -90,10 +96,14 @@ impl RigPose {
                 .map(|j| j.local_translation)
                 .collect(),
             has_billboard: skeleton.joints.iter().any(|j| j.billboard.is_some()),
-            has_special: skeleton
-                .joints
-                .iter()
-                .any(|j| j.billboard.is_some() || j.parent_arm.is_some()),
+            has_parent_arm: skeleton.joints.iter().any(|j| j.parent_arm.is_some()),
+            needs_world_walk: skeleton.joints.iter().any(|j| {
+                j.billboard.is_some()
+                    || matches!(
+                        j.parent_arm,
+                        Some(a) if a.basis == benilla_formats::ParentBasis::UnitNormalize
+                    )
+            }),
             anchors: Vec::new(),
             anchor_transforms: Vec::new(),
             pose_dirty: true,
@@ -109,6 +119,7 @@ impl RigPose {
             last_root_affine: None,
             needs_finalize: false,
             model_version: 0,
+            world_version: 0,
         };
         rig.compose();
         rig
@@ -144,7 +155,7 @@ impl RigPose {
                 tf.compute_affine()
             }
         }
-        if !self.has_special {
+        if !self.has_parent_arm {
             for i in 0..self.locals.len() {
                 let tf = &self.locals[i];
                 let p = self.parents[i];
@@ -186,7 +197,12 @@ impl RigPose {
     pub fn without_camera_billboards(mut self) -> Self {
         self.kinds.iter_mut().for_each(|k| *k = None);
         self.has_billboard = false;
-        self.has_special = self.arms.iter().any(Option::is_some);
+        self.needs_world_walk = self.arms.iter().any(|a| {
+            matches!(
+                a,
+                Some(a) if a.basis == benilla_formats::ParentBasis::UnitNormalize
+            )
+        });
         self
     }
 
@@ -271,7 +287,7 @@ fn evaluate_rig_poses(
     // Parallel with fixed small batches so 150-bone players spread evenly across threads instead
     // of clumping behind a large low-bone doodad archetype.
     rigs.par_iter_mut()
-        .batching_strategy(bevy::ecs::batching::BatchingStrategy::fixed(4))
+        .batching_strategy(bevy::ecs::batching::BatchingStrategy::fixed(8))
         .for_each(|(player, anims, mut rig)| {
             if rig.lod_skip {
                 return;
@@ -336,23 +352,32 @@ fn evaluate_rig_poses(
                 } else {
                     rig.last_eval_len = 0;
                 }
-                rig.pose_dirty = true;
                 match active.as_mut_slice() {
                     [one] => {
                         let bones = &src.clips[one.clip].bones;
+                        let mut any_changed = false;
                         if one.mask == 0 {
                             for pb in bones {
                                 let Some(tf) = rig.locals.get_mut(pb.bone as usize) else {
                                     continue;
                                 };
                                 if let Some(v) = pb.translation.sample(one.seek) {
-                                    tf.translation = v;
+                                    if tf.translation != v {
+                                        tf.translation = v;
+                                        any_changed = true;
+                                    }
                                 }
                                 if let Some(v) = pb.rotation.sample(one.seek) {
-                                    tf.rotation = v;
+                                    if tf.rotation != v {
+                                        tf.rotation = v;
+                                        any_changed = true;
+                                    }
                                 }
                                 if let Some(v) = pb.scale.sample(one.seek) {
-                                    tf.scale = v;
+                                    if tf.scale != v {
+                                        tf.scale = v;
+                                        any_changed = true;
+                                    }
                                 }
                             }
                         } else {
@@ -367,18 +392,31 @@ fn evaluate_rig_poses(
                                     continue;
                                 };
                                 if let Some(v) = pb.translation.sample(one.seek) {
-                                    tf.translation = v;
+                                    if tf.translation != v {
+                                        tf.translation = v;
+                                        any_changed = true;
+                                    }
                                 }
                                 if let Some(v) = pb.rotation.sample(one.seek) {
-                                    tf.rotation = v;
+                                    if tf.rotation != v {
+                                        tf.rotation = v;
+                                        any_changed = true;
+                                    }
                                 }
                                 if let Some(v) = pb.scale.sample(one.seek) {
-                                    tf.scale = v;
+                                    if tf.scale != v {
+                                        tf.scale = v;
+                                        any_changed = true;
+                                    }
                                 }
                             }
                         }
+                        if any_changed {
+                            rig.pose_dirty = true;
+                        }
                     }
                     many => {
+                        rig.pose_dirty = true;
                         blend_rig(src, many, &mut rig);
                     }
                 }

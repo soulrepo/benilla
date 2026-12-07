@@ -139,10 +139,37 @@ pub fn wants_rig(m: &M2Model) -> bool {
 /// with the collapsed [`RigPose`] and, per tier, an `AnimationPlayer` looping the loader-idle seed
 /// (the reference's load arm `0x70ebd0` → `0x7121a0(bone 0, animation id 0, linkFlag=1)`) and/or
 /// a [`GlobalSeqDrive`]. `None` keeps the static path.
+/// Marker on a skinned submesh owned by a [`DoodadAnimHost`], narrowing `gate_doodad_anim`'s
+/// `Changed<Visibility>` probe from all ~30k world `ModelPart`s to just animated doodad parts.
+#[derive(Component)]
+pub(crate) struct DoodadAnimMesh;
+
+/// Spawn the anim host for a doodad (`DoodadAnimTier::FirstSeq` or `GlobalSeqOnly` or sound arm),
+/// active from frame 1 (for ungated callers such as quest markers).
 pub fn spawn_anim_host(
     commands: &mut Commands,
     m: &M2Model,
     transform: Transform,
+) -> Option<AnimHostSpawn> {
+    spawn_anim_host_inner(commands, m, transform, false)
+}
+
+/// Spawn a [`DoodadAnimHost`] root born already parked (`AnimParked`, `ParkedGraph`, stopped
+/// `AnimationPlayer`, paused `GlobalSeqDrive`) so off-screen/culled terrain-stream doodads never
+/// run animation, global sequences, or rig passes until `gate_doodad_anim` sees them drawn.
+pub(crate) fn spawn_anim_host_parked(
+    commands: &mut Commands,
+    m: &M2Model,
+    transform: Transform,
+) -> Option<AnimHostSpawn> {
+    spawn_anim_host_inner(commands, m, transform, true)
+}
+
+fn spawn_anim_host_inner(
+    commands: &mut Commands,
+    m: &M2Model,
+    transform: Transform,
+    born_parked: bool,
 ) -> Option<AnimHostSpawn> {
     // Captures keep every doodad static, so their frames are deterministic.
     if crate::dev_state::deterministic_run() {
@@ -174,13 +201,22 @@ pub fn spawn_anim_host(
         // `variationIdx = -1` op4 (`0x695100`), here `reroll_doodad_variation`'s first pass, the
         // same frame, since the host is born with an expired window.
         let mut player = AnimationPlayer::default();
-        player.play(head.node).repeat();
-        commands.entity(root).insert((
-            player,
-            AnimationGraphHandle(anims.graph.clone()),
-            // For the re-roll and the per-sequence consumers resolving off this host.
-            anims.clone(),
-        ));
+        if !born_parked {
+            player.play(head.node).repeat();
+            commands.entity(root).insert((
+                player,
+                AnimationGraphHandle(anims.graph.clone()),
+                // For the re-roll and the per-sequence consumers resolving off this host.
+                anims.clone(),
+            ));
+        } else {
+            commands.entity(root).insert((
+                player,
+                ParkedGraph(AnimationGraphHandle(anims.graph.clone())),
+                AnimParked,
+                anims.clone(),
+            ));
+        }
         clip_info = Some((head.node, head.duration));
         armed_seq = Some(head.seq_index);
         arm_id = Some(head.anim_id);
@@ -190,10 +226,18 @@ pub fn spawn_anim_host(
         clip_info = Some((head.node, head.duration));
         arm_id = Some(head.anim_id);
         commands.entity(root).insert(anims.clone());
+        if born_parked {
+            commands.entity(root).insert(AnimParked);
+        }
         // `armed_seq` stays `None`: it alone moves the placement's emitters onto `EmitClock::Host`,
         // which reads a player this host lacks. The sound clock reads `clip` and `armed_at`.
+    } else if born_parked {
+        commands.entity(root).insert(AnimParked);
     }
-    if let Some(drive) = GlobalSeqDrive::new_rig(&anims.global_bones, m.skeleton.joints.len()) {
+    if let Some(mut drive) = GlobalSeqDrive::new_rig(&anims.global_bones, m.skeleton.joints.len()) {
+        if born_parked {
+            drive.set_paused(true);
+        }
         commands.entity(root).insert(drive);
     }
     Some(AnimHostSpawn {
@@ -519,6 +563,7 @@ fn gate_doodad_anim(
     mut hosts: Query<(
         Entity,
         &mut DoodadAnimHost,
+        Has<AnimParked>,
         Option<&lazy::LazyRig>,
         Option<&mut RigPose>,
         Has<crate::rig_palette::RigSkin>,
@@ -528,7 +573,7 @@ fn gate_doodad_anim(
         Option<&mut GlobalSeqDrive>,
         Option<(&CarriedSphere, Ref<GlobalTransform>)>,
     )>,
-    vis: Query<&Visibility>,
+    vis: Query<(&Visibility, Has<DoodadAnimMesh>)>,
     cam: Query<
         (
             Ref<GlobalTransform>,
@@ -540,8 +585,9 @@ fn gate_doodad_anim(
         ),
         With<crate::view::WorldCamera>,
     >,
-    // With no part's `Visibility` changed and the camera still, every verdict is last frame's.
-    changed_vis: Query<(), (Changed<Visibility>, With<crate::model_render::ModelPart>)>,
+    // With no animated doodad part's `Visibility` changed and the camera still, every verdict is
+    // last frame's.
+    changed_vis: Query<(), (Changed<Visibility>, With<DoodadAnimMesh>)>,
     // The draw-set inputs (far clip, exterior-window gate, camera room, portal instances), the
     // same `SystemParam` the particle and ribbon sims read, so a placement's riders agree.
     scene: crate::particles::sim::SceneGates,
@@ -583,9 +629,25 @@ fn gate_doodad_anim(
             false,
         )
     };
-    for (entity, mut host, lazy, mut pose, has_rig, player, graph, parked_graph, drive, carried) in
-        &mut hosts
+    for (
+        entity,
+        mut host,
+        is_parked,
+        lazy,
+        mut pose,
+        has_rig,
+        player,
+        graph,
+        parked_graph,
+        drive,
+        carried,
+    ) in &mut hosts
     {
+        // Fast skip for already-parked static hosts on still frames: zero `RigPose`/player/drive
+        // access or change-detection churn.
+        if verdicts_still && is_parked && !host.active && !host.is_added() && carried.is_none() {
+            continue;
+        }
         // A carried host's sphere follows its mover; one that moved has no verdict to reuse.
         let moved = carried.is_some_and(|(local, world)| {
             let center = world.transform_point(local.0);
@@ -594,6 +656,13 @@ fn gate_doodad_anim(
             }
             world.is_changed()
         });
+        if host.is_added() {
+            for &m in &host.meshes {
+                if vis.get(m).is_ok_and(|(_, marked)| !marked) {
+                    commands.entity(m).insert(DoodadAnimMesh);
+                }
+            }
+        }
         // A host born this frame has no verdict to reuse (`active` starts false).
         let drawn = if verdicts_still && !host.is_added() && !moved {
             host.active
@@ -617,7 +686,7 @@ fn gate_doodad_anim(
             // reference animates only the worklist, which passes the 6-plane test (`0x683700`).
             host.meshes
                 .iter()
-                .any(|&e| vis.get(e).is_ok_and(|v| *v != Visibility::Hidden))
+                .any(|&e| vis.get(e).is_ok_and(|(v, _)| *v != Visibility::Hidden))
                 && world_cam
                     .as_ref()
                     .is_none_or(|(_, frustum, _, _)| in_frustum(frustum, &host.fade))
@@ -641,7 +710,8 @@ fn gate_doodad_anim(
             }
         }
         // Staggered distance rate LOD on drawn steady doodads (wake/park frames always clear it).
-        if let Some(rig) = pose.as_deref_mut() {
+        // Read immutably first so unchanged `lod_skip` never marks `RigPose` changed.
+        if let Some(rig) = pose.as_deref() {
             let skip = if !drawn || !host.active || no_lod || rig.pose_dirty {
                 false
             } else if let Some(cam_pos) = cam_pos {
@@ -658,10 +728,10 @@ fn gate_doodad_anim(
                 false
             };
             if rig.lod_skip != skip {
-                rig.lod_skip = skip;
+                pose.as_deref_mut().unwrap().lod_skip = skip;
             }
         }
-        if drawn == host.active {
+        if drawn == host.active && is_parked == !drawn {
             continue;
         }
         host.active = drawn;

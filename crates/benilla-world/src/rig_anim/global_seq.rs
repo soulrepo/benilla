@@ -101,57 +101,80 @@ fn apply_global_sequences(
     >,
     mut joints: Query<&mut Transform>,
 ) {
-    let now = time.elapsed_secs_f64();
-    for (mut drive, clock, mut rig) in &mut rig_drives {
-        let scene_now = clock.map_or(now, |c| c.0);
-        let anchor = match drive.as_ref().anchor {
-            Some(a) => a,
-            None => {
-                drive.anchor = Some(scene_now);
-                scene_now
-            }
-        };
-        let drive_ref = drive.as_ref();
-        if drive_ref.paused || rig.as_ref().lod_skip {
-            continue;
+    /// Sample each unparked drive at `sceneNow − anchor`, wrapped in f64 for a long uptime, and
+    /// write only the driven components, so the eyelid blinks over any gait.
+    #[inline]
+    fn wrap_period(t: f64, period: f32) -> f32 {
+        let p = f64::from(period.max(1e-3));
+        let mut w = t - (t / p).floor() * p;
+        if w < 0.0 || w >= p {
+            w = w.rem_euclid(p);
         }
-        let t = scene_now - anchor;
-        let rig = rig.bypass_change_detection();
-        let mut any_changed = false;
-        for (target, bone) in &drive_ref.bones {
-            let SeqTarget::Bone(b) = target else {
-                continue;
-            };
-            let Some(tf) = rig.locals.get_mut(*b as usize) else {
-                continue;
-            };
-            let at = |period: f32| (t % f64::from(period.max(1e-3))) as f32;
-            if let Some(c) = &bone.translation {
-                let v = c.sample(at(c.period));
-                if tf.translation != v {
-                    tf.translation = v;
-                    any_changed = true;
-                }
-            }
-            if let Some(c) = &bone.rotation {
-                let v = c.sample(at(c.period));
-                if tf.rotation != v {
-                    tf.rotation = v;
-                    any_changed = true;
-                }
-            }
-            if let Some(c) = &bone.scale {
-                let v = c.sample(at(c.period));
-                if tf.scale != v {
-                    tf.scale = v;
-                    any_changed = true;
-                }
-            }
-        }
-        if any_changed {
-            rig.pose_dirty = true;
-        }
+        w as f32
     }
+
+    let now = time.elapsed_secs_f64();
+    rig_drives
+        .par_iter_mut()
+        .batching_strategy(bevy::ecs::batching::BatchingStrategy::fixed(32))
+        .for_each(|(mut drive, clock, mut rig)| {
+            let scene_now = clock.map_or(now, |c| c.0);
+            let anchor = match drive.as_ref().anchor {
+                Some(a) => a,
+                None => {
+                    drive.anchor = Some(scene_now);
+                    scene_now
+                }
+            };
+            let drive_ref = drive.as_ref();
+            if drive_ref.paused || rig.as_ref().lod_skip {
+                return;
+            }
+            let t = scene_now - anchor;
+            let rig = rig.bypass_change_detection();
+            let mut any_changed = false;
+            let mut cached_period = f32::NAN;
+            let mut cached_t = 0.0f32;
+            let mut at = |period: f32| {
+                if period != cached_period {
+                    cached_period = period;
+                    cached_t = wrap_period(t, period);
+                }
+                cached_t
+            };
+            for (target, bone) in &drive_ref.bones {
+                let SeqTarget::Bone(b) = target else {
+                    continue;
+                };
+                let Some(tf) = rig.locals.get_mut(*b as usize) else {
+                    continue;
+                };
+                if let Some(c) = &bone.translation {
+                    let v = c.sample_wrapped(at(c.period));
+                    if tf.translation != v {
+                        tf.translation = v;
+                        any_changed = true;
+                    }
+                }
+                if let Some(c) = &bone.rotation {
+                    let v = c.sample_wrapped(at(c.period));
+                    if tf.rotation != v {
+                        tf.rotation = v;
+                        any_changed = true;
+                    }
+                }
+                if let Some(c) = &bone.scale {
+                    let v = c.sample_wrapped(at(c.period));
+                    if tf.scale != v {
+                        tf.scale = v;
+                        any_changed = true;
+                    }
+                }
+            }
+            if any_changed {
+                rig.pose_dirty = true;
+            }
+        });
     // Legacy joint-entity drives (effects, tests).
     for (mut drive, clock) in &mut joint_drives {
         let scene_now = clock.map_or(now, |c| c.0);
