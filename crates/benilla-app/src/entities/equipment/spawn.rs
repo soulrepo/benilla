@@ -332,6 +332,9 @@ fn spawn_slot(
         && dm.animations.as_ref().is_some_and(|a| {
             a.owns(crate::ranged_flex::BOW_PULL) || a.owns(crate::ranged_flex::BOW_RELEASE)
         });
+    // Every M2 is armed with animation 0 at load (`0x710153`-`0x71019b`), else its first record's
+    // id, and an attached model is animated by its parent's pass (`0x718684`, `0x71875c`): an item
+    // whose idle poses a bone (`ModelAnimations::posing_idle`) is posed from it.
     let idle_poses = !dm.skeleton.joints.is_empty()
         && dm
             .animations

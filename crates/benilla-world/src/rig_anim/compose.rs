@@ -34,7 +34,7 @@ fn compose_rig_models(
     rigs.par_iter_mut()
         .batching_strategy(bevy::ecs::batching::BatchingStrategy::fixed(16))
         .for_each(|rig| {
-        if !rig.pose_dirty || rig.lod_skip {
+        if !rig.pose_dirty {
             return;
         }
         let rig = rig.into_inner();
@@ -58,7 +58,7 @@ fn compose_rig_models(
     // Serial: apply pre-decomposed transforms only when changed so static anchors do not dirty
     // transform propagation trees.
     for rig in &rigs {
-        if !rig.pose_dirty || rig.lod_skip || rig.anchor_transforms.is_empty() {
+        if !rig.pose_dirty || rig.anchor_transforms.is_empty() {
             continue;
         }
         for &(anchor, tf) in &rig.anchor_transforms {
@@ -268,7 +268,7 @@ pub fn finalize_rig_worlds(
         let roots_changed = worlds_params.p0();
         for (holder, mut rig, _, _) in rigs.iter_mut() {
             let billboard_dirty =
-                rig.has_billboard && !rig.lod_skip && rig.last_cam_basis != cam_basis;
+                rig.has_billboard && rig.last_cam_basis != cam_basis;
             let need = rig.pose_dirty || roots_changed.contains(rig.joints_root) || billboard_dirty;
             if rig.needs_finalize != need {
                 rig.needs_finalize = need;
@@ -299,7 +299,7 @@ pub fn finalize_rig_worlds(
             let was_pose_dirty = rig.pose_dirty;
             rig.pose_dirty = false;
             let billboard_dirty =
-                rig.has_billboard && !rig.lod_skip && rig.last_cam_basis != cam_basis;
+                rig.has_billboard && rig.last_cam_basis != cam_basis;
             if rig.has_billboard {
                 rig.last_cam_basis = cam_basis;
             }
