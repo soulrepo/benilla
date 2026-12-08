@@ -451,10 +451,7 @@ impl Default for RenderWaterClips {
 }
 
 /// Render world (`ExtractSchedule`): copy only the dirty clip span from the main world.
-fn extract_water_clips(
-    src: Extract<Option<Res<WaterClips>>>,
-    mut dst: ResMut<RenderWaterClips>,
-) {
+fn extract_water_clips(src: Extract<Option<Res<WaterClips>>>, mut dst: ResMut<RenderWaterClips>) {
     let Some(src) = src.as_deref() else {
         return;
     };

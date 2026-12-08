@@ -158,10 +158,7 @@ impl Default for RenderMatAnimTable {
 }
 
 /// Render world (`ExtractSchedule`): copies only the dirty rows from the main-world table.
-fn extract_mat_anim(
-    src: Extract<Option<Res<MatAnimTable>>>,
-    mut dst: ResMut<RenderMatAnimTable>,
-) {
+fn extract_mat_anim(src: Extract<Option<Res<MatAnimTable>>>, mut dst: ResMut<RenderMatAnimTable>) {
     let Some(src) = src.as_deref() else {
         return;
     };

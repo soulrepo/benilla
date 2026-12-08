@@ -152,8 +152,8 @@ fn eval_part(
     let inst = group_vis.and_then(|gv| ctx.instances.get(gv.instance).ok());
 
     // A WMO group no portal reaches is hidden; a part with no `WmoGroupVis` never is.
-    let portal_visible = !ctx.m.portal_cull
-        || group_vis.is_none_or(|gv| inst.is_none_or(|i| gv.drawn_by(i)));
+    let portal_visible =
+        !ctx.m.portal_cull || group_vis.is_none_or(|gv| inst.is_none_or(|i| gv.drawn_by(i)));
 
     // The same flood picks the fog: the group drawer `0x6b5190` and the group-doodad drawer
     // `0x6b62e0` push the interior triple only under the per-group `[0xca7f00]`. `None`
@@ -383,8 +383,7 @@ pub(super) fn apply_model_visibility(
         let inst = instances.get(gv.instance).ok();
         let portal_ok = !m.portal_cull || inst.is_none_or(|i| gv.drawn_by(i));
         // The same exterior-window term as the submesh walk.
-        let exterior_ok =
-            !exterior || Some(gv.instance) == own_instance || gate.admits(&xf, aabb);
+        let exterior_ok = !exterior || Some(gv.instance) == own_instance || gate.admits(&xf, aabb);
         // A building's water rides the building's toggle: the reference's WMO liquid drain
         // `0x684cd0` gates on the "Map objects" bit `[0xc7b2a4] & 0x100`, while the three ADT
         // drains test the "Water" bit `0x1000000`. ADT liquid must not take this toggle.

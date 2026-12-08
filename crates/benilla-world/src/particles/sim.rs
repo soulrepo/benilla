@@ -465,7 +465,14 @@ struct SimCtx<'a, 'w, 's> {
             Without<ChildDraw>,
         ),
     >,
-    hosts: &'a Query<'w, 's, (&'static AnimationPlayer, &'static benilla_assets::ModelAnimations)>,
+    hosts: &'a Query<
+        'w,
+        's,
+        (
+            &'static AnimationPlayer,
+            &'static benilla_assets::ModelAnimations,
+        ),
+    >,
 }
 
 type EmitterItem<'a> = (
@@ -545,7 +552,10 @@ pub(super) fn simulate_particles(
         ),
     >,
     // A hosted emitter's sequence: its host's live `AnimationPlayer` slot and clip time.
-    hosts: Query<(&'static AnimationPlayer, &'static benilla_assets::ModelAnimations)>,
+    hosts: Query<(
+        &'static AnimationPlayer,
+        &'static benilla_assets::ModelAnimations,
+    )>,
     mut dumps: super::dumps::Dumps,
     mut workers: Local<bevy::utils::Parallel<ParticleWorker>>,
 ) {
@@ -630,7 +640,12 @@ pub(super) fn simulate_particles(
     } else {
         let mut worker = workers.borrow_local_mut();
         for item in &mut emitters {
-            step_emitter(&ctx, &mut worker, item, Some((&mut dumps, dump_frame, emit_dump)));
+            step_emitter(
+                &ctx,
+                &mut worker,
+                item,
+                Some((&mut dumps, dump_frame, emit_dump)),
+            );
         }
     }
 
@@ -681,7 +696,11 @@ fn step_emitter(
     // emitter's booth camera, else the world camera.
     let booth = layers
         .filter(|l| !l.intersects(&RenderLayers::default()))
-        .and_then(|l| ctx.booth_cams.iter().find(|(_, _, cl, ..)| cl.intersects(l)));
+        .and_then(|l| {
+            ctx.booth_cams
+                .iter()
+                .find(|(_, _, cl, ..)| cl.intersects(l))
+        });
     let is_booth = booth.is_some();
     // A frozen scene holds pool and age, pushes no quads, and hides model instances once.
     if scene_frozen(
@@ -947,10 +966,7 @@ fn step_emitter(
     // Dormant: nothing live, nothing draining, not emitting at this clock. Judged after the
     // owner-loss and drain blocks and the clock, which must run every frame.
     let mut emitting_cached: Option<bool> = None;
-    if particles.is_empty()
-        && !*draining
-        && children.iter().all(|c| c.particles.is_empty())
-    {
+    if particles.is_empty() && !*draining && children.iter().all(|c| c.particles.is_empty()) {
         let em = def.timing.emitting(clock_seq, elapsed_s, gseq_now);
         if !em {
             return;
@@ -1046,19 +1062,18 @@ fn step_emitter(
     }
     // Births bake through `rt+0x1fc = srcMx · A⁻¹` (`0x7b51b0`), so the stored-frame terms are
     // deck-relative; `placement` stays world for the LOD, water side and model draw.
-    let make_emit_place = |ride: &crate::ride_frame::StoredFrame, placement: &Transform| match ride
-        .matrix()
-    {
-        Some(a) => {
-            let inv = a.inverse();
-            Transform {
-                translation: inv.transform_point3(placement.translation),
-                rotation: Quat::from_mat3a(&inv.matrix3) * placement.rotation,
-                scale: placement.scale,
+    let make_emit_place =
+        |ride: &crate::ride_frame::StoredFrame, placement: &Transform| match ride.matrix() {
+            Some(a) => {
+                let inv = a.inverse();
+                Transform {
+                    translation: inv.transform_point3(placement.translation),
+                    rotation: Quat::from_mat3a(&inv.matrix3) * placement.rotation,
+                    scale: placement.scale,
+                }
             }
-        }
-        None => *placement,
-    };
+            None => *placement,
+        };
     let emit_place = if needs_decomposed_now {
         make_emit_place(ride, placement)
     } else {
@@ -1132,14 +1147,7 @@ fn step_emitter(
                 Vec3::from(def.position)
             }
         });
-        let env = StepEnv::new(
-            dt,
-            g,
-            def.drag,
-            anchored,
-            kill_origin,
-            follow,
-        );
+        let env = StepEnv::new(dt, g, def.drag, anchored, kill_origin, follow);
         if def.geometry_model.is_none() {
             particles.retain_mut(|p| integrate_particle(p, &env));
         } else {
@@ -1179,8 +1187,7 @@ fn step_emitter(
     let emitting = !*draining
         && emitting_cached.unwrap_or_else(|| def.timing.emitting(clock_seq, elapsed_s, gseq_now));
     let rate = def.timing.rate(clock_seq, elapsed_s, gseq_now);
-    let dist_lod =
-        (1.0 - (placement_pos.distance(e_cam_pos) - 50.0) * 0.02).clamp(0.25, 1.0);
+    let dist_lod = (1.0 - (placement_pos.distance(e_cam_pos) - 50.0) * 0.02).clamp(0.25, 1.0);
     let burst = accumulate_emission(
         def.burst(),
         rate,
@@ -1198,7 +1205,8 @@ fn step_emitter(
         // Every track samples on the current sequence's clock (`0x714260`): a hosted emitter's
         // host's playing sequence and clip time, else its slot on the spawn-age clock. Births read
         // the frame's values (Frost Nova's radius grows with its ring).
-        let now = now_sampled.get_or_insert_with(|| def.params.sample(clock_seq, elapsed_s, gseq_now));
+        let now =
+            now_sampled.get_or_insert_with(|| def.params.sample(clock_seq, elapsed_s, gseq_now));
         while *accumulator >= 1.0 && particles.len() < MAX_PARTICLES {
             *accumulator -= 1.0;
             let (base, dir) = emit_local(def, now, rng);
@@ -1229,9 +1237,9 @@ fn step_emitter(
             if anchored && def.ground_snap() {
                 // Probed at the world point and stored back; a yaw-only `A` keeps world down.
                 let world = ride.to_world(pos);
-                if let Some(hit) = ctx
-                    .spatial
-                    .cast_ray(world, Dir3::NEG_Y, 20.0, true, &ctx.snap_filter)
+                if let Some(hit) =
+                    ctx.spatial
+                        .cast_ray(world, Dir3::NEG_Y, 20.0, true, &ctx.snap_filter)
                 {
                     pos = ride.to_stored(
                         world.with_y(world.y - hit.distance + def.over_life.sample(0.0).size),
@@ -1317,11 +1325,7 @@ fn step_emitter(
 
     // 3. Expand each pool once its texture is resident, never the fallback. The anchor is
     //    the draw's sort point, also published on the entity for the instruments.
-    let anchor = if anchored {
-        *anchor_pos
-    } else {
-        placement_pos
-    };
+    let anchor = if anchored { *anchor_pos } else { placement_pos };
     if entity_tf.as_ref().translation != anchor || entity_global.as_ref().translation() != anchor {
         if entity_tf.as_ref().translation != anchor {
             entity_tf.translation = anchor;
@@ -1502,8 +1506,11 @@ fn step_emitter(
     let committed = ctx.owner_mul.committed_light(lit_by);
     let end = worker.verts.len() as u32;
     if end > start {
-        let lighting =
-            fold_committed_light(&mut worker.verts[start as usize..end as usize], def.lit, committed);
+        let lighting = fold_committed_light(
+            &mut worker.verts[start as usize..end as usize],
+            def.lit,
+            committed,
+        );
         worker.draws.push((
             start..end,
             EffectDrawSpec {

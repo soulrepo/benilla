@@ -553,7 +553,10 @@ pub(crate) fn plugin(app: &mut App) {
         render
             .init_resource::<MaterialSorts>()
             .init_resource::<RenderSortLinks>()
-            .add_systems(ExtractSchedule, (extract_material_sorts, extract_sort_links))
+            .add_systems(
+                ExtractSchedule,
+                (extract_material_sorts, extract_sort_links),
+            )
             .add_systems(
                 Render,
                 order_m2_transparents

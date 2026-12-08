@@ -1091,12 +1091,8 @@ fn apply_anchor_verdict(
                             (Some(mut bake), None) => {
                                 bake.word = word;
                                 bake.ref_point = ref_point;
-                                let coeffs = fold_interior_probe(
-                                    words.0,
-                                    words.1,
-                                    ref_point,
-                                    &bake.lobes,
-                                );
+                                let coeffs =
+                                    fold_interior_probe(words.0, words.1, ref_point, &bake.lobes);
                                 let emitter_light =
                                     interior_light_up(words.0, words.1, ref_point, &bake.lobes);
                                 (coeffs, emitter_light, true, None)
@@ -1107,12 +1103,8 @@ fn apply_anchor_verdict(
                                 bake.lobe_group = footprint_group;
                                 bake.lobe_generation = generation;
                                 bake.lobes = lobes;
-                                let coeffs = fold_interior_probe(
-                                    words.0,
-                                    words.1,
-                                    ref_point,
-                                    &bake.lobes,
-                                );
+                                let coeffs =
+                                    fold_interior_probe(words.0, words.1, ref_point, &bake.lobes);
                                 let emitter_light =
                                     interior_light_up(words.0, words.1, ref_point, &bake.lobes);
                                 (coeffs, emitter_light, true, None)
@@ -1127,8 +1119,7 @@ fn apply_anchor_verdict(
                             (None, None) => {
                                 // Unreachable: `cached_lobe_group` is only `Some` when `BakeState`
                                 // existed in the same system run.
-                                let coeffs =
-                                    fold_interior_probe(words.0, words.1, ref_point, &[]);
+                                let coeffs = fold_interior_probe(words.0, words.1, ref_point, &[]);
                                 let emitter_light =
                                     interior_light_up(words.0, words.1, ref_point, &[]);
                                 (coeffs, emitter_light, false, Some(Vec::new()))
