@@ -702,6 +702,9 @@ fn compute_rig_palettes(
     }
 }
 
+/// Coalesced `(dst_base_bone, len_bones, src_row_offset)` ranges into a packed staging buffer.
+type StagedRanges = Arc<Vec<(u32, u32, usize)>>;
+
 /// The render-world mirror: packed dirty rows and `Arc`-shared slot/origin tables.
 /// Keeping the full `RigPalettes::rows` table unshared avoids a per-frame copy-on-write clone
 /// of every live and parked rig's rows on the main thread.
@@ -710,9 +713,9 @@ struct RigPaletteExtract {
     /// Packed dirty rows for this frame's coalesced bone ranges (`3 * len` per range).
     staged_rows: Arc<Vec<[f32; 4]>>,
     /// Coalesced `(dst_base_bone, len_bones, src_row_offset)` for the shared world buffer.
-    staged_all: Arc<Vec<(u32, u32, usize)>>,
+    staged_all: StagedRanges,
     /// Coalesced `(dst_base_bone, len_bones, src_row_offset)` for booth mirror buffers.
-    staged_mirrored: Arc<Vec<(u32, u32, usize)>>,
+    staged_mirrored: StagedRanges,
     table: Arc<Vec<u32>>,
     origins: Arc<Vec<[f32; 4]>>,
     dirty_generation: u64,
@@ -742,7 +745,7 @@ impl Default for RigPaletteExtract {
 fn stage_dirty_rows(
     p: &mut RigPalettes,
     prev_staged: &mut Arc<Vec<[f32; 4]>>,
-) -> (Arc<Vec<(u32, u32, usize)>>, Arc<Vec<(u32, u32, usize)>>) {
+) -> (StagedRanges, StagedRanges) {
     let dirty = std::mem::take(&mut p.dirty);
     let all_ranges = coalesce_ranges(dirty.iter().map(|&(b, l, _)| (b, l)).collect());
     let mirrored_ranges = coalesce_ranges(

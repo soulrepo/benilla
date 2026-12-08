@@ -686,7 +686,7 @@ fn gate_doodad_anim(
                     &worlds,
                     entity,
                     lazy,
-                    pose.as_deref(),
+                    pose,
                     &mut twin_parts,
                 );
             }
