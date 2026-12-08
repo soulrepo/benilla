@@ -204,6 +204,10 @@ impl std::ops::Index<&RegionHandle> for DirtyRegionMap {
     }
 }
 
+/// Key of [`Model::hover_cache`]: `((x bits, y bits), mouse_rect_gen, layout_units_bits,
+/// pick_order_mutations, hit_test_vetoed)` and the mouseover it resolved to.
+pub(crate) type HoverKey = ((u32, u32), u64, u64, u64, bool, Option<FrameHandle>);
+
 #[derive(Clone)]
 pub(crate) struct Model {
     /// Which FrameScript state this VM is: it picks the event table and the frame types.
@@ -315,7 +319,7 @@ pub(crate) struct Model {
     pub(crate) last_editbox_reseat_solves: Option<u64>,
     /// Cache key for the still-cursor fast path in `pointer::mouse_move`:
     /// `((x.to_bits(), y.to_bits()), mouse_rect_gen, layout_units_bits, pick_order_mutations, hit_test_vetoed, mouseover)`.
-    pub(crate) hover_cache: Option<((u32, u32), u64, u64, u64, bool, Option<FrameHandle>)>,
+    pub(crate) hover_cache: Option<HoverKey>,
     /// Lines the message sweep hashed; a settled second sweep hashes none.
     pub(crate) msg_lines_hashed: u64,
     /// Layout ids whose next resolve stores the rect without the keep test

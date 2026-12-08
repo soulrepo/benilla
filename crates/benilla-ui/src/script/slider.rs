@@ -176,8 +176,8 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
                 return Err(mlua::Error::runtime(crate::script::object::ERR_WRONG_TYPE));
             };
             let (min, max) = s.min_max_values();
-            vm.push(mlua::benilla_lua::Value::Num(f64::from(min)));
-            vm.push(mlua::benilla_lua::Value::Num(f64::from(max)));
+            vm.push(mlua::benilla_lua::Value::Num(min));
+            vm.push(mlua::benilla_lua::Value::Num(max));
             Ok(2)
         })?,
     )?;
