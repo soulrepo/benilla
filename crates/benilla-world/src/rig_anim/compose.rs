@@ -333,7 +333,9 @@ pub fn finalize_rig_worlds(
                 let row_count = 3 * n;
                 rig.palette_scratch.resize(row_count, [0.0; 4]);
                 for ((dst, &model_m), ibp_m) in rig.palette_scratch[..row_count]
-                    .chunks_exact_mut(3)
+                    .as_chunks_mut::<3>()
+                    .0
+                    .iter_mut()
                     .zip(&rig.model[..n])
                     .zip(&ibp[..n])
                 {
@@ -364,7 +366,9 @@ pub fn finalize_rig_worlds(
                         let row_count = 3 * n;
                         rig.palette_scratch.resize(row_count, [0.0; 4]);
                         for ((dst, world_g), ibp_m) in rig.palette_scratch[..row_count]
-                            .chunks_exact_mut(3)
+                            .as_chunks_mut::<3>()
+                            .0
+                            .iter_mut()
                             .zip(&rig.worlds_scratch[..n])
                             .zip(&ibp[..n])
                         {

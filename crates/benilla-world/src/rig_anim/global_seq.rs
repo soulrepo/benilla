@@ -82,6 +82,7 @@ fn stamp_global_seq_anchors(
 /// Sample each unparked drive at `sceneNow − anchor`, wrapped in f64 for a long uptime, and write
 /// only the driven components, so the eyelid blinks over any gait. Runs serially over only
 /// unparked rigs to avoid spawning a `ComputeTaskPool` barrier for 1–4 eyelid/fidget bones per rig.
+#[allow(clippy::type_complexity)] // one Bevy system's full input set
 fn apply_global_sequences(
     time: Res<Time>,
     mut rig_drives: Query<
