@@ -22,7 +22,11 @@ mod world_enter_tests;
 pub(crate) fn apply_net_updates(world: &mut World) {
     let events: Vec<SessionEvent> = world.resource::<NetEvents>().0.try_iter().collect();
     let arrived = events.len();
-    if arrived == 0 && !world.get_resource::<InboundHold>().is_some_and(|h| h.holding) {
+    if arrived == 0
+        && !world
+            .get_resource::<InboundHold>()
+            .is_some_and(|h| h.holding)
+    {
         return;
     }
     let mut hold = world.remove_resource::<InboundHold>().unwrap_or_default();

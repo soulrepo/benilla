@@ -407,8 +407,7 @@ impl UnitPicker<'_, '_> {
                             }
                             _ => 2.5,
                         };
-                        let radius =
-                            mc_clip.bounds_radius * max_axis_scale(m_gt) + rider_r + 2.5;
+                        let radius = mc_clip.bounds_radius * max_axis_scale(m_gt) + rider_r + 2.5;
                         let along = (m_centre - origin).dot(dir).max(0.0);
                         if (m_centre - origin - dir * along).length_squared() > radius * radius {
                             continue;

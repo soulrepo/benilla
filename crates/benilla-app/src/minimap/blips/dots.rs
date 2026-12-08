@@ -98,8 +98,7 @@ pub(in crate::minimap) fn emit_quest_dots(
             continue;
         }
         let w = bevy_to_wow(tf.translation());
-        let d3_sq =
-            (w[0] - ctx.wx).powi(2) + (w[1] - ctx.wy).powi(2) + (w[2] - ctx.wz).powi(2);
+        let d3_sq = (w[0] - ctx.wx).powi(2) + (w[1] - ctx.wy).powi(2) + (w[2] - ctx.wz).powi(2);
         if d3_sq > radius_sq {
             continue;
         }
@@ -191,17 +190,19 @@ pub(in crate::minimap) fn emit_tracking_dots(
     hover: &mut MinimapBlipHover,
 ) {
     // The unit pass runs even with an empty creature mask: the always-show clauses need none.
-    let mut dot =
-        |entity: Entity, guid: u64, tf: &GlobalTransform, cell: [f32; 4], category: u8, name: DotName| {
-            let w = bevy_to_wow(tf.translation());
-            let d3 = ((w[0] - ctx.wx).powi(2)
-                + (w[1] - ctx.wy).powi(2)
-                + (w[2] - ctx.wz).powi(2))
-            .sqrt();
-            if d3 > ctx.radius_yd {
-                return;
-            }
-            let grey = unit_indoors(entity, tf.translation()) != player_indoors;
+    let mut dot = |entity: Entity,
+                   guid: u64,
+                   tf: &GlobalTransform,
+                   cell: [f32; 4],
+                   category: u8,
+                   name: DotName| {
+        let w = bevy_to_wow(tf.translation());
+        let d3 =
+            ((w[0] - ctx.wx).powi(2) + (w[1] - ctx.wy).powi(2) + (w[2] - ctx.wz).powi(2)).sqrt();
+        if d3 > ctx.radius_yd {
+            return;
+        }
+        let grey = unit_indoors(entity, tf.translation()) != player_indoors;
         let tint = if grey { 0xb0 as f32 / 255.0 } else { 1.0 };
         let rect = Rect::from_center_size(
             ctx.center + ctx.offset(w),

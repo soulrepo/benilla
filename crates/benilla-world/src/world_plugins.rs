@@ -175,8 +175,9 @@ impl Plugin for WorldFoundation {
             if std::env::var_os("WOW_PHYS_HZ").is_some() {
                 app.add_systems(
                     FixedPostUpdate,
-                    sync_changed_collider_transforms
-                        .in_set(avian3d::physics_transform::PhysicsTransformSystems::TransformToPosition),
+                    sync_changed_collider_transforms.in_set(
+                        avian3d::physics_transform::PhysicsTransformSystems::TransformToPosition,
+                    ),
                 );
                 app.configure_sets(
                     FixedPostUpdate,
@@ -185,8 +186,9 @@ impl Plugin for WorldFoundation {
             } else {
                 app.add_systems(
                     PostUpdate,
-                    sync_changed_collider_transforms
-                        .in_set(avian3d::physics_transform::PhysicsTransformSystems::TransformToPosition),
+                    sync_changed_collider_transforms.in_set(
+                        avian3d::physics_transform::PhysicsTransformSystems::TransformToPosition,
+                    ),
                 );
                 app.configure_sets(
                     PostUpdate,
