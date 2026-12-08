@@ -896,7 +896,9 @@ fn eval_clamp_job(
         let origin = Vec3::new(job.translation.x, job.seat_y + band, job.translation.z);
         // One-sided, as the player mover grounds: a face wound away is no floor.
         let hit = world.ray_body(origin, Dir3::NEG_Y, band + PATH_SETTLE_DOWN);
-        let floor = hit.as_ref().map(|h| (origin.y - h.distance).min(job.seat_y));
+        let floor = hit
+            .as_ref()
+            .map(|h| (origin.y - h.distance).min(job.seat_y));
         job.y = grounded_y(job.seat_y, floor, water, job.hover);
         job.hit_ground = hit.is_some();
         job.noflr = false;
@@ -1482,81 +1484,82 @@ pub(in crate::net) fn ground_clamp_creatures(
             } else {
                 active.remove(&job.entity);
             }
-        let (y, hit_ground) = (job.y, job.hit_ground);
-        if let Some((pxz, py)) = job.continuing {
-            if trace_clmp && clamp_trace_display().is_some_and(|d| job.display_id == Some(d)) {
-                let delta = Vec3::new(job.xz[0] - pxz[0], 0.0, job.xz[1] - pxz[1]);
+            let (y, hit_ground) = (job.y, job.hit_ground);
+            if let Some((pxz, py)) = job.continuing {
+                if trace_clmp && clamp_trace_display().is_some_and(|d| job.display_id == Some(d)) {
+                    let delta = Vec3::new(job.xz[0] - pxz[0], 0.0, job.xz[1] - pxz[1]);
+                    let z_of = |y: f32| bevy_to_wow(Vec3::new(0.0, y, 0.0))[2];
+                    benilla_assets::trace::line(
+                        "clmp",
+                        &format!(
+                            "display={} walk from_z={:.3} seat_z={:.3} d={:.3} ground={} z={:.3}",
+                            job.display_id.unwrap_or(0),
+                            z_of(py),
+                            z_of(job.seat_y),
+                            delta.length(),
+                            hit_ground as u8,
+                            z_of(y),
+                        ),
+                    );
+                }
+                if job.noflr {
+                    noflr += 1;
+                    if job.seat_y - y > 1.0e-4 {
+                        ratchet += 1;
+                        if job.seat_y - y > deepest {
+                            deepest = job.seat_y - y;
+                            worst = Some((job.display_id.unwrap_or(0), job.xz, y));
+                        }
+                    }
+                }
+            } else if trace_clmp && clamp_trace_display().is_some_and(|d| job.display_id == Some(d))
+            {
                 let z_of = |y: f32| bevy_to_wow(Vec3::new(0.0, y, 0.0))[2];
                 benilla_assets::trace::line(
                     "clmp",
                     &format!(
-                        "display={} walk from_z={:.3} seat_z={:.3} d={:.3} ground={} z={:.3}",
+                        "display={} path-start seat_z={:.3} floor_z={} z={:.3}",
                         job.display_id.unwrap_or(0),
-                        z_of(py),
                         z_of(job.seat_y),
-                        delta.length(),
-                        hit_ground as u8,
+                        job.floor
+                            .map_or("-".to_string(), |f| format!("{:.3}", z_of(f))),
                         z_of(y),
                     ),
                 );
             }
-            if job.noflr {
-                noflr += 1;
-                if job.seat_y - y > 1.0e-4 {
-                    ratchet += 1;
-                    if job.seat_y - y > deepest {
-                        deepest = job.seat_y - y;
-                        worst = Some((job.display_id.unwrap_or(0), job.xz, y));
-                    }
+            if hit_ground {
+                hit_n += 1;
+            }
+            // Exact equality on purpose: Bevy's change detection fires on any write, and a real
+            // sub-epsilon shift must still land.
+            if y != t.translation.y {
+                moved += 1;
+                t.translation.y = y;
+                // Its mover stands where the clamp put it, as the walk resolve re-derives the mover's
+                // own Z (`0x6367b0`): on a path, or standing, as a derived body's mover is.
+                if let Some(rm) = motion.as_deref_mut() {
+                    rm.wow_pos = bevy_to_wow(t.translation);
                 }
             }
-        } else if trace_clmp && clamp_trace_display().is_some_and(|d| job.display_id == Some(d)) {
-            let z_of = |y: f32| bevy_to_wow(Vec3::new(0.0, y, 0.0))[2];
-            benilla_assets::trace::line(
-                "clmp",
-                &format!(
-                    "display={} path-start seat_z={:.3} floor_z={} z={:.3}",
-                    job.display_id.unwrap_or(0),
-                    z_of(job.seat_y),
-                    job.floor
-                        .map_or("-".to_string(), |f| format!("{:.3}", z_of(f))),
-                    z_of(y),
-                ),
-            );
-        }
-        if hit_ground {
-            hit_n += 1;
-        }
-        // Exact equality on purpose: Bevy's change detection fires on any write, and a real
-        // sub-epsilon shift must still land.
-        if y != t.translation.y {
-            moved += 1;
-            t.translation.y = y;
-            // Its mover stands where the clamp put it, as the walk resolve re-derives the mover's
-            // own Z (`0x6367b0`): on a path, or standing, as a derived body's mover is.
-            if let Some(rm) = motion.as_deref_mut() {
-                rm.wow_pos = bevy_to_wow(t.translation);
+            let state = GroundClamped {
+                xz: job.xz,
+                seat_y: job.seat_y,
+                y_written: t.translation.y,
+                hit: hit_ground,
+                epoch: epoch.get(),
+                modes: job.granted,
+                path: job.path,
+                fall: None,
+                swam: false,
+                flew: false,
+            };
+            match clamped.as_deref_mut() {
+                Some(c) => *c = state,
+                None => {
+                    commands.entity(job.entity).insert(state);
+                }
             }
         }
-        let state = GroundClamped {
-            xz: job.xz,
-            seat_y: job.seat_y,
-            y_written: t.translation.y,
-            hit: hit_ground,
-            epoch: epoch.get(),
-            modes: job.granted,
-            path: job.path,
-            fall: None,
-            swam: false,
-            flew: false,
-        };
-        match clamped.as_deref_mut() {
-            Some(c) => *c = state,
-            None => {
-                commands.entity(job.entity).insert(state);
-            }
-        }
-    }
     }
 
     if let Some(t0) = t0 {

@@ -458,8 +458,7 @@ fn reckon_world_step(
         // `WATER_WALKING` makes the liquid plane floor (`0x63162e`) unless swimming
         // (`0x631617`). The local mover's aim-pitch gate has no meaning here. No steep-support
         // bit is carried between packets; the next packet's Z corrects that.
-        let water = (modes & move_flags::WATER_WALKING != 0
-            && modes & move_flags::SWIMMING == 0)
+        let water = (modes & move_flags::WATER_WALKING != 0 && modes & move_flags::SWIMMING == 0)
             .then(|| {
                 liquid
                     .liquid_at(e, pos)
@@ -511,7 +510,8 @@ pub(in crate::net) fn reckon(
     let airborne = rm.flags & move_flags::FALLING != 0;
     let afloat = rm.flags & move_flags::SWIMMING != 0;
     let integrating = rm.flags & move_flags::INTEGRATED != 0 || idle_gate_disabled();
-    if let Some(world) = world.filter(|_| integrating && !afloat && !riding && !flat_extrapolation())
+    if let Some(world) =
+        world.filter(|_| integrating && !afloat && !riding && !flat_extrapolation())
     {
         (pos, held) = reckon_world_step(e, rm.wow_pos, pos, airborne, modes, dt, world);
     }

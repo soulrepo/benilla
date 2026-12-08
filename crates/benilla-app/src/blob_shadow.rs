@@ -328,7 +328,9 @@ fn update_shadows(
                 Some((_, (_, manims))) => &**manims,
                 None => &*anims,
             };
-            let stand = catalog.as_deref().map_or(0, |c| src_anims.resolve(0, &c.0).id);
+            let stand = catalog
+                .as_deref()
+                .map_or(0, |c| src_anims.resolve(0, &c.0).id);
             let Some(clip) = src_anims.find(stand) else {
                 hide(&mut key, &mut verts);
                 n_no_clip += 1;
