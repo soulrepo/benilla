@@ -1459,11 +1459,10 @@ fn rebuild_ui_mesh(
                 &mut overlay_run_len,
                 quad,
                 force_new,
-            ) {
-                if overlay_run_len > before {
-                    pools.overlay_run_slots.push(slot);
-                    prev_slot = slot;
-                }
+            ) && overlay_run_len > before
+            {
+                pools.overlay_run_slots.push(slot);
+                prev_slot = slot;
             }
         }
         let us_split = lap();
