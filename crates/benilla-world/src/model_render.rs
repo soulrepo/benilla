@@ -732,12 +732,11 @@ pub(crate) fn classify_water_side(
             AssetEvent::Modified { id } if twins.as_ref().to_far.contains_key(id) => {
                 edited.push(*id);
             }
-            AssetEvent::Added { id } => {
+            AssetEvent::Added { id }
                 if !twins.as_ref().to_near.contains_key(id)
-                    && materials.as_ref().get(*id).is_some_and(material_qualifies)
-                {
-                    added_blend.push(*id);
-                }
+                    && materials.as_ref().get(*id).is_some_and(material_qualifies) =>
+            {
+                added_blend.push(*id);
             }
             _ => {}
         }
