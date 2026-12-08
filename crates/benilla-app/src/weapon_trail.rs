@@ -275,6 +275,7 @@ pub(crate) fn fire_weapon_trails(
 
 /// Step every live swing and write its strip into the shared effect stream, after propagation so
 /// the prop's `GlobalTransform` is this frame's blade pose.
+#[allow(clippy::type_complexity)] // one Bevy system's full input set
 fn draw_weapon_trails(
     time: Res<Time>,
     mut draw: WorldEffectDraw,
