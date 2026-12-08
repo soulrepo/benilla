@@ -794,8 +794,7 @@ impl Vm {
             }
         });
         let mut restored = Ok(());
-        let raw_restore =
-            self.abort.is_some() || self.heap.table(self.globals).meta.is_none();
+        let raw_restore = self.abort.is_some() || self.heap.table(self.globals).meta.is_none();
         if raw_restore {
             for (i, &(k, _)) in globals.iter().enumerate() {
                 let old = self.stack[base + n + i];
