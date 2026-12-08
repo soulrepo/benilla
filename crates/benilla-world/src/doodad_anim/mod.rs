@@ -537,7 +537,6 @@ fn blend_lambda(t: f32) -> f32 {
     (3.0 - 2.0 * t) * t * t
 }
 
-
 /// Holds a parked doodad's [`AnimationGraphHandle`] while [`AnimParked`] is active so Bevy's
 /// `advance_animations` and `trigger_untargeted_animation_events` skip stopped parked doodads.
 #[derive(Component)]

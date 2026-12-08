@@ -141,8 +141,17 @@ pub(in crate::entities) fn attach_held_items(
     time: Res<Time>,
     mut seats: SeatWriters,
     // A move keeps the item alive but changes the bone its palette frame is composed from.
-    mut movers: Query<(&mut benilla_world::rig_rider::RigRider, Has<NeedsBoneAnchor>)>,
-    anchored_only: Query<(), (With<NeedsBoneAnchor>, Without<benilla_world::rig_rider::RigRider>)>,
+    mut movers: Query<(
+        &mut benilla_world::rig_rider::RigRider,
+        Has<NeedsBoneAnchor>,
+    )>,
+    anchored_only: Query<
+        (),
+        (
+            With<NeedsBoneAnchor>,
+            Without<benilla_world::rig_rider::RigRider>,
+        ),
+    >,
     mut palettes: ResMut<benilla_world::rig_palette::RigPalettes>,
 ) {
     let Some(held) = held else {
@@ -150,153 +159,154 @@ pub(in crate::entities) fn attach_held_items(
     };
     let held_changed = held.is_changed();
     let now = time.elapsed_secs();
-    let mut process = |(items, bones, attached, entity, unit_fade, body_center, unit_tf, skin, mut pose): (
-        &HeldItems,
-        &BoneAttach,
-        Option<Mut<'_, HeldAttached>>,
-        Entity,
-        Option<&UnitAppearFade>,
-        Option<&benilla_world::interior::BodyBakeCenter>,
-        Option<&Transform>,
-        Option<&benilla_world::rig_palette::RigSkin>,
-        Option<Mut<'_, benilla_world::rig_anim::RigPose>>,
-    )| {
-        // When invoked via the full scan (`held_changed`), skip already-settled wearers immediately.
-        if held_changed
-            && attached
-                .as_ref()
-                .is_some_and(|a| !a.has_pending && a.applied == *items)
-        {
-            return;
-        }
-        // The reference fades a unit and its attachments as one, so a late part joins the ramp.
-        let ctx = WearerCtx {
-            wearer: entity,
-            bones,
-            joined: join_unit_appear_fade(unit_fade.copied()),
-            now,
-            rig_slot: skin.map_or(0, |rb| rb.slot),
-            body_center: body_center.map(|c| c.0),
-            scale: unit_tf.map_or(1.0, |t| t.scale.max_element()),
-        };
-        // A slot whose model has not built stays unapplied, and attaches once it has.
-        let mut next = items.clone();
-        let mut has_pending = pose.is_none();
-        for slot in next.slots.iter_mut() {
-            if let Some(hs) = *slot {
-                let ready = held
-                    .models
-                    .get(&(hs.display, hs.kind))
-                    .and_then(|dm| dm.parts.as_ref())
-                    .is_some();
-                if !ready {
-                    *slot = None;
-                    has_pending = true;
-                }
+    let mut process =
+        |(items, bones, attached, entity, unit_fade, body_center, unit_tf, skin, mut pose): (
+            &HeldItems,
+            &BoneAttach,
+            Option<Mut<'_, HeldAttached>>,
+            Entity,
+            Option<&UnitAppearFade>,
+            Option<&benilla_world::interior::BodyBakeCenter>,
+            Option<&Transform>,
+            Option<&benilla_world::rig_palette::RigSkin>,
+            Option<Mut<'_, benilla_world::rig_anim::RigPose>>,
+        )| {
+            // When invoked via the full scan (`held_changed`), skip already-settled wearers immediately.
+            if held_changed
+                && attached
+                    .as_ref()
+                    .is_some_and(|a| !a.has_pending && a.applied == *items)
+            {
+                return;
             }
-        }
-        if attached
-            .as_ref()
-            .is_some_and(|a| a.applied == next && a.has_pending == has_pending)
-        {
-            return;
-        }
-        let (applied, mut roots) = attached.as_ref().map_or_else(
-            || (HeldItems::default(), [None; ATTACH_SLOTS]),
-            |a| (a.applied.clone(), a.spawned),
-        );
-        for (slot_idx, (root, (was, wants))) in roots
-            .iter_mut()
-            .zip(
-                applied
-                    .slots
-                    .iter()
-                    .copied()
-                    .zip(next.slots.iter().copied()),
-            )
-            .enumerate()
-        {
-            if was == wants {
-                continue;
-            }
-            // The move: same item, new attach point; everything riding the root comes along.
-            if let (Some(w), Some(n), Some(root)) = (was, wants, *root) {
-                if w.same_item(&n) {
-                    if let Some((&(bone, offset), &(_, old))) = ctx
-                        .bones
-                        .points
-                        .get(&n.attach)
-                        .zip(ctx.bones.points.get(&w.attach))
-                    {
-                        let needs_anchor = movers
-                            .get(root)
-                            .map_or_else(|_| anchored_only.contains(root), |(_, a)| a);
-                        if !needs_anchor {
-                            if let Ok((mut rider, _)) = movers.get_mut(root) {
-                                rider.bone = bone;
-                                rider.local = offset;
-                            }
-                            seats.reseat(root, bone, n.attach, offset - old);
-                            debug!(
-                                "held move: unit {entity} display {} → attach {} (bone {bone})",
-                                n.display, n.attach
-                            );
-                            continue;
-                        }
-                        if let Some(joint) = pose
-                            .as_mut()
-                            .and_then(|p| p.anchor_for(&mut commands, entity, bone))
-                        {
-                            commands.entity(joint).add_child(root);
-                            commands
-                                .entity(root)
-                                .insert(Transform::from_translation(offset));
-                            // The rider's frame is composed from (bone, offset): carry it too.
-                            if let Ok((mut rider, _)) = movers.get_mut(root) {
-                                rider.bone = bone;
-                                rider.local = offset;
-                            }
-                            seats.reseat(root, bone, n.attach, offset - old);
-                            debug!(
-                                "held move: unit {entity} display {} → attach {} (bone {bone})",
-                                n.display, n.attach
-                            );
-                            continue;
-                        }
+            // The reference fades a unit and its attachments as one, so a late part joins the ramp.
+            let ctx = WearerCtx {
+                wearer: entity,
+                bones,
+                joined: join_unit_appear_fade(unit_fade.copied()),
+                now,
+                rig_slot: skin.map_or(0, |rb| rb.slot),
+                body_center: body_center.map(|c| c.0),
+                scale: unit_tf.map_or(1.0, |t| t.scale.max_element()),
+            };
+            // A slot whose model has not built stays unapplied, and attaches once it has.
+            let mut next = items.clone();
+            let mut has_pending = pose.is_none();
+            for slot in next.slots.iter_mut() {
+                if let Some(hs) = *slot {
+                    let ready = held
+                        .models
+                        .get(&(hs.display, hs.kind))
+                        .and_then(|dm| dm.parts.as_ref())
+                        .is_some();
+                    if !ready {
+                        *slot = None;
+                        has_pending = true;
                     }
                 }
             }
-            // A different item, or none: rebuild.
-            if let Some(old) = root.take() {
-                commands.entity(old).despawn();
+            if attached
+                .as_ref()
+                .is_some_and(|a| a.applied == next && a.has_pending == has_pending)
+            {
+                return;
             }
-            *root = wants.and_then(|hs| {
-                spawn_slot(
-                    &mut commands,
-                    &mut palettes,
-                    &ctx,
-                    pose.as_deref_mut(),
-                    &held,
-                    slot_idx,
-                    &hs,
+            let (applied, mut roots) = attached.as_ref().map_or_else(
+                || (HeldItems::default(), [None; ATTACH_SLOTS]),
+                |a| (a.applied.clone(), a.spawned),
+            );
+            for (slot_idx, (root, (was, wants))) in roots
+                .iter_mut()
+                .zip(
+                    applied
+                        .slots
+                        .iter()
+                        .copied()
+                        .zip(next.slots.iter().copied()),
                 )
-            });
-            if wants.is_some() && root.is_none() {
-                has_pending = true;
+                .enumerate()
+            {
+                if was == wants {
+                    continue;
+                }
+                // The move: same item, new attach point; everything riding the root comes along.
+                if let (Some(w), Some(n), Some(root)) = (was, wants, *root) {
+                    if w.same_item(&n) {
+                        if let Some((&(bone, offset), &(_, old))) = ctx
+                            .bones
+                            .points
+                            .get(&n.attach)
+                            .zip(ctx.bones.points.get(&w.attach))
+                        {
+                            let needs_anchor = movers
+                                .get(root)
+                                .map_or_else(|_| anchored_only.contains(root), |(_, a)| a);
+                            if !needs_anchor {
+                                if let Ok((mut rider, _)) = movers.get_mut(root) {
+                                    rider.bone = bone;
+                                    rider.local = offset;
+                                }
+                                seats.reseat(root, bone, n.attach, offset - old);
+                                debug!(
+                                    "held move: unit {entity} display {} → attach {} (bone {bone})",
+                                    n.display, n.attach
+                                );
+                                continue;
+                            }
+                            if let Some(joint) = pose
+                                .as_mut()
+                                .and_then(|p| p.anchor_for(&mut commands, entity, bone))
+                            {
+                                commands.entity(joint).add_child(root);
+                                commands
+                                    .entity(root)
+                                    .insert(Transform::from_translation(offset));
+                                // The rider's frame is composed from (bone, offset): carry it too.
+                                if let Ok((mut rider, _)) = movers.get_mut(root) {
+                                    rider.bone = bone;
+                                    rider.local = offset;
+                                }
+                                seats.reseat(root, bone, n.attach, offset - old);
+                                debug!(
+                                    "held move: unit {entity} display {} → attach {} (bone {bone})",
+                                    n.display, n.attach
+                                );
+                                continue;
+                            }
+                        }
+                    }
+                }
+                // A different item, or none: rebuild.
+                if let Some(old) = root.take() {
+                    commands.entity(old).despawn();
+                }
+                *root = wants.and_then(|hs| {
+                    spawn_slot(
+                        &mut commands,
+                        &mut palettes,
+                        &ctx,
+                        pose.as_deref_mut(),
+                        &held,
+                        slot_idx,
+                        &hs,
+                    )
+                });
+                if wants.is_some() && root.is_none() {
+                    has_pending = true;
+                }
             }
-        }
-        let applied = HeldAttached {
-            applied: next,
-            spawned: roots,
-            has_pending,
+            let applied = HeldAttached {
+                applied: next,
+                spawned: roots,
+                has_pending,
+            };
+            match attached {
+                Some(mut a) => *a = applied,
+                None => {
+                    commands.entity(entity).insert(applied);
+                }
+            }
         };
-        match attached {
-            Some(mut a) => *a = applied,
-            None => {
-                commands.entity(entity).insert(applied);
-            }
-        }
-    };
     if held_changed {
         for row in units.p0().iter_mut() {
             process(row);
@@ -341,9 +351,8 @@ fn spawn_slot(
             .as_ref()
             .is_some_and(|a| a.posing_idle().is_some());
     let posed = flexes || idle_poses;
-    let will_try_item_rig = dm.inverse_bindposes.is_some()
-        && dm.welds_billboard()
-        && !dm.skeleton.joints.is_empty();
+    let will_try_item_rig =
+        dm.inverse_bindposes.is_some() && dm.welds_billboard() && !dm.skeleton.joints.is_empty();
     let pre_rider_skin = if !will_try_item_rig
         && !dm.skeleton.joints.is_empty()
         && parts
