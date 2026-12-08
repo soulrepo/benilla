@@ -358,9 +358,7 @@ impl RigPalettes {
         for b in 0..n as usize {
             let ibp_m = &ibp[b];
             let w = worlds[b].affine();
-            let m = if ibp_m.x_axis == Vec4::X
-                && ibp_m.y_axis == Vec4::Y
-                && ibp_m.z_axis == Vec4::Z
+            let m = if ibp_m.x_axis == Vec4::X && ibp_m.y_axis == Vec4::Y && ibp_m.z_axis == Vec4::Z
             {
                 Affine3A {
                     matrix3: w.matrix3,

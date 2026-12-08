@@ -163,10 +163,8 @@ pub(crate) fn apply_aura_tint(
     let probe = tint_probe();
     let any_removed =
         removed_auras.read().next().is_some() | removed_parents.read().next().is_some();
-    let full_scan = probe.is_some()
-        || any_removed
-        || !changed_auras.is_empty()
-        || !changed_parents.is_empty();
+    let full_scan =
+        probe.is_some() || any_removed || !changed_auras.is_empty() || !changed_parents.is_empty();
     let mut painted = 0usize;
     if full_scan {
         for (root, rig) in &rigs {

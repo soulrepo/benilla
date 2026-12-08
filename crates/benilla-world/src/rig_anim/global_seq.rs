@@ -93,10 +93,7 @@ fn apply_global_sequences(
         Without<super::AnimParked>,
     >,
     mut joint_drives: Query<
-        (
-            &mut GlobalSeqDrive,
-            Option<&super::SceneClock>,
-        ),
+        (&mut GlobalSeqDrive, Option<&super::SceneClock>),
         (Without<super::RigPose>, Without<super::AnimParked>),
     >,
     mut joints: Query<&mut Transform>,

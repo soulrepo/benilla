@@ -132,11 +132,13 @@ pub(super) fn fire_anim_events(
         // `0x607da0` re-link); a missing template reads not audible (`0x623b70`). Players never
         // carry a creature template, so skip the `NameCache` probe for them.
         if parked {
-            let audible = !matches!(net.map(|n| n.kind), Some(benilla_protocol::EntityKind::Player))
-                && store
-                    .and_then(|s| s.0.object_entry())
-                    .and_then(|entry| names.creature_record(entry))
-                    .is_some_and(|r| r.type_flags & MORE_AUDIBLE != 0);
+            let audible = !matches!(
+                net.map(|n| n.kind),
+                Some(benilla_protocol::EntityKind::Player)
+            ) && store
+                .and_then(|s| s.0.object_entry())
+                .and_then(|entry| names.creature_record(entry))
+                .is_some_and(|r| r.type_flags & MORE_AUDIBLE != 0);
             if !audible {
                 if !last.is_empty() {
                     last.remove(&entity);
