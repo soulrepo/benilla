@@ -307,6 +307,7 @@ fn eval_paint_target(
             if let Some(art) = color_art
                 .filter(|_| data.tex.path().is_none() && data.tex.fill().is_none())
             {
+                // As built when the picker loads (`0x78b580`, `0x78b8a0`): before any script's.
                 let batch_rank = order::quad_batch(z).map(|_| 0u64);
                 SingleTarget::One {
                     quad: ExtractedQuad {
@@ -1365,6 +1366,8 @@ impl UiScript {
                         if let Some(art) = color_art
                             .filter(|_| data.tex.path().is_none() && data.tex.fill().is_none())
                         {
+                            // The colour picker's two images rank as built when it loads
+                            // (`0x78b580`, `0x78b8a0`), before anything a script sets.
                             let batch_rank = order::quad_batch(z).map(|batch| {
                                 sc.batch_quads.push(layer_batch::BatchQuad {
                                     index: sink.len(),
