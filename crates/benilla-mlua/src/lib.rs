@@ -1069,7 +1069,9 @@ impl Lua {
     pub fn remove_app_data<T: 'static>(&self) -> Option<T> {
         let tid = TypeId::of::<T>();
         if self.0.primary_app.get().0 == tid {
-            self.0.primary_app.set((TypeId::of::<()>(), std::ptr::null()));
+            self.0
+                .primary_app
+                .set((TypeId::of::<()>(), std::ptr::null()));
         }
         let mut app = self.0.app.borrow_mut();
         let pos = app.iter().position(|(id, _)| *id == tid)?;
@@ -1284,13 +1286,10 @@ impl Lua {
         let f = self.unref(&func.0);
         let h = handler.map(|h| self.unref(&h.0));
         if globals.len() <= 8 {
-            let mut buf = [
-                (
-                    benilla_lua::value::StrRef { id: 0, hash: 0 },
-                    benilla_lua::Value::Nil,
-                );
-                8
-            ];
+            let mut buf = [(
+                benilla_lua::value::StrRef { id: 0, hash: 0 },
+                benilla_lua::Value::Nil,
+            ); 8];
             for (slot, (name, v)) in buf.iter_mut().zip(globals) {
                 let val = self.unwrap(v);
                 let key = self.vm().heap.intern(name.as_bytes());
@@ -1394,7 +1393,10 @@ impl Lua {
         let id_i = i32::try_from(id).ok();
         let per_v = match id_i {
             Some(k) => vm.heap.table(scripts_t).get_int(k),
-            None => vm.heap.table(scripts_t).get(benilla_lua::Value::Num(f64::from(id))),
+            None => vm
+                .heap
+                .table(scripts_t)
+                .get(benilla_lua::Value::Num(f64::from(id))),
         };
         let Some(per_t) = per_v.as_table() else {
             return Ok(UpdateCall::NoHandler);
@@ -1406,7 +1408,10 @@ impl Lua {
         let wrapper = match wrappers_t {
             Some(wt) => match id_i {
                 Some(k) => vm.heap.table(wt).get_int(k),
-                None => vm.heap.table(wt).get(benilla_lua::Value::Num(f64::from(id))),
+                None => vm
+                    .heap
+                    .table(wt)
+                    .get(benilla_lua::Value::Num(f64::from(id))),
             },
             None => benilla_lua::Value::Nil,
         };
@@ -1415,7 +1420,10 @@ impl Lua {
         }
         let err_v = vm.heap.table(reg).get_str(err_k);
         let handler = matches!(err_v.unpack(), V::Func(_)).then_some(err_v);
-        let sets = [(this_k, wrapper), (arg1_k, benilla_lua::Value::Num(elapsed))];
+        let sets = [
+            (this_k, wrapper),
+            (arg1_k, benilla_lua::Value::Num(elapsed)),
+        ];
         vm.call_with_globals(func, &sets, handler)
             .map(|()| UpdateCall::Called)
             .map_err(|e| self.error_from(e))
