@@ -192,8 +192,8 @@ pub fn sample_mat_anim(
         }
         let (played, shared, parked) = match m.host {
             Some(h) => {
-                let (played, clock, parked) = *host_cache.entry(h).or_insert_with(|| {
-                    match hosts.get(h) {
+                let (played, clock, parked) =
+                    *host_cache.entry(h).or_insert_with(|| match hosts.get(h) {
                         Ok((rig, clock, parked)) => {
                             let played = if parked {
                                 None
@@ -203,8 +203,7 @@ pub fn sample_mat_anim(
                             (played, clock.map(|c| c.0), parked)
                         }
                         Err(_) => (None, None, false),
-                    }
-                });
+                    });
                 (played, clock.unwrap_or(world), parked)
             }
             None => (None, world, false),

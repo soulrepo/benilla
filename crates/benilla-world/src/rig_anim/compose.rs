@@ -34,27 +34,27 @@ fn compose_rig_models(
     rigs.par_iter_mut()
         .batching_strategy(bevy::ecs::batching::BatchingStrategy::fixed(16))
         .for_each(|rig| {
-        if !rig.pose_dirty {
-            return;
-        }
-        let rig = rig.into_inner();
-        rig.compose();
-        rig.anchor_transforms.clear();
-        for &(bone, anchor) in &rig.anchors {
-            let Some(m) = rig.model.get(bone as usize) else {
-                continue;
-            };
-            let (scale, rotation, translation) = m.to_scale_rotation_translation();
-            rig.anchor_transforms.push((
-                anchor,
-                Transform {
-                    translation,
-                    rotation,
-                    scale,
-                },
-            ));
-        }
-    });
+            if !rig.pose_dirty {
+                return;
+            }
+            let rig = rig.into_inner();
+            rig.compose();
+            rig.anchor_transforms.clear();
+            for &(bone, anchor) in &rig.anchors {
+                let Some(m) = rig.model.get(bone as usize) else {
+                    continue;
+                };
+                let (scale, rotation, translation) = m.to_scale_rotation_translation();
+                rig.anchor_transforms.push((
+                    anchor,
+                    Transform {
+                        translation,
+                        rotation,
+                        scale,
+                    },
+                ));
+            }
+        });
     // Serial: apply pre-decomposed transforms only when changed so static anchors do not dirty
     // transform propagation trees.
     for rig in &rigs {
@@ -267,8 +267,7 @@ pub fn finalize_rig_worlds(
     {
         let roots_changed = worlds_params.p0();
         for (holder, mut rig, _, _) in rigs.iter_mut() {
-            let billboard_dirty =
-                rig.has_billboard && rig.last_cam_basis != cam_basis;
+            let billboard_dirty = rig.has_billboard && rig.last_cam_basis != cam_basis;
             let need = rig.pose_dirty || roots_changed.contains(rig.joints_root) || billboard_dirty;
             if rig.needs_finalize != need {
                 rig.needs_finalize = need;
@@ -298,8 +297,7 @@ pub fn finalize_rig_worlds(
             rig.palette_n = 0;
             let was_pose_dirty = rig.pose_dirty;
             rig.pose_dirty = false;
-            let billboard_dirty =
-                rig.has_billboard && rig.last_cam_basis != cam_basis;
+            let billboard_dirty = rig.has_billboard && rig.last_cam_basis != cam_basis;
             if rig.has_billboard {
                 rig.last_cam_basis = cam_basis;
             }
@@ -361,8 +359,8 @@ pub fn finalize_rig_worlds(
                 );
                 if let Some(skin) = skin {
                     if let Some(ibp) = ibps_ref.get(&skin.ibp) {
-                        let n = (rig.worlds_scratch.len().min(ibp.len()) as u32)
-                            .min(skin.bones()) as usize;
+                        let n = (rig.worlds_scratch.len().min(ibp.len()) as u32).min(skin.bones())
+                            as usize;
                         let row_count = 3 * n;
                         rig.palette_scratch.resize(row_count, [0.0; 4]);
                         for ((dst, world_g), ibp_m) in rig.palette_scratch[..row_count]
