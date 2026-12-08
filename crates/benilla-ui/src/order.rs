@@ -1405,9 +1405,8 @@ mod tests {
         assert!(a.set_region_draw_layer(tex, DrawLayer::Overlay));
         let relayered = traversal(&a);
         assert!(!std::sync::Arc::ptr_eq(&first, &relayered));
-        assert!(relayered
-            .iter()
-            .any(|e| e.target == ZTarget::Region(tex) && e.key.parts().layer == DrawLayer::Overlay.index()));
+        assert!(relayered.iter().any(|e| e.target == ZTarget::Region(tex)
+            && e.key.parts().layer == DrawLayer::Overlay.index()));
         // Changing frame level invalidates and updates the list.
         a.set_frame_level(high, 5, false);
         let raised = traversal(&a);

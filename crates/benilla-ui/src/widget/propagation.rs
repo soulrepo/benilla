@@ -143,7 +143,11 @@ impl WidgetArena {
                     return;
                 }
                 f.strata = strata;
-                (f.effective_visible, Self::has_paint_effect(f), f.children.clone())
+                (
+                    f.effective_visible,
+                    Self::has_paint_effect(f),
+                    f.children.clone(),
+                )
             }
             None => return,
         };

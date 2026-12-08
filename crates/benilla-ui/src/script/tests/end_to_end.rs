@@ -135,11 +135,9 @@ fn extract_paint_into_omits_noop_entries_and_keeps_drawn_ones() {
     // Full extract includes the 4 Frame shells, empty Texture, and unset FontString;
     // paint extract drops all of them.
     assert!(full.iter().any(|q| matches!(q.content, QuadContent::Frame)));
-    assert!(
-        !paint
-            .iter()
-            .any(|q| matches!(q.content, QuadContent::Frame))
-    );
+    assert!(!paint
+        .iter()
+        .any(|q| matches!(q.content, QuadContent::Frame)));
     assert!(paint.len() < full.len());
 
     // Drawn entries match exactly between full (filtered) and paint, including clips and Z order.
@@ -160,15 +158,16 @@ fn extract_paint_into_omits_noop_entries_and_keeps_drawn_ones() {
         .collect();
     assert_eq!(paint, expected);
     assert!(
-        paint
-            .iter()
-            .any(|q| matches!(&q.content, QuadContent::Text { text: Some(t), .. } if t == "Line 1")),
+        paint.iter().any(
+            |q| matches!(&q.content, QuadContent::Text { text: Some(t), .. } if t == "Line 1")
+        ),
         "ScrollingMessageFrame lines must still be emitted"
     );
     assert!(
-        paint
-            .iter()
-            .any(|q| matches!(&q.content, QuadContent::Texture { color: Some(_), .. }) && q.clip.is_some()),
+        paint.iter().any(
+            |q| matches!(&q.content, QuadContent::Texture { color: Some(_), .. })
+                && q.clip.is_some()
+        ),
         "ScrollFrame child clip must still be applied"
     );
 }

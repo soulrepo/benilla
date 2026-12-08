@@ -189,10 +189,7 @@ fn eval_paint_target(
                 }
             }
             let data = data_ref.unwrap_or(default_data);
-            if is_text
-                && data.font_path.is_none()
-                && !super::font_block::has_font(model, rh)
-            {
+            if is_text && data.font_path.is_none() && !super::font_block::has_font(model, rh) {
                 return SingleTarget::Omitted;
             }
             let mut rect: Option<Rect> = None;
@@ -211,9 +208,9 @@ fn eval_paint_target(
                     crate::widget::KindState::Slider(sl) => {
                         if sl.thumb == Some(rh) {
                             let tsize = super::region::screen_span(model, rh);
-                            rect = owner.and_then(|o| model.frame_rect(o)).map(|r| {
-                                slider::thumb_rect(r, tsize, sl.vertical, sl.fraction())
-                            });
+                            rect = owner
+                                .and_then(|o| model.frame_rect(o))
+                                .map(|r| slider::thumb_rect(r, tsize, sl.vertical, sl.fraction()));
                             custom_rect = true;
                         }
                     }
@@ -234,9 +231,10 @@ fn eval_paint_target(
                                 .and_then(|d| d.size_script(model.layout_units()))
                                 .map(|(w, h)| (w * scale, h * scale));
                             let wheel = cs.wheel.and_then(|w| model.region_rect(w));
-                            rect = cs.value_strip.and_then(|v| model.region_rect(v)).map(|v| {
-                                colorselect::value_thumb_rect(v, wheel, tsize, cs.hsv)
-                            });
+                            rect = cs
+                                .value_strip
+                                .and_then(|v| model.region_rect(v))
+                                .map(|v| colorselect::value_thumb_rect(v, wheel, tsize, cs.hsv));
                             custom_rect = true;
                         } else if cs.wheel == Some(rh) {
                             color_art = Some(QuadContent::ColorWheel);
@@ -294,18 +292,13 @@ fn eval_paint_target(
                 let k = model.layout_unit() * owner_frame.map_or(1.0, |f| f.effective_scale);
                 let (dx, dy) = (label_offset[0] * k, label_offset[1] * k);
                 rect = rect.map(|r| {
-                    crate::layout::Rect::new(
-                        r.bottom + dy,
-                        r.left + dx,
-                        r.top + dy,
-                        r.right + dx,
-                    )
+                    crate::layout::Rect::new(r.bottom + dy, r.left + dx, r.top + dy, r.right + dx)
                 });
             }
             let scale = owner_frame.map(|f| f.effective_scale).unwrap_or(1.0);
             let z = zkey.raw();
-            if let Some(art) = color_art
-                .filter(|_| data.tex.path().is_none() && data.tex.fill().is_none())
+            if let Some(art) =
+                color_art.filter(|_| data.tex.path().is_none() && data.tex.fill().is_none())
             {
                 // As built when the picker loads (`0x78b580`, `0x78b8a0`): before any script's.
                 let batch_rank = order::quad_batch(z).map(|_| 0u64);
@@ -372,8 +365,8 @@ fn eval_paint_target(
                 let has_path = data.tex.path().is_some();
                 let has_texture = has_path || fill.is_some();
                 let wrap = data.tex.wrap();
-                let batch_rank = order::quad_batch(z)
-                    .and_then(|_| region_tex.map(|id| model.texels.stamp(id)));
+                let batch_rank =
+                    order::quad_batch(z).and_then(|_| region_tex.map(|id| model.texels.stamp(id)));
                 SingleTarget::One {
                     quad: ExtractedQuad {
                         target,
@@ -388,10 +381,9 @@ fn eval_paint_target(
                                 .then(|| {
                                     let mut tint =
                                         data.vertex_color.map(crate::color::Rgba8::to_f32);
-                                    if let (Some(t), Some(k)) = (
-                                        tint.as_mut(),
-                                        super::nameplate::lit_fill_boost(model, rh),
-                                    ) {
+                                    if let (Some(t), Some(k)) =
+                                        (tint.as_mut(), super::nameplate::lit_fill_boost(model, rh))
+                                    {
                                         t[..3].iter_mut().for_each(|c| *c *= k);
                                     }
                                     texture_color(fill.map(crate::color::Rgba8::to_f32), tint)
@@ -798,7 +790,9 @@ impl UiScript {
         cache.dirty_indices.clear();
         cache.dirty_frames_scratch.clear();
         cache.dirty_regions_scratch.clear();
-        let arena_full = model.arena.take_paint_dirty(&mut cache.dirty_frames_scratch);
+        let arena_full = model
+            .arena
+            .take_paint_dirty(&mut cache.dirty_frames_scratch);
         cache
             .dirty_frames_scratch
             .append(&mut model.paint_dirty_frames);
@@ -1250,10 +1244,10 @@ impl UiScript {
                                         let tsize = data_ref
                                             .and_then(|d| d.size_script(model.layout_units()))
                                             .map(|(w, h)| (w * scale, h * scale));
-                                        rect = cs
-                                            .wheel
-                                            .and_then(|w| model.region_rect(w))
-                                            .map(|w| colorselect::wheel_thumb_rect(w, tsize, cs.hsv));
+                                        rect =
+                                            cs.wheel.and_then(|w| model.region_rect(w)).map(|w| {
+                                                colorselect::wheel_thumb_rect(w, tsize, cs.hsv)
+                                            });
                                         custom_rect = true;
                                     } else if cs.value_thumb == Some(rh) {
                                         // The strip anchors it and the wheel scales it: the

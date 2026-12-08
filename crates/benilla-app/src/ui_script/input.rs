@@ -315,7 +315,8 @@ pub(super) fn feed_ui_input(
         if first {
             pressed.reconcile(keys);
             walk.walked = None;
-            walk.relative = initial_looking.unwrap_or_else(|| script.freelook_now().unwrap_or(false));
+            walk.relative =
+                initial_looking.unwrap_or_else(|| script.freelook_now().unwrap_or(false));
         }
         let relative = walk.relative;
         // The point the hover was last walked at this pass: a move to it again is ignored, as

@@ -195,15 +195,9 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
                         mlua::Receiver::Object(p) => p as u32,
                     };
                     let count = if let Some(&h) = model.id_to_frame.get(&id) {
-                        model
-                            .layout_inputs
-                            .get(&h)
-                            .map_or(0, |i| i.anchors.len())
+                        model.layout_inputs.get(&h).map_or(0, |i| i.anchors.len())
                     } else if let Some(&rh) = model.id_to_region.get(&id) {
-                        model
-                            .region_data
-                            .get(&rh)
-                            .map_or(0, |d| d.anchors.len())
+                        model.region_data.get(&rh).map_or(0, |d| d.anchors.len())
                     } else {
                         return Err(mlua::Error::runtime(super::object::ERR_WRONG_TYPE));
                     };
@@ -251,9 +245,9 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
                     let matched = match arg.unpack() {
                         mlua::benilla_lua::value::V::Str(s) => {
                             let bytes = vm.heap.str(s);
-                            std::str::from_utf8(bytes).ok().map(|want| {
-                                chain.iter().any(|t| want.eq_ignore_ascii_case(t))
-                            })
+                            std::str::from_utf8(bytes)
+                                .ok()
+                                .map(|want| chain.iter().any(|t| want.eq_ignore_ascii_case(t)))
                         }
                         mlua::benilla_lua::value::V::Num(_) => {
                             // Numbers coerce to a string (`lua_isstring`), which matches no type.

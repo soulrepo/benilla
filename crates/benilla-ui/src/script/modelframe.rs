@@ -788,7 +788,10 @@ impl crate::script::UiScript {
     /// pane by its stock name (`CharacterModelFrame`).
     pub fn model_pane(&self, name: &str) -> Option<ModelState> {
         let model = self.model_ref();
-        let f = model.arena.lookup(name).and_then(|h| model.arena.frame(h))?;
+        let f = model
+            .arena
+            .lookup(name)
+            .and_then(|h| model.arena.frame(h))?;
         match &f.kind_state {
             KindState::Model(m) => Some(m.clone()),
             _ => None,

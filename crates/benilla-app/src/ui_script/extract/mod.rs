@@ -346,7 +346,15 @@ fn align_entries(
     let mut kept = Vec::new();
     let mut dropped = Vec::new();
     let mut changed = Vec::new();
-    align_entries_from(was, now, 0, &mut source, &mut kept, &mut dropped, &mut changed);
+    align_entries_from(
+        was,
+        now,
+        0,
+        &mut source,
+        &mut kept,
+        &mut dropped,
+        &mut changed,
+    );
     Alignment { source, dropped }
 }
 
@@ -898,10 +906,8 @@ pub(super) fn paint_script(
                             prev.splice_ranges.push(at..prev.splice_scratch.len());
                         }
                         if scratch_links.is_empty() && scratch_slot.is_none() {
-                            let counts_stable = dirty
-                                .iter()
-                                .zip(&prev.splice_ranges)
-                                .all(|(&j, r)| {
+                            let counts_stable =
+                                dirty.iter().zip(&prev.splice_ranges).all(|(&j, r)| {
                                     let (a, b) = span_bounds(&prev.spans, j);
                                     b - a == r.len()
                                 });
@@ -919,12 +925,11 @@ pub(super) fn paint_script(
                                 let mut old = std::mem::take(&mut prev.held);
                                 std::mem::swap(&mut old, &mut quads.quads);
                                 quads.quads.clear();
-                                quads
-                                    .quads
-                                    .reserve(old.len() + prev.splice_scratch.len());
+                                quads.quads.reserve(old.len() + prev.splice_scratch.len());
                                 let mut new_spans = std::mem::take(&mut prev.spans_scratch);
                                 new_spans.clear();
-                                new_spans.reserve(entries.len().saturating_sub(new_spans.capacity()));
+                                new_spans
+                                    .reserve(entries.len().saturating_sub(new_spans.capacity()));
                                 {
                                     let mut src = old.drain(..);
                                     let mut cursor = 0usize;
@@ -932,7 +937,8 @@ pub(super) fn paint_script(
                                     for j in 0..entries.len() {
                                         if dirty.get(di) == Some(&j) {
                                             quads.quads.extend_from_slice(
-                                                &prev.splice_scratch[prev.splice_ranges[di].clone()],
+                                                &prev.splice_scratch
+                                                    [prev.splice_ranges[di].clone()],
                                             );
                                             di += 1;
                                         } else {
@@ -1028,14 +1034,12 @@ pub(super) fn paint_script(
                             }
                             if scratch_links.is_empty() && scratch_slot.is_none() {
                                 let counts_stable = identity
-                                    && prev
-                                        .align_changed
-                                        .iter()
-                                        .zip(&prev.splice_ranges)
-                                        .all(|(&j, r)| {
+                                    && prev.align_changed.iter().zip(&prev.splice_ranges).all(
+                                        |(&j, r)| {
                                             let (a, b) = span_bounds(&prev.spans, j);
                                             b - a == r.len()
-                                        });
+                                        },
+                                    );
                                 let mut dirtied = false;
                                 if counts_stable {
                                     for (&j, r) in
@@ -1052,9 +1056,7 @@ pub(super) fn paint_script(
                                     let mut old = std::mem::take(&mut prev.held);
                                     std::mem::swap(&mut old, &mut quads.quads);
                                     quads.quads.clear();
-                                    quads
-                                        .quads
-                                        .reserve(old.len() + prev.splice_scratch.len());
+                                    quads.quads.reserve(old.len() + prev.splice_scratch.len());
                                     let mut new_spans = std::mem::take(&mut prev.spans_scratch);
                                     new_spans.clear();
                                     new_spans.reserve(
@@ -1096,8 +1098,9 @@ pub(super) fn paint_script(
                                     }
                                 } else {
                                     extracted.clear();
-                                    extracted
-                                        .reserve(entries.len().saturating_sub(extracted.capacity()));
+                                    extracted.reserve(
+                                        entries.len().saturating_sub(extracted.capacity()),
+                                    );
                                     let mut old_ex = std::mem::take(&mut prev.extracted);
                                     let mut src = old_ex.drain(..);
                                     let mut cursor = 0usize;
@@ -1259,9 +1262,8 @@ pub(super) fn paint_script(
         } else {
             0
         };
-        let settled = meta_eq
-            && prev.extracted.len() == extracted.len()
-            && common_prefix == extracted.len();
+        let settled =
+            meta_eq && prev.extracted.len() == extracted.len() && common_prefix == extracted.len();
         if settled {
             prev.extracted_scratch = extracted;
             drop(extract_span);
@@ -1436,9 +1438,7 @@ pub(super) fn paint_script(
                 let mut old = std::mem::take(&mut prev.held);
                 std::mem::swap(&mut old, &mut quads.quads);
                 quads.quads.clear();
-                quads
-                    .quads
-                    .reserve(old.len() + prev.splice_scratch.len());
+                quads.quads.reserve(old.len() + prev.splice_scratch.len());
                 let mut new_spans = std::mem::take(&mut prev.spans_scratch);
                 new_spans.clear();
                 new_spans.reserve(extracted.len().saturating_sub(new_spans.capacity()));

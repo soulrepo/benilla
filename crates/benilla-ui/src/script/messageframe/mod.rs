@@ -14,10 +14,7 @@ use crate::script::object::frame_handle_of;
 use crate::widget::{FrameHandle, InsertMode, KindState, MessageLine, Viewport};
 
 use super::layout::FramePaint;
-use super::{
-    FontShadow, JustifyH, JustifyV, LineMeasureRequest, Model, Outline,
-    UiScript,
-};
+use super::{FontShadow, JustifyH, JustifyV, LineMeasureRequest, Model, Outline, UiScript};
 
 mod plain;
 mod scrolling;

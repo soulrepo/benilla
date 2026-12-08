@@ -1341,7 +1341,10 @@ impl UiScript {
     /// follows the stock `MiniMapPing` `<Model>` this way.
     pub fn frame_alpha(&self, name: &str) -> Option<f32> {
         let model = self.model_ref();
-        let f = model.arena.lookup(name).and_then(|h| model.arena.frame(h))?;
+        let f = model
+            .arena
+            .lookup(name)
+            .and_then(|h| model.arena.frame(h))?;
         f.effective_visible
             .then(|| crate::color::alpha_f32(f.alpha))
     }

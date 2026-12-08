@@ -1304,9 +1304,7 @@ fn rebuild_ui_mesh(
         pools.overlay_order.clear();
         pools.overlay_order.extend(0..q.overlays.len());
         if !q.overlays.windows(2).all(|w| w[0].z_key <= w[1].z_key) {
-            pools
-                .overlay_order
-                .sort_by_key(|&i| q.overlays[i].z_key);
+            pools.overlay_order.sort_by_key(|&i| q.overlays[i].z_key);
         }
     }
 
@@ -1329,20 +1327,18 @@ fn rebuild_ui_mesh(
             None
         };
         let tex_id = q.texture.as_ref().map_or(white_id, Handle::id);
-        let same_run = !force_new_run
-            && *run_len > 0
-            && {
-                let r = &run_scratch[*run_len - 1];
-                (r.texture.id() == tex_id || one_tex)
-                    && r.blend == q.blend
-                    && r.circular == q.circular
-                    && r.desaturated == q.desaturated
-                    && r.premultiplied == q.premultiplied
-                    && r.gamma_texel == q.gamma_texel
-                    && r.alpha_test == q.alpha_test
-                    && r.mask == q.mask
-                    && r.uv_clamp == q.uv_clamp
-            };
+        let same_run = !force_new_run && *run_len > 0 && {
+            let r = &run_scratch[*run_len - 1];
+            (r.texture.id() == tex_id || one_tex)
+                && r.blend == q.blend
+                && r.circular == q.circular
+                && r.desaturated == q.desaturated
+                && r.premultiplied == q.premultiplied
+                && r.gamma_texel == q.gamma_texel
+                && r.alpha_test == q.alpha_test
+                && r.mask == q.mask
+                && r.uv_clamp == q.uv_clamp
+        };
         if !same_run {
             if *run_len < run_scratch.len() {
                 run_scratch[*run_len].reset_for(q, &white.0, tex_id);
@@ -1388,7 +1384,9 @@ fn rebuild_ui_mesh(
             let b_len = pools.base_z_ranges.len();
             let straddles = pools.overlay_order.iter().any(|&idx| {
                 let oz = q.overlays[idx].z_key;
-                let s = pools.base_z_ranges.partition_point(|&(_, z_max)| z_max <= oz);
+                let s = pools
+                    .base_z_ranges
+                    .partition_point(|&(_, z_max)| z_max <= oz);
                 s < b_len && oz >= pools.base_z_ranges[s].0
             });
             if straddles {
@@ -1439,7 +1437,9 @@ fn rebuild_ui_mesh(
             q.overlays.is_empty()
                 || !pools.overlay_order.iter().any(|&idx| {
                     let oz = q.overlays[idx].z_key;
-                    let s = pools.base_z_ranges.partition_point(|&(_, z_max)| z_max <= oz);
+                    let s = pools
+                        .base_z_ranges
+                        .partition_point(|&(_, z_max)| z_max <= oz);
                     s < b_len && oz >= pools.base_z_ranges[s].0
                 }),
             "base runs must not be straddled by any overlay after overlay-boundary splitting"
@@ -1540,7 +1540,11 @@ fn rebuild_ui_mesh(
                 sort: us_sort,
                 split: us_split,
                 write: us_write,
-                quads: if need_base { n_sorted } else { q.overlays.len() },
+                quads: if need_base {
+                    n_sorted
+                } else {
+                    q.overlays.len()
+                },
                 runs: base_used + overlay_used,
                 rewrites: base_rewrites + overlay_rewrites,
             };
@@ -1562,7 +1566,9 @@ fn rebuild_ui_mesh(
             pools.merge_order.push((quad.z_key, i as u32));
         }
         for (i, quad) in q.overlays.iter().enumerate() {
-            pools.merge_order.push((quad.z_key, (i as u32) | OVERLAY_TAG));
+            pools
+                .merge_order
+                .push((quad.z_key, (i as u32) | OVERLAY_TAG));
         }
         pools.merge_order.sort_by_key(|&(z, _)| z);
     }

@@ -284,20 +284,20 @@ pub(super) fn guard_receivers(lua: &Lua) -> mlua::Result<()> {
             let Value::Function(method) = method else {
                 continue;
             };
-            let guarded =
-                lua.guard_receiver_with::<Model, _>(&method, move |model, receiver| {
-                    match receiver {
-                        mlua::Receiver::NotTable => Err(mlua::Error::runtime(ERR_NON_TABLE)),
-                        mlua::Receiver::NoObject => Err(mlua::Error::runtime(ERR_NO_OBJECT)),
-                        mlua::Receiver::Object(p) => {
-                            if class.admits(model, p as u32) {
-                                Ok(())
-                            } else {
-                                Err(mlua::Error::runtime(ERR_WRONG_TYPE))
-                            }
+            let guarded = lua.guard_receiver_with::<Model, _>(
+                &method,
+                move |model, receiver| match receiver {
+                    mlua::Receiver::NotTable => Err(mlua::Error::runtime(ERR_NON_TABLE)),
+                    mlua::Receiver::NoObject => Err(mlua::Error::runtime(ERR_NO_OBJECT)),
+                    mlua::Receiver::Object(p) => {
+                        if class.admits(model, p as u32) {
+                            Ok(())
+                        } else {
+                            Err(mlua::Error::runtime(ERR_WRONG_TYPE))
                         }
                     }
-                })?;
+                },
+            )?;
             if let Some(guarded) = guarded {
                 methods.raw_set(name, guarded)?;
             }

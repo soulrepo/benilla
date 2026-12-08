@@ -353,14 +353,7 @@ impl<A: SystemParam, B: SystemParam> Pair<'_, '_, A, B> {
         self.states.second_lent = true;
         let meta = self.states.meta.as_ref().expect("set in get_param");
         // SAFETY: the pair registered `B`'s access, and `&mut self` keeps `A` unlent.
-        unsafe {
-            B::get_param(
-                &mut self.states.second,
-                meta,
-                self.world,
-                self.change_tick,
-            )
-        }
+        unsafe { B::get_param(&mut self.states.second, meta, self.world, self.change_tick) }
     }
 }
 

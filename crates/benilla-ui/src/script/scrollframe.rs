@@ -438,7 +438,11 @@ pub(super) fn update(lua: &Lua, h: FrameHandle) {
 /// Frame `h`'s ScrollFrame state, if it is a live ScrollFrame. Untracked: `update` only touches
 /// non-paint book-keeping (`seen_size`, `range`, `range_dirty`).
 fn scroll_state(model: &mut Model, h: FrameHandle) -> Option<&mut ScrollFrameState> {
-    match model.arena.frame_mut_untracked(h).map(|f| &mut f.kind_state) {
+    match model
+        .arena
+        .frame_mut_untracked(h)
+        .map(|f| &mut f.kind_state)
+    {
         Some(KindState::Scroll(s)) => Some(s),
         _ => None,
     }

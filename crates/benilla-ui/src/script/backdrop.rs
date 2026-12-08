@@ -5,7 +5,6 @@
 //! path paints them, and every Texture verb works on them. The spec drives them: the colour
 //! setters tint them and a resize re-runs their texcoords (`0x77f0c0`).
 
-
 use crate::layout::Len;
 use crate::layout::{self, Anchor, Anchors, Point, Rect};
 use crate::order::DrawLayer;
@@ -531,11 +530,7 @@ fn run_texcoords(model: &mut Model, fh: FrameHandle, rect: Rect) {
 
 /// `0x77f0c0`: the tiled background's and the edge strips' texcoords for a frame at `rect`, the
 /// corners' left as created, then both colours re-applied (`0x77f410`, `0x77f440`).
-fn rerun(
-    inst: &mut Installed,
-    region_data: &mut super::model::DirtyRegionMap,
-    rect: Rect,
-) {
+fn rerun(inst: &mut Installed, region_data: &mut super::model::DirtyRegionMap, rect: Rect) {
     inst.ran_for = Some(rect);
     let (bg, edges) = run_uvs(&inst.spec, inst.edge, inst.tile, rect);
     if let (Some(rh), Some(uvs)) = (inst.bg(), bg) {
