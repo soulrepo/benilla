@@ -995,6 +995,7 @@ fn step_emitter(
 
     // 0a. The ride frame (`[CM2Model+0x17c]`): the transport the model stands on, inherited
     //     down the `ParentModel` chain; one that streamed out reads as none.
+    // Model mode ignores the ride frame (`0x7b518e`, `0x7b3ef9`): it rides its host.
     let deck = if anchored && ctx.has_ride_frames {
         anchor
             .or(*owner)
@@ -1043,6 +1044,8 @@ fn step_emitter(
         *placement = GlobalTransform::from(*placement_affine).compute_transform();
         *placement_dirty = false;
     }
+    // Births bake through `rt+0x1fc = srcMx · A⁻¹` (`0x7b51b0`), so the stored-frame terms are
+    // deck-relative; `placement` stays world for the LOD, water side and model draw.
     let make_emit_place = |ride: &crate::ride_frame::StoredFrame, placement: &Transform| match ride
         .matrix()
     {
@@ -1192,6 +1195,9 @@ fn step_emitter(
     }
     let mut now_sampled: Option<benilla_formats::ParamsNow> = None;
     if *accumulator >= 1.0 && particles.len() < MAX_PARTICLES {
+        // Every track samples on the current sequence's clock (`0x714260`): a hosted emitter's
+        // host's playing sequence and clip time, else its slot on the spawn-age clock. Births read
+        // the frame's values (Frost Nova's radius grows with its ring).
         let now = now_sampled.get_or_insert_with(|| def.params.sample(clock_seq, elapsed_s, gseq_now));
         while *accumulator >= 1.0 && particles.len() < MAX_PARTICLES {
             *accumulator -= 1.0;
