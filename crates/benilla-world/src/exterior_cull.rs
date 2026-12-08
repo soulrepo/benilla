@@ -268,6 +268,7 @@ type ElectedBody = (
 /// ([`ElectedBody`]), whose root nothing else writes. A `ModelPart` or `WmoGroupVis` belongs to
 /// `model_render::visibility`, which folds [`ExteriorGate`] into its own verdict: a write here
 /// would overwrite it every frame.
+#[allow(clippy::type_complexity)] // one Bevy system's full input set
 fn apply_exterior_cull(
     windows: Res<ExteriorWindows>,
     cam: Query<(Ref<GlobalTransform>, Ref<Projection>), With<WorldCamera>>,

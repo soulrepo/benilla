@@ -765,9 +765,9 @@ pub(crate) fn indoor_verdict_at_prepared<K: Copy + PartialEq>(
 
 /// [`indoor_verdict_at`] over a pre-collected placement slice, avoiding per-anchor `Vec`
 /// allocations and enabling parallel batch queries across moving anchors.
-pub fn indoor_verdict_at_slice<'a, K: Copy + PartialEq>(
+pub fn indoor_verdict_at_slice<K: Copy + PartialEq>(
     wmos: &Assets<WmoModel>,
-    instances: &[(K, &'a WmoPortalInstance)],
+    instances: &[(K, &WmoPortalInstance)],
     streamer: &TerrainStreamer,
     adt_tiles: &Assets<AdtTile>,
     anchor_world: Vec3,
@@ -835,8 +835,8 @@ fn nearest_claim_prepared<'m, 'a, K: Copy>(
             break;
         }
         for p in placements {
-            if p.upright {
-                if probe_world.x < p.world_min.x
+            if p.upright
+                && (probe_world.x < p.world_min.x
                     || probe_world.x > p.world_max.x
                     || probe_world.z < p.world_min.z
                     || probe_world.z > p.world_max.z
@@ -844,10 +844,9 @@ fn nearest_claim_prepared<'m, 'a, K: Copy>(
                         probe_world.y > p.world_max.y
                     } else {
                         probe_world.y < p.world_min.y
-                    }
-                {
-                    continue;
-                }
+                    })
+            {
+                continue;
             }
             let probe_local = bevy_to_wow(p.local_from_world.transform_point3(probe_world));
             if !column_in_collision_bounds(p.model.collision_bounds, probe_local, retry_up) {

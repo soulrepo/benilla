@@ -448,23 +448,7 @@ struct SimCtx<'a, 'w, 's> {
     images: &'a Assets<Image>,
     spatial: &'a SpatialQuery<'w, 's>,
     owner_mul: &'a OwnerMultipliers<'w, 's>,
-    booth_cams: &'a Query<
-        'w,
-        's,
-        (
-            Entity,
-            &'static GlobalTransform,
-            &'static RenderLayers,
-            &'static Camera,
-            Has<super::ViewThrottled>,
-        ),
-        (
-            With<Camera3d>,
-            Without<WorldCamera>,
-            Without<ParticleEmitter>,
-            Without<ChildDraw>,
-        ),
-    >,
+    booth_cams: &'a Query<'w, 's, BoothCam, BoothCamFilter>,
     hosts: &'a Query<
         'w,
         's,
@@ -474,6 +458,21 @@ struct SimCtx<'a, 'w, 's> {
         ),
     >,
 }
+
+/// A booth camera: a booth-layered emitter faces its own, matched by layer.
+type BoothCam = (
+    Entity,
+    &'static GlobalTransform,
+    &'static RenderLayers,
+    &'static Camera,
+    Has<super::ViewThrottled>,
+);
+type BoothCamFilter = (
+    With<Camera3d>,
+    Without<WorldCamera>,
+    Without<ParticleEmitter>,
+    Without<ChildDraw>,
+);
 
 type EmitterItem<'a> = (
     Entity,
@@ -536,21 +535,7 @@ pub(super) fn simulate_particles(
         Without<WorldCamera>,
     >,
     // Booth cameras: a booth-layered emitter faces its own, matched by layer.
-    booth_cams: Query<
-        (
-            Entity,
-            &'static GlobalTransform,
-            &'static RenderLayers,
-            &'static Camera,
-            Has<super::ViewThrottled>,
-        ),
-        (
-            With<Camera3d>,
-            Without<WorldCamera>,
-            Without<ParticleEmitter>,
-            Without<ChildDraw>,
-        ),
-    >,
+    booth_cams: Query<BoothCam, BoothCamFilter>,
     // A hosted emitter's sequence: its host's live `AnimationPlayer` slot and clip time.
     hosts: Query<(
         &'static AnimationPlayer,

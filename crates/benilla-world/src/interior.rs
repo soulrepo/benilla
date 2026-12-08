@@ -324,13 +324,16 @@ struct PendingAnchor {
     cached_lobe_group: Option<(Entity, usize)>,
 }
 
+/// One pending anchor's verdict and the lobe group it claimed.
+type AnchorVerdict = (
+    crate::wmo_portal::PreparedVerdict<Entity>,
+    Option<(Entity, usize)>,
+);
+
 #[derive(Default)]
 pub struct InteriorScratch {
     pending: Vec<PendingAnchor>,
-    verdicts: Vec<(
-        crate::wmo_portal::PreparedVerdict<Entity>,
-        Option<(Entity, usize)>,
-    )>,
+    verdicts: Vec<AnchorVerdict>,
     active_ramps: bevy::ecs::entity::EntityHashSet,
     visited: bevy::ecs::entity::EntityHashSet,
     last_gen: Option<u32>,

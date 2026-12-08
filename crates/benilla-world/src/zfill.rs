@@ -54,6 +54,7 @@ type DirtyZfillParts<'w, 's> = Query<
     ),
 >;
 
+#[allow(clippy::type_complexity)] // one Bevy system's full input set
 pub(crate) fn sync_zfill_twins(
     mut commands: Commands,
     dirty_parts: DirtyZfillParts,

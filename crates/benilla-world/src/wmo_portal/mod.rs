@@ -306,10 +306,10 @@ pub(crate) fn compute_wmo_pvs(
     let want_dump = probe.dump_to.is_some() || env_dump.is_some();
     let wmo_changed = wmo_events
         .as_mut()
-        .map_or(true, |r| r.read().next().is_some());
+        .is_none_or(|r| r.read().next().is_some());
     let adt_changed = adt_events
         .as_mut()
-        .map_or(true, |r| r.read().next().is_some());
+        .is_none_or(|r| r.read().next().is_some());
     let instances_changed = !instances_set.p1().is_empty();
     let mut instances = instances_set.p0();
     let instance_count = instances.iter().count();
