@@ -127,7 +127,7 @@ fn apply_global_sequences(
                 }
             };
             let drive_ref = drive.as_ref();
-            if drive_ref.paused || rig.as_ref().lod_skip {
+            if drive_ref.paused {
                 return;
             }
             let t = scene_now - anchor;
