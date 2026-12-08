@@ -10,6 +10,13 @@ use benilla_assets::materials::{TerrainMaterial, WowModelMaterial};
 /// The engine in one group; nothing in it may reach for a server, a player or a UI.
 pub struct WorldPlugins;
 
+/// The once-a-frame physics step's own schedule, between `Update` and `PostUpdate`: every mover
+/// has written its `Position` and the frame's transforms have not propagated yet. Its own
+/// schedule, as avian's step takes the whole world: inside `PostUpdate` it would stand unordered
+/// against every system there.
+#[derive(bevy::ecs::schedule::ScheduleLabel, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct PhysicsFrame;
+
 impl PluginGroup for WorldPlugins {
     fn build(self) -> PluginGroupBuilder {
         PluginGroupBuilder::start::<Self>()
@@ -19,14 +26,14 @@ impl PluginGroup for WorldPlugins {
             .add(MaterialPlugin::<TerrainMaterial>::default())
             .add(MaterialPlugin::<WowModelMaterial>::default())
             // Physics (avian3d): colliders, their BVH and the shape-casts of controller and picker.
-            // With all dynamics/solver/contact plugins disabled below, running on `PostUpdate`
-            // keeps `FixedMain` empty (avoiding 64 Hz fixed-schedule overhead) and delivers
-            // streamed colliders to the spatial trees on the same frame. `WOW_PHYS_HZ` restores
-            // the `FixedPostUpdate` schedule as a measurement lever.
+            // With all dynamics/solver/contact plugins disabled below, running once a frame on
+            // [`PhysicsFrame`] keeps `FixedMain` empty (avoiding 64 Hz fixed-schedule overhead) and
+            // delivers streamed colliders to the spatial trees on the same frame. `WOW_PHYS_HZ`
+            // restores the `FixedPostUpdate` schedule as a measurement lever.
             .add_group(if std::env::var_os("WOW_PHYS_HZ").is_some() {
                 PhysicsPlugins::default()
             } else {
-                PhysicsPlugins::new(PostUpdate)
+                PhysicsPlugins::new(PhysicsFrame)
             })
             // No contact pipeline: nothing reads a contact (the player is a shape-cast controller,
             // units carry no colliders), and trimesh pairs against terrain tiles cost whole ticks.
@@ -185,15 +192,25 @@ impl Plugin for WorldFoundation {
                 );
             } else {
                 app.add_systems(
-                    PostUpdate,
+                    PhysicsFrame,
                     sync_changed_collider_transforms.in_set(
                         avian3d::physics_transform::PhysicsTransformSystems::TransformToPosition,
                     ),
                 );
                 app.configure_sets(
-                    PostUpdate,
+                    PhysicsFrame,
                     PhysicsSystems::StepSimulation.run_if(physics_step_needed),
                 );
+            }
+        }
+        // The physics frame runs after `Update`'s movers and before `PostUpdate` propagates.
+        if std::env::var_os("WOW_PHYS_HZ").is_none() {
+            app.init_schedule(PhysicsFrame);
+            if let Some(mut order) = app
+                .world_mut()
+                .get_resource_mut::<bevy::app::MainScheduleOrder>()
+            {
+                order.insert_before(PostUpdate, PhysicsFrame);
             }
         }
         // Narrow phase and solver are disabled, so no spatial queries run during the physics step:
