@@ -162,7 +162,8 @@ pub struct ParticleEmitter {
     /// The geometry model (`0x7b1c80`, spawn driver `0x7b5550`): when authored, particles draw as
     /// its instances instead of quads ([`model::update_model_particles`]).
     geometry: Option<Handle<benilla_assets::M2Model>>,
-    /// Parallel `(quat, angvel)` storage for geometry-model emitters only; empty for quad clouds.
+    /// Geometry particles only (`0x7b2420`, integrator `0x7b28e0`): stored-frame orientation and
+    /// body-frame angular velocity, parallel to the pool; empty for quad clouds.
     model_orientations: Vec<(Quat, Vec3)>,
     /// One instance per drawn particle, grown on demand and hidden past the live count.
     model_instances: Vec<model::ModelInstance>,
