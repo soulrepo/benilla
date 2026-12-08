@@ -168,6 +168,10 @@ type AlphaHost = (
     Has<crate::rig_anim::AnimParked>,
 );
 
+/// One host's sample for a frame: its played sequence and time, its scene clock, and whether it
+/// is parked.
+type HostSample = (Option<(usize, f32)>, Option<f64>, bool);
+
 /// Sample every non-frozen instance: a hosted one on its host's sequence and clip clock, and its
 /// global sequences on the host's scene clock when it stands in one ([`crate::rig_anim::SceneClock`]);
 /// a pinned one on its spawn clock; frozen ones carry [`MatAnimFrozen`] and are excluded at the
@@ -178,9 +182,7 @@ pub fn sample_mat_anim(
     time: Res<Time>,
     hosts: Query<AlphaHost>,
     mut q: Query<&mut MatAnim, Without<MatAnimFrozen>>,
-    mut host_cache: Local<
-        bevy::platform::collections::HashMap<Entity, (Option<(usize, f32)>, Option<f64>, bool)>,
-    >,
+    mut host_cache: Local<bevy::platform::collections::HashMap<Entity, HostSample>>,
 ) {
     let now = time.elapsed_secs();
     // The world clock in f64: a long-uptime f32 drifts whole milliseconds.
