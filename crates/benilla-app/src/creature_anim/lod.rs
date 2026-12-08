@@ -38,25 +38,18 @@ const RADIUS_SCALE: f32 = 2.0;
 const RADIUS_PAD: f32 = 4.0;
 const FALLBACK_RADIUS: f32 = 6.0;
 
-/// Distance thresholds (yards) for animation evaluation rate LOD on in-frustum, non-exempt rigs:
-/// full rate inside 35 yd, half rate (staggered) at 35–65 yd, quarter rate beyond 65 yd.
-/// `WOW_NO_ANIM_LOD=1` disables both parking and rate LOD.
-const LOD_HALF_RATE_DIST_SQ: f32 = 35.0 * 35.0;
-const LOD_QUARTER_RATE_DIST_SQ: f32 = 65.0 * 65.0;
-
 /// Park or wake each rig by its padded frustum sphere and its room, before [`AnimationSystems`] so
 /// a wake samples the same frame. The body we drive and its mount never park: the camera rides its
 /// attachment 17 and it animates faded out in first person. `WOW_NO_ANIM_LOD=1` never parks and
 /// `WOW_NO_ROOM_LOD=1` drops the room leg.
-#[allow(clippy::type_complexity, clippy::too_many_arguments)] // one Bevy system's full input set
+#[allow(clippy::type_complexity)] // one Bevy system's full input set
 pub(super) fn gate_rig_animation(
     time: Res<Time>,
-    cam: Query<(&Frustum, Option<&GlobalTransform>), With<WorldCamera>>,
-    mut rigs: Query<
+    cam: Query<&Frustum, With<WorldCamera>>,
+    rigs: Query<
         (
             Entity,
             &GlobalTransform,
-            &mut RigPose,
             Option<&SelectionRadius>,
             Has<AnimParked>,
             Has<Embodied>,
@@ -67,6 +60,7 @@ pub(super) fn gate_rig_animation(
         // Doodads and booth stages are left out: their own gates own their `AnimParked`, and two
         // writers to one marker would fight (a booth stage is outside every world frustum).
         (
+            With<RigPose>,
             Without<benilla_world::doodad_anim::DoodadAnimHost>,
             Without<StageRig>,
         ),
@@ -75,7 +69,6 @@ pub(super) fn gate_rig_animation(
     instances: Query<&WmoPortalInstance>,
     wmos: Res<Assets<WmoModel>>,
     mut out_since: Local<EntityHashMap<f32>>,
-    mut frame_tick: Local<u32>,
     mut disabled: Local<Option<bool>>,
     mut park_all: Local<Option<bool>>,
     mut no_room: Local<Option<bool>>,
@@ -90,14 +83,11 @@ pub(super) fn gate_rig_animation(
     // the PVS rejects, even under `WOW_NO_ROOM_LOD`.
     let cost_on = benilla_world::rig_palette::rig_cost_enabled();
     let (mut n_rigs, mut n_parked, mut room_out) = (0u32, 0u32, 0u32);
-    let Ok((frustum, cam_tf)) = cam.single() else {
+    let Ok(frustum) = cam.single() else {
         return;
     };
-    let cam_pos = cam_tf.map(GlobalTransform::translation);
-    *frame_tick = frame_tick.wrapping_add(1);
-    let tick = *frame_tick;
     let now = time.elapsed_secs();
-    for (entity, tf, mut rig, radius, parked, is_self, mount, room) in &mut rigs {
+    for (entity, tf, radius, parked, is_self, mount, room) in &rigs {
         let exempt =
             disabled || is_self || mount.is_some_and(|m| self_hosts.get(m.host).unwrap_or(false));
         let visible = exempt
@@ -127,37 +117,14 @@ pub(super) fn gate_rig_animation(
         }
         if visible {
             out_since.remove(&entity);
-            let skip = if parked {
+            if parked {
                 commands.entity(entity).remove::<AnimParked>();
-                false
-            } else if exempt || rig.pose_dirty {
-                false
-            } else if let Some(cam_pos) = cam_pos {
-                let dist_sq = tf.translation().distance_squared(cam_pos);
-                let stride = if dist_sq >= LOD_QUARTER_RATE_DIST_SQ {
-                    4
-                } else if dist_sq >= LOD_HALF_RATE_DIST_SQ {
-                    2
-                } else {
-                    1
-                };
-                stride > 1 && (tick.wrapping_add(entity.index_u32()) % stride) != 0
-            } else {
-                false
-            };
-            if rig.lod_skip != skip {
-                rig.lod_skip = skip;
             }
-        } else {
-            if rig.lod_skip {
-                rig.lod_skip = false;
-            }
-            if !parked {
-                let since = *out_since.entry(entity).or_insert(now);
-                if now - since >= PARK_AFTER_SECS {
-                    out_since.remove(&entity);
-                    commands.entity(entity).insert(AnimParked);
-                }
+        } else if !parked {
+            let since = *out_since.entry(entity).or_insert(now);
+            if now - since >= PARK_AFTER_SECS {
+                out_since.remove(&entity);
+                commands.entity(entity).insert(AnimParked);
             }
         }
     }
@@ -613,45 +580,5 @@ mod tests {
         let before = bone(&app, behind_joint);
         advance(&mut app, DUR * 0.35, 2);
         assert_ne!(before, bone(&app, behind_joint), "its joints stay live");
-    }
-
-    #[test]
-    fn distant_in_frustum_rigs_throttle_rate_while_near_stays_full() {
-        let mut app = app();
-        let clip_from_world = Mat4::perspective_rh(1.2, 1.0, 0.1, 1000.0);
-        app.world_mut().spawn((
-            WorldCamera,
-            Frustum::from_clip_from_world(&clip_from_world),
-            GlobalTransform::IDENTITY,
-        ));
-        let (near, _) = spawn_rig(&mut app, -Vec3::Z * 10.0);
-        let (mid, _) = spawn_rig(&mut app, -Vec3::Z * 50.0);
-        let (far, _) = spawn_rig(&mut app, -Vec3::Z * 80.0);
-        // Clear initial spawn pose_dirty so rate LOD engages on steady-state frames.
-        for e in [near, mid, far] {
-            app.world_mut()
-                .entity_mut(e)
-                .get_mut::<RigPose>()
-                .unwrap()
-                .pose_dirty = false;
-        }
-        let (mut near_skips, mut mid_skips, mut far_skips) = (0u32, 0u32, 0u32);
-        for _ in 0..8 {
-            // Clear pose_dirty before each tick as `finalize_rig_worlds` does in the live schedule.
-            for e in [near, mid, far] {
-                app.world_mut()
-                    .entity_mut(e)
-                    .get_mut::<RigPose>()
-                    .unwrap()
-                    .pose_dirty = false;
-            }
-            app.update();
-            near_skips += u32::from(app.world().entity(near).get::<RigPose>().unwrap().lod_skip);
-            mid_skips += u32::from(app.world().entity(mid).get::<RigPose>().unwrap().lod_skip);
-            far_skips += u32::from(app.world().entity(far).get::<RigPose>().unwrap().lod_skip);
-        }
-        assert_eq!(near_skips, 0, "near rig evaluates every frame");
-        assert_eq!(mid_skips, 4, "mid-distance rig evaluates at half rate");
-        assert_eq!(far_skips, 6, "far rig evaluates at quarter rate");
     }
 }
