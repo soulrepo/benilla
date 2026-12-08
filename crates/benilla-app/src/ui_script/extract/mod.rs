@@ -288,10 +288,8 @@ fn align_entries_from(
     dropped.clear();
     changed.clear();
 
-    for k in 0..common_prefix {
-        source.push(Some(k));
-        kept[k] = true;
-    }
+    source.extend((0..common_prefix).map(Some));
+    kept[..common_prefix].fill(true);
 
     let mut identity = was.len() == now.len();
     let (mut i, mut j) = (common_prefix, common_prefix);

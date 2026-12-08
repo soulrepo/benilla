@@ -38,7 +38,7 @@ thread_local! {
     /// one family answers each question type: a second family for a type would never be asked.
     static LIVE_ROUTES: std::cell::RefCell<
         bevy::platform::collections::HashMap<std::any::TypeId, usize>,
-    > = std::cell::RefCell::new(bevy::platform::collections::HashMap::new());
+    > = const { std::cell::RefCell::new(bevy::platform::collections::HashMap::new()) };
 }
 
 /// [`super::disjoint::disjoint_set!`] of live families, with the walk that hands a question to
