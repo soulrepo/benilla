@@ -43,7 +43,12 @@ pub(super) fn park_hidden_parts(
         ),
     >,
     mut counting: Query<
-        (Entity, &InheritedVisibility, &mut HiddenFrames, Option<&Mesh3d>),
+        (
+            Entity,
+            &InheritedVisibility,
+            &mut HiddenFrames,
+            Option<&Mesh3d>,
+        ),
         (
             With<ModelPart>,
             Without<bevy::camera::visibility::RenderLayers>,

@@ -263,7 +263,9 @@ pub(super) fn expand_quads(
     let needs_twinkle_gate = def.twinkle_percent < 1.0;
     let needs_twinkle_scale = (def.twinkle_max - def.twinkle_min).abs() >= 1e-6;
     let twinkle_lut = (needs_twinkle_gate || needs_twinkle_scale).then(|| &*TWINKLE_LUT);
-    let over_life = def.over_life.stepper(def.head_tail != 1, def.head_tail != 0);
+    let over_life = def
+        .over_life
+        .stepper(def.head_tail != 1, def.head_tail != 0);
     // Fast path for the common case: unsorted, head-only, unspun, non-twinkling cloud with no
     // ride-frame transform (campfires, torches, ambient smoke/fire/spell glows).
     if def.head_tail == 0
@@ -320,8 +322,8 @@ pub(super) fn expand_quads(
     // live-list order (`0x7b3bf2`); between clouds, each draw record's anchor sorts it.
     let mut emit_particle = |p: &Particle| {
         let twinkle_mul = if let Some(lut) = twinkle_lut {
-            let idx = ((def.twinkle_speed * p.age).clamp(0.0, 255.0) as u32)
-                .wrapping_add(p.phase) as usize
+            let idx = ((def.twinkle_speed * p.age).clamp(0.0, 255.0) as u32).wrapping_add(p.phase)
+                as usize
                 & 0x7f;
             let noise = lut[idx];
             // The twinklePercent gate (`0x7b2adc`): below 1, a sample above it draws no quad.
@@ -572,14 +574,14 @@ mod tests {
         def.flags = 0x2;
         let mut out = Vec::new();
         expand_quads(
-                &def,
-                &pool,
-                &frame,
-                &bevy::math::Affine3A::IDENTITY,
-                &Transform::IDENTITY,
-                &cam,
-                &mut out,
-            );
+            &def,
+            &pool,
+            &frame,
+            &bevy::math::Affine3A::IDENTITY,
+            &Transform::IDENTITY,
+            &cam,
+            &mut out,
+        );
         let z: Vec<f32> = out.chunks(4).map(|q| q[0].pos[2]).collect();
         assert_eq!(z, [0.500_000_06, 0.5]);
     }

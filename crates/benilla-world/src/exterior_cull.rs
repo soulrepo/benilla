@@ -311,8 +311,7 @@ fn apply_exterior_cull(
     let cam_refs = cam_row.as_ref().map(|(gt, proj)| (&**gt, &**proj));
     let gate = ExteriorGate::build(&windows, cam_refs);
     let is_open = matches!(gate, ExteriorGate::Open);
-    let scene_membership_changed =
-        !scene.p1().is_empty() || removed_scene.read().last().is_some();
+    let scene_membership_changed = !scene.p1().is_empty() || removed_scene.read().last().is_some();
     let bodies_membership_changed =
         !bodies.p1().is_empty() || removed_bodies.read().last().is_some();
     let portals_dirty = !portals_changed.is_empty();

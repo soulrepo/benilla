@@ -29,13 +29,11 @@ use fog::select_wmo_fog;
 pub use fog::{CameraWmoFog, WmoFogTarget};
 pub use interior::{
     indoor_verdict_at, indoor_verdict_at_slice, indoors_at, seat_wmo_areas, terrain_z_local,
-    IndoorVerdict, LightAttach, PreparedWmoCache,
-    INTERIOR_PROBE_HEIGHT,
+    IndoorVerdict, LightAttach, PreparedWmoCache, INTERIOR_PROBE_HEIGHT,
 };
 pub(crate) use interior::{
     indoor_verdict_at_prepared, prepare_wmo_placements_cached, surface_terrain_sample,
-    PreparedVerdict,
-    WmoAreas, POSITION_PROBE_LIFT,
+    PreparedVerdict, WmoAreas, POSITION_PROBE_LIFT,
 };
 use interior::{track_area_interior, track_current_interior, track_unit_interiors};
 pub use interior::{

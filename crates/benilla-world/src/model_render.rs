@@ -866,9 +866,7 @@ pub(crate) fn classify_water_side(
         for (e, gt, mut blend, layers, marked, straddling) in set.p3().iter_mut() {
             let layers_changed = layers.is_some_and(|l| l.is_changed());
             let pos = gt.translation();
-            if !layers_changed
-                && pos.distance_squared(blend.last_pos) < WATER_RESAMPLE_DIST_SQ
-            {
+            if !layers_changed && pos.distance_squared(blend.last_pos) < WATER_RESAMPLE_DIST_SQ {
                 continue;
             }
             // Dry-land fast skip: when the eye is dry, the part is already near-side and not
@@ -1081,8 +1079,7 @@ fn classify_part(
         let near = clone_near(twins.as_ref(), mat.as_ref());
         far_twin(twins, materials, &near);
     }
-    let far = !straddles
-        && crate::particles::far_side_of_water(interleave, Some(entity), pos);
+    let far = !straddles && crate::particles::far_side_of_water(interleave, Some(entity), pos);
     if far == far_now {
         return;
     }
