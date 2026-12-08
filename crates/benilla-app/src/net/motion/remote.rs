@@ -568,10 +568,7 @@ pub(crate) struct ReckonJob {
     step: std::time::Duration,
 }
 
-/// Dead-reckons every remote mover each frame from its flags, then resolves the step against the
-/// world ([`reckon`]). The wire has no blocked bit: a mover held by a wall is held by ours. Real
-/// time, the clock the fire-times are on.
-#[allow(clippy::type_complexity, clippy::too_many_arguments)]
+/// The frame's shared inputs to [`apply_remote_step`].
 struct ApplyContext<'a, 'w, 's> {
     frame_dt: f32,
     frame_delta: std::time::Duration,
@@ -745,6 +742,10 @@ fn apply_remote_step(
     }
 }
 
+/// Dead-reckons every remote mover each frame from its flags, then resolves the step against the
+/// world ([`reckon`]). The wire has no blocked bit: a mover held by a wall is held by ours. Real
+/// time, the clock the fire-times are on.
+#[allow(clippy::type_complexity)]
 pub(in crate::net) fn extrapolate_remote_units(
     time: Res<Time<Real>>,
     mut commands: Commands,
