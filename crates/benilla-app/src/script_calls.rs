@@ -1659,9 +1659,7 @@ impl<H: HostSource> CallHost for LazyCallHost<'_, H> {
         &mut self,
         read: &mut dyn FnMut(&dyn benilla_ui::script::UnitTokenObjects),
     ) -> bool {
-        self.0
-            .host()
-            .is_some_and(|mut h| h.read_unit_tokens(read))
+        self.0.host().is_some_and(|mut h| h.read_unit_tokens(read))
     }
 
     fn read_unit_identity(

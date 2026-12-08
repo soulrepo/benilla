@@ -677,26 +677,24 @@ fn drive_vplates(
 
         // The widget layer rewrites the static anchors only when this moves, so an addon's own
         // re-anchoring survives between resizes.
-        PlateStep::Sync(
-            PlateGeometry {
-                width: pw / seam,
-                height: ph / seam,
-                bar_off_x: gx(BAR_OFF_X) / seam,
-                bar_off_y: gx(BAR_OFF_Y) / seam,
-                bar_width: gx(BAR_W) / seam,
-                bar_height: gx(BAR_H) / seam,
-                level_off_x: gx(LEVEL_OFF_X) / seam,
-                level_off_y: gx(LEVEL_OFF_Y) / seam,
-                skull_size: gx(SKULL_SIZE) / seam,
-                raid_size: gx(RAID_ICON_SIZE) / seam,
-                name_height: text_px(NAME_H, basis) / seam,
-                level_height: text_px(LEVEL_H, basis) / seam,
-                // Deviation: a constant one-logical-pixel shadow, not the reference's 0.001 gx,
-                // because that draws 2 px thick and too heavy at larger windows. Divided by the
-                // seam, which the shared text arm would otherwise scale it by.
-                shadow_offset: 1.0 / seam,
-            },
-        )
+        PlateStep::Sync(PlateGeometry {
+            width: pw / seam,
+            height: ph / seam,
+            bar_off_x: gx(BAR_OFF_X) / seam,
+            bar_off_y: gx(BAR_OFF_Y) / seam,
+            bar_width: gx(BAR_W) / seam,
+            bar_height: gx(BAR_H) / seam,
+            level_off_x: gx(LEVEL_OFF_X) / seam,
+            level_off_y: gx(LEVEL_OFF_Y) / seam,
+            skull_size: gx(SKULL_SIZE) / seam,
+            raid_size: gx(RAID_ICON_SIZE) / seam,
+            name_height: text_px(NAME_H, basis) / seam,
+            level_height: text_px(LEVEL_H, basis) / seam,
+            // Deviation: a constant one-logical-pixel shadow, not the reference's 0.001 gx,
+            // because that draws 2 px thick and too heavy at larger windows. Divided by the
+            // seam, which the shared text arm would otherwise scale it by.
+            shadow_offset: 1.0 / seam,
+        })
     });
     vm.run(|script| {
         let Some(script) = script else {

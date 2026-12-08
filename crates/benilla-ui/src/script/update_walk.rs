@@ -231,9 +231,7 @@ impl UiScript {
                                     }
                                 }
                             }
-                            Some(
-                                KindUpdate::MessageFrame | KindUpdate::ScrollingMessageFrame,
-                            ) => {
+                            Some(KindUpdate::MessageFrame | KindUpdate::ScrollingMessageFrame) => {
                                 messageframe::update(&mut model, h, elapsed);
                                 let pending_scroll = matches!(
                                     model.arena.frame(h).map(|f| &f.kind_state),

@@ -252,7 +252,11 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
             let KindState::Slider(s) = &frame.kind_state else {
                 return Err(mlua::Error::runtime(crate::script::object::ERR_WRONG_TYPE));
             };
-            let v = vm.str(if s.vertical { b"VERTICAL" } else { b"HORIZONTAL" });
+            let v = vm.str(if s.vertical {
+                b"VERTICAL"
+            } else {
+                b"HORIZONTAL"
+            });
             if vm.heap.take_oom() {
                 return Err(mlua::Error::MemoryError("not enough memory".into()));
             }

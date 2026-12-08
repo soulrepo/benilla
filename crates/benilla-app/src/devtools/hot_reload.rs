@@ -536,13 +536,19 @@ mod tests {
             },
             &watch,
         );
-        assert!(out1.changed.is_empty(), "first scan records without reloading");
+        assert!(
+            out1.changed.is_empty(),
+            "first scan records without reloading"
+        );
         assert_eq!(out1.new_ran.len(), 1);
         assert_eq!(out1.new_ran[0].0, lua_path);
         assert_eq!(out1.new_ran[0].1, b"local x = 1\n");
 
         let out2 = scan_watch(out1.state, &watch);
-        assert!(out2.changed.is_empty(), "unchanged mtime produces no reload");
+        assert!(
+            out2.changed.is_empty(),
+            "unchanged mtime produces no reload"
+        );
         assert!(out2.new_ran.is_empty());
 
         // Simulate a modified mtime on disk by shifting the recorded mtime backwards.
