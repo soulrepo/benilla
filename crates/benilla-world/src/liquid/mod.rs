@@ -107,6 +107,8 @@ impl Plugin for LiquidPlugin {
                 surface::hide_liquid_surfaces
                     .after(crate::exterior_cull::ExteriorCullSet)
                     .before(bevy::camera::visibility::VisibilitySystems::VisibilityPropagate)
+                    // The card pass reads `Visibility` too; a surface is never a card.
+                    .before(crate::billboard::BillboardPlace)
                     .run_if(|| std::env::var_os("WOW_NO_LIQUID").is_some()),
             );
         // Added only when `WOW_FORCE_SUB` names a hold: an ordinary run carries no system for it.

@@ -547,7 +547,12 @@ pub(crate) fn plugin(app: &mut App) {
         (link_m2_batches, refresh_m2_links)
             .chain()
             .after(crate::billboard::BillboardPlace)
-            .after(bevy::camera::visibility::VisibilitySystems::CheckVisibility),
+            // A link follows its batch's material once the straddle split has swapped it.
+            .after(crate::straddle::sync_straddle_twins)
+            // The refresh skips a batch on its final `ViewVisibility`, lights' marks included.
+            .after(bevy::camera::visibility::VisibilitySystems::CheckVisibility)
+            .after(bevy::camera::visibility::VisibilitySystems::MarkNewlyHiddenEntitiesInvisible)
+            .after(bevy::light::SimulationLightSystems::CheckLightVisibility),
     );
     if let Some(render) = app.get_sub_app_mut(RenderApp) {
         render

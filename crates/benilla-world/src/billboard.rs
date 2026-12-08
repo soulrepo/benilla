@@ -537,6 +537,8 @@ impl Plugin for BillboardPlugin {
             PostUpdate,
             BillboardPlace
                 .after(bevy::transform::TransformSystems::Propagate)
+                // A hidden card is skipped on the cull's verdict, read this frame.
+                .after(crate::exterior_cull::ExteriorCullSet)
                 .before(bevy::camera::visibility::VisibilitySystems::CheckVisibility),
         )
         .add_systems(
