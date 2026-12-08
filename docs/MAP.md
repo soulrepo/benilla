@@ -433,7 +433,6 @@
 - `WOW_PROBE_UNCAP` — benilla-app/src/capture/mod.rs
 - `WOW_PROBE_VENDOR_SWAP` — benilla-app/src/dev.rs
 - `WOW_PROBE_VSYNC` — benilla-app/src/capture/mod.rs
-- `WOW_RAY_VERIFY` — benilla-world/src/collision.rs
 - `WOW_REALM` — benilla-app/src/glue_session/realm.rs, benilla-app/src/ui_script/glue_mgr.rs
 - `WOW_REALM_SMOKE` — benilla-app/src/glue_session/realm_smoke.rs
 - `WOW_REFUSE_LOGIN` — benilla-app/src/net/io.rs
