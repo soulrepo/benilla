@@ -77,6 +77,7 @@ pub(crate) struct PaintCache {
     dirty_targets_scratch: FastHashSet<ZTarget>,
 }
 
+#[allow(clippy::large_enum_variant)] // returned by value and matched at once; a box would allocate per target
 enum SingleTarget {
     Omitted,
     NeedsFull,
@@ -1532,7 +1533,7 @@ impl UiScript {
             // Each layer batch's End sorts its quads by texture (`0x7731a0`).
             layer_batch::sort_batches(out, &sc.batch_quads, &mut sc.sort);
             // Update post-sort indices in `target_meta` for any entry that participated in a batch.
-            if let Some(meta) = target_meta.as_deref_mut() {
+            if let Some(meta) = target_meta {
                 for bq in &sc.batch_quads {
                     if let Some(entry_meta) = meta.get_mut(&out[bq.index].target) {
                         entry_meta.idx = bq.index;
