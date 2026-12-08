@@ -128,6 +128,9 @@ impl<'a> OverLifeStepper<'a> {
         } else {
             (1, 2, (u - self.mid) * self.inv_rest, 1)
         };
+        // The reference's only normalized time: `0x7b9b10` computes `t·0.99 + 0.005` once for every
+        // ramp. With the cell ramp's ±1 it gives `cell(0) == begin` and `cell(1) == end` either
+        // way (exact below 200 cells; the largest shipped atlas is 8×8).
         let t = t.clamp(0.0, 1.0) * 0.99 + 0.005;
         let c0 = self.over_life.color[k0];
         let c1 = self.over_life.color[k1];
@@ -139,6 +142,8 @@ impl<'a> OverLifeStepper<'a> {
         ];
         let size =
             self.over_life.scale[k0] + (self.over_life.scale[k1] - self.over_life.scale[k0]) * t;
+        // The repeat cycles the cells only: colour and size are stored before the `rec+0x50 != 1.0`
+        // branch (`0x7b9bcc`).
         let rep = self.over_life.repeat[seg];
         let ct = if rep != 1.0 { (t * rep).fract() } else { t };
         OverLifeSample {
@@ -162,6 +167,8 @@ impl OverLife {
     /// Precompute segment reciprocals once per emitter before sampling its live pool.
     #[inline]
     pub fn stepper(&self, want_head: bool, want_tail: bool) -> OverLifeStepper<'_> {
+        // Deviation: `mid` is clamped to [1e-3, 1] because a 0 divides by zero in the reference
+        // (`0x7b9cf0`, walking NaN into the sampler); no shipped emitter authors one.
         let mid = self.mid.clamp(1e-3, 1.0);
         OverLifeStepper {
             over_life: self,

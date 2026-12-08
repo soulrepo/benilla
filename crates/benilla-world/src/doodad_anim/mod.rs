@@ -526,17 +526,6 @@ fn blend_lambda(t: f32) -> f32 {
     (3.0 - 2.0 * t) * t * t
 }
 
-/// Distance thresholds (yards) for doodad animation rate LOD: full rate inside 35 yd, half rate
-/// (staggered) at 35–65 yd, quarter rate beyond 65 yd. `WOW_NO_ANIM_LOD=1` disables rate LOD.
-const DOODAD_LOD_HALF_RATE_DIST_SQ: f32 = 35.0 * 35.0;
-const DOODAD_LOD_QUARTER_RATE_DIST_SQ: f32 = 65.0 * 65.0;
-
-#[derive(Default)]
-struct DoodadGateState {
-    logged: bool,
-    frame_tick: u32,
-    no_lod: Option<bool>,
-}
 
 /// Holds a parked doodad's [`AnimationGraphHandle`] while [`AnimParked`] is active so Bevy's
 /// `advance_animations` and `trigger_untargeted_animation_events` skip stopped parked doodads.
@@ -554,7 +543,7 @@ fn gate_doodad_anim(
         &mut DoodadAnimHost,
         Has<AnimParked>,
         Option<&lazy::LazyRig>,
-        Option<&mut RigPose>,
+        Option<&RigPose>,
         Has<crate::rig_palette::RigSkin>,
         Option<&mut AnimationPlayer>,
         Option<&AnimationGraphHandle>,
@@ -586,21 +575,15 @@ fn gate_doodad_anim(
     worlds: Query<&GlobalTransform>,
     mut twin_parts: lazy::TwinParts,
     mut commands: Commands,
-    mut gate_state: Local<DoodadGateState>,
+    mut logged: Local<bool>,
 ) {
     // One log line per session, the first frame any host exists.
-    if !gate_state.logged && !hosts.is_empty() {
-        gate_state.logged = true;
+    if !*logged && !hosts.is_empty() {
+        *logged = true;
         info!("doodad anim: first host armed");
     }
-    let no_lod = *gate_state
-        .no_lod
-        .get_or_insert_with(|| std::env::var_os("WOW_NO_ANIM_LOD").is_some());
-    gate_state.frame_tick = gate_state.frame_tick.wrapping_add(1);
-    let tick = gate_state.frame_tick;
     let now = time.elapsed_secs();
     let world_cam = cam.single().ok();
-    let cam_pos = world_cam.as_ref().map(|(tf, ..)| tf.translation());
     let (farclip, exterior_gate, camera_instance) =
         scene.scene(world_cam.as_ref().map(|(tf, _, proj, _)| (&**tf, &**proj)));
     let verdicts_still = world_cam.as_ref().is_some_and(|(tf, _, proj, local)| {
@@ -623,7 +606,7 @@ fn gate_doodad_anim(
         mut host,
         is_parked,
         lazy,
-        mut pose,
+        pose,
         has_rig,
         player,
         graph,
@@ -696,28 +679,6 @@ fn gate_doodad_anim(
                     pose.as_deref(),
                     &mut twin_parts,
                 );
-            }
-        }
-        // Staggered distance rate LOD on drawn steady doodads (wake/park frames always clear it).
-        // Read immutably first so unchanged `lod_skip` never marks `RigPose` changed.
-        if let Some(rig) = pose.as_deref() {
-            let skip = if !drawn || !host.active || no_lod || rig.pose_dirty {
-                false
-            } else if let Some(cam_pos) = cam_pos {
-                let dist_sq = host.fade.center.distance_squared(cam_pos);
-                let stride = if dist_sq >= DOODAD_LOD_QUARTER_RATE_DIST_SQ {
-                    4
-                } else if dist_sq >= DOODAD_LOD_HALF_RATE_DIST_SQ {
-                    2
-                } else {
-                    1
-                };
-                stride > 1 && (tick.wrapping_add(entity.index_u32()) % stride) != 0
-            } else {
-                false
-            };
-            if rig.lod_skip != skip {
-                pose.as_deref_mut().unwrap().lod_skip = skip;
             }
         }
         if drawn == host.active && is_parked == !drawn {
