@@ -115,6 +115,7 @@ pub mod dev_state;
 pub mod doodad_anim;
 pub mod entity_shade;
 pub mod exterior_cull;
+mod fast_bevy;
 pub mod ffx_glow;
 pub mod final_pass;
 pub mod frame_pace;
