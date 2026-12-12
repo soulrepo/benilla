@@ -1300,8 +1300,9 @@ fn rebuild_ui_mesh(
     let n_sorted = q.quads.len() + q.overlays.len();
 
     // Sort only the small overlay slice when base is already sorted.
+    // Cleared with no overlays too: the base split below walks the order whatever the lane holds.
+    pools.overlay_order.clear();
     if base_sorted && !q.overlays.is_empty() {
-        pools.overlay_order.clear();
         pools.overlay_order.extend(0..q.overlays.len());
         if !q.overlays.windows(2).all(|w| w[0].z_key <= w[1].z_key) {
             pools.overlay_order.sort_by_key(|&i| q.overlays[i].z_key);
@@ -2457,5 +2458,36 @@ mod tests {
             "overlay-only frame must skip the base lane completely"
         );
         assert_eq!(cost.rewrites, 1, "only the resized overlay run rewrites");
+    }
+
+    /// The last overlay goes as the base lane changes, as on leaving the world for the login
+    /// screen: the order of the overlays that were is not read again.
+    #[test]
+    fn a_base_rebuild_after_the_last_overlay_goes_draws_the_base_alone() {
+        let mut app = rebuild_app();
+        {
+            let mut q = app.world_mut().resource_mut::<UiQuads>();
+            q.quads.push(UiQuad {
+                rect: Rect::new(0.0, 0.0, 32.0, 32.0),
+                z_key: 10,
+                ..default()
+            });
+            q.overlays = vec![UiQuad {
+                rect: Rect::new(10.0, 10.0, 20.0, 20.0),
+                z_key: 5,
+                ..default()
+            }];
+            q.dirty = true;
+        }
+        app.update();
+        let with_overlay = batches(&mut app);
+        assert!(with_overlay > 1, "{with_overlay}");
+        {
+            let mut q = app.world_mut().resource_mut::<UiQuads>();
+            q.overlays.clear();
+            q.dirty = true;
+        }
+        app.update();
+        assert_eq!(batches(&mut app), 1, "the base alone");
     }
 }
