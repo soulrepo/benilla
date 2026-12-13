@@ -25,6 +25,29 @@ pub(crate) fn region_handle_of(lua: &Lua, this: &Table) -> mlua::Result<RegionHa
         .ok_or_else(|| mlua::Error::runtime(super::object::ERR_WRONG_TYPE))
 }
 
+/// Zero-rooting receiver check for `REG_REGION_METHODS` built with `create_app_function*`.
+#[inline]
+pub(super) fn raw_region_handle(
+    model: &Model,
+    vm: &mlua::benilla_lua::Vm,
+    nargs: usize,
+) -> mlua::Result<RegionHandle> {
+    let id = match Lua::receiver_of(vm, nargs) {
+        mlua::Receiver::NotTable => {
+            return Err(mlua::Error::runtime(super::object::ERR_NON_TABLE));
+        }
+        mlua::Receiver::NoObject => {
+            return Err(mlua::Error::runtime(super::object::ERR_NO_OBJECT));
+        }
+        mlua::Receiver::Object(p) => p as u32,
+    };
+    model
+        .id_to_region
+        .get(&id)
+        .copied()
+        .ok_or_else(|| mlua::Error::runtime(super::object::ERR_WRONG_TYPE))
+}
+
 /// The Texture object a widget's texture setter was handed, as the setters resolve it: a table
 /// that is no widget raises `Couldn't find 'this' in texture`, a widget that is no Texture
 /// `Wrong object type, expected texture` (`0x781a8c`..`0x781ab1`, the same pair in every setter).
@@ -380,6 +403,56 @@ pub(super) fn region_wrapper(lua: &Lua, id: u32) -> mlua::Result<Table> {
     Ok(t)
 }
 
+/// Look up or lazily create a region's wrapper table directly on `vm` without mlua rooting.
+/// Fast path (cache hit) is a single integer probe in `wrappers_t`.
+pub(super) fn raw_region_wrapper(
+    model: &Model,
+    vm: &mut mlua::benilla_lua::vm::Vm,
+    wrappers_t: mlua::benilla_lua::value::TableRef,
+    id: u32,
+) -> mlua::Result<mlua::benilla_lua::Value> {
+    let existing = match i32::try_from(id) {
+        Ok(k) => vm.heap.table(wrappers_t).get_int(k),
+        Err(_) => vm
+            .heap
+            .table(wrappers_t)
+            .get(mlua::benilla_lua::Value::Num(f64::from(id))),
+    };
+    if existing.as_table().is_some() {
+        return Ok(existing);
+    }
+    let kind = model
+        .id_to_region
+        .get(&id)
+        .and_then(|rh| model.arena.region(*rh))
+        .map(|r| r.kind);
+    let meta_key = match kind {
+        Some(RegionKind::Texture) => REG_TEXTURE_META,
+        Some(RegionKind::FontString) => REG_FONTSTRING_META,
+        Some(RegionKind::Title) => REG_TITLE_META,
+        None => REG_REGION_META,
+    };
+    let mk = vm.str(meta_key.as_bytes());
+    let Some(meta) = vm.heap.table(vm.registry).get_str(mk).as_table() else {
+        return Err(mlua::Error::runtime("region meta registry missing"));
+    };
+    let t = vm.heap.new_table(0, 1);
+    let _ = vm.heap.table_mut(t).set(
+        mlua::benilla_lua::Value::Num(0.0),
+        mlua::benilla_lua::Value::Light(id as usize),
+    );
+    vm.heap.table_mut(t).meta = Some(meta);
+    let tv = mlua::benilla_lua::Value::Table(t);
+    let _ = vm
+        .heap
+        .table_mut(wrappers_t)
+        .set(mlua::benilla_lua::Value::Num(f64::from(id)), tv);
+    if vm.heap.take_oom() {
+        return Err(mlua::Error::MemoryError("not enough memory".into()));
+    }
+    Ok(tv)
+}
+
 /// Install the region method tables.
 pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     install_region_methods(lua)?;
@@ -594,50 +667,52 @@ fn install_region_methods(lua: &Lua) -> mlua::Result<()> {
     // A hidden region draws nothing; `IsVisible` also needs the owner frame visible.
     m.set(
         "Show",
-        lua.create_function(|lua, this: Table| {
-            let rh = region_handle_of(lua, &this)?;
-            let mut model = lua.app_data_mut::<Model>().expect("model");
+        lua.create_app_function_mut::<Model, _>("Show", |model, vm, nargs| {
+            let rh = raw_region_handle(model, vm, nargs)?;
             model.set_region_hidden(rh, false);
-            Ok(())
+            Ok(0)
         })?,
     )?;
 
     m.set(
         "Hide",
-        lua.create_function(|lua, this: Table| {
-            let rh = region_handle_of(lua, &this)?;
-            let mut model = lua.app_data_mut::<Model>().expect("model");
+        lua.create_app_function_mut::<Model, _>("Hide", |model, vm, nargs| {
+            let rh = raw_region_handle(model, vm, nargs)?;
             model.set_region_hidden(rh, true);
-            Ok(())
+            Ok(0)
         })?,
     )?;
 
     m.set(
         "IsShown",
-        lua.create_function(|lua, this: Table| {
-            let rh = region_handle_of(lua, &this)?;
-            let model = lua.app_data_ref::<Model>().expect("model");
-            let shown = region_shown(&model, rh);
-            Ok(if shown { Value::Integer(1) } else { Value::Nil })
+        lua.create_app_function::<Model, _>("IsShown", |model, vm, nargs| {
+            let rh = raw_region_handle(model, vm, nargs)?;
+            let shown = region_shown(model, rh);
+            vm.push(if shown {
+                mlua::benilla_lua::Value::Num(1.0)
+            } else {
+                mlua::benilla_lua::Value::Nil
+            });
+            Ok(1)
         })?,
     )?;
 
     m.set(
         "IsVisible",
-        lua.create_function(|lua, this: Table| {
-            let rh = region_handle_of(lua, &this)?;
-            let model = lua.app_data_ref::<Model>().expect("model");
-            let shown = region_shown(&model, rh);
+        lua.create_app_function::<Model, _>("IsVisible", |model, vm, nargs| {
+            let rh = raw_region_handle(model, vm, nargs)?;
+            let shown = region_shown(model, rh);
             let owner_visible = model
                 .arena
                 .region(rh)
                 .and_then(|r| model.arena.frame(r.owner))
                 .is_some_and(|f| f.effective_visible);
-            Ok(if shown && owner_visible {
-                Value::Integer(1)
+            vm.push(if shown && owner_visible {
+                mlua::benilla_lua::Value::Num(1.0)
             } else {
-                Value::Nil
-            })
+                mlua::benilla_lua::Value::Nil
+            });
+            Ok(1)
         })?,
     )?;
 

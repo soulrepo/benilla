@@ -515,61 +515,38 @@ impl UiScript {
         let mut model = self.model_mut();
         // A plain reborrow, so the arena reads and the sweep-token writes borrow disjoint fields.
         let model = &mut *model;
-        let any_lines = model.arena.message_kinds().iter().any(|&fh| {
-            model.arena.frame(fh).is_some_and(|f| {
-                f.effective_visible
-                    && f.kind_state
-                        .message_lines()
-                        .is_some_and(|lines| !lines.is_empty())
-            })
-        });
-        if !any_lines {
-            return Vec::new();
-        }
-        let mut out = Vec::new();
         let european = model.european_numbers;
-        let frames: Vec<(FrameHandle, Rect)> = model
-            .arena
-            .message_kinds()
-            .iter()
-            .copied()
-            .filter(|&fh| {
-                model.arena.frame(fh).is_some_and(|f| {
-                    f.effective_visible
-                        && f.kind_state
-                            .message_lines()
-                            .is_some_and(|lines| !lines.is_empty())
-                })
-            })
-            .filter_map(|fh| {
-                model.frame_rects.contains_key(&fh).then_some(())?;
-                Some((fh, message_rect(model, fh)?))
-            })
-            .collect();
-        for (fh, fr) in frames {
+        let mut out = Vec::new();
+        let n_msg = model.arena.message_kinds().len();
+        for idx in 0..n_msg {
+            let fh = model.arena.message_kinds()[idx];
+            let Some((lines_gen, scale)) = model.arena.frame(fh).and_then(|f| {
+                if !f.effective_visible {
+                    return None;
+                }
+                let lines = f.kind_state.message_lines()?;
+                if lines.is_empty() {
+                    return None;
+                }
+                Some((f.kind_state.lines_gen().unwrap_or(0), f.effective_scale))
+            }) else {
+                continue;
+            };
+            if !model.frame_rects.contains_key(&fh) {
+                continue;
+            }
+            let Some(fr) = message_rect(model, fh) else {
+                continue;
+            };
             let wrap_width = fr.right - fr.left;
             if wrap_width <= 1.0 {
                 continue; // no width to wrap against
             }
-            let scale = model
-                .arena
-                .frame(fh)
-                .map(|f| f.effective_scale)
-                .unwrap_or(1.0);
             let font = Self::message_frame_font(model, fh);
-            let frame_id = model.frame_id(fh);
-            let Some(frame) = model.arena.frame(fh) else {
-                continue;
-            };
-            let Some(lines) = frame.kind_state.message_lines() else {
-                continue;
-            };
             // Skip a frame whose line generation and measure environment match its last clean
             // sweep. Only a sweep with no requests stores the token, so an unanswered request
             // keeps re-requesting.
-            let lines_gen = frame.kind_state.lines_gen().unwrap_or(0);
             let env = {
-                use std::hash::{Hash, Hasher};
                 let mut h = std::collections::hash_map::DefaultHasher::new();
                 font.path.hash(&mut h);
                 font.height.map(f32::to_bits).hash(&mut h);
@@ -583,6 +560,13 @@ impl UiScript {
             if model.msg_swept.get(&fh) == Some(&(lines_gen, env)) {
                 continue;
             }
+            let frame_id = model.frame_id(fh);
+            let Some(frame) = model.arena.frame(fh) else {
+                continue;
+            };
+            let Some(lines) = frame.kind_state.message_lines() else {
+                continue;
+            };
             let requests_before = out.len();
             for (index, line) in lines.iter().enumerate() {
                 model.msg_lines_hashed += 1;

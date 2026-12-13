@@ -144,6 +144,12 @@ pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
             let &rh = model
                 .id_to_region
                 .get(&id)
+                .filter(|&&rh| {
+                    model
+                        .arena
+                        .region(rh)
+                        .is_some_and(|r| r.kind == crate::widget::RegionKind::FontString)
+                })
                 .ok_or_else(|| mlua::Error::runtime(crate::script::object::ERR_WRONG_TYPE))?;
             let text = model
                 .region_data

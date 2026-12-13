@@ -153,13 +153,27 @@ fn error_function_native(vm: &mut Vm, nargs: usize) -> Result<usize, LuaError> {
         return Ok(1);
     }
     let text = vm.display(msg);
-    let first = CAPTURES.with(|c| match c.borrow_mut().last_mut() {
-        Some(top) if top.original.is_none() => {
-            top.original = Some(text);
-            true
-        }
-        _ => false,
-    });
+    let depth = CAPTURE_DEPTH.with(|d| d.get());
+    let first = if depth > 0 {
+        CAPTURES.with(|c| {
+            let mut v = c.borrow_mut();
+            if v.last().is_some_and(|(d, _)| *d == depth) {
+                false
+            } else {
+                v.push((
+                    depth,
+                    Capture {
+                        original: Some(text),
+                        failed: None,
+                    },
+                ));
+                CAPTURES_NONEMPTY.with(|f| f.set(true));
+                true
+            }
+        })
+    } else {
+        false
+    };
     match vm.call_value(held, &[msg], 1) {
         Ok(out) => {
             vm.push(
@@ -173,7 +187,7 @@ fn error_function_native(vm: &mut Vm, nargs: usize) -> Result<usize, LuaError> {
             if first {
                 let failed = vm.display(e.value);
                 CAPTURES.with(|c| {
-                    if let Some(top) = c.borrow_mut().last_mut() {
+                    if let Some((_, top)) = c.borrow_mut().last_mut().filter(|(d, _)| *d == depth) {
                         top.failed = Some(failed);
                     }
                 });
@@ -193,22 +207,56 @@ struct Capture {
 }
 
 thread_local! {
-    static CAPTURES: std::cell::RefCell<Vec<Capture>> = const { std::cell::RefCell::new(Vec::new()) };
+    static CAPTURE_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static CAPTURES_NONEMPTY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static CAPTURES: std::cell::RefCell<Vec<(usize, Capture)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Run one runner's call with its own [`Capture`]. An error the held handler heard comes back as
 /// the message it heard, with the handler's own failure after it, for the host's log.
+/// Fast-paths the common `Ok` case using a single `Cell<usize>` depth counter with zero `RefCell`
+/// borrows or `Vec` traffic unless `error_function_native` actually fires.
 pub(crate) fn with_capture<T>(call: impl FnOnce() -> mlua::Result<T>) -> mlua::Result<T> {
-    struct Pop;
+    struct Pop(usize);
     impl Drop for Pop {
         fn drop(&mut self) {
-            CAPTURES.with(|c| c.borrow_mut().pop());
+            CAPTURE_DEPTH.with(|d| d.set(self.0 - 1));
+            if CAPTURES_NONEMPTY.with(|f| f.get()) {
+                CAPTURES.with(|c| {
+                    let mut v = c.borrow_mut();
+                    while v.last().is_some_and(|(d, _)| *d >= self.0) {
+                        v.pop();
+                    }
+                    if v.is_empty() {
+                        CAPTURES_NONEMPTY.with(|f| f.set(false));
+                    }
+                });
+            }
         }
     }
-    CAPTURES.with(|c| c.borrow_mut().push(Capture::default()));
-    let pop = Pop;
+    let depth = CAPTURE_DEPTH.with(|d| {
+        let next = d.get() + 1;
+        d.set(next);
+        next
+    });
+    let pop = Pop(depth);
     let r = call();
-    let seen = CAPTURES.with(|c| c.borrow_mut().last_mut().map(std::mem::take));
+    let seen = if CAPTURES_NONEMPTY.with(|f| f.get()) {
+        CAPTURES.with(|c| {
+            let mut v = c.borrow_mut();
+            let got = if v.last().is_some_and(|(d, _)| *d == depth) {
+                v.pop().map(|(_, cap)| cap)
+            } else {
+                None
+            };
+            if v.is_empty() {
+                CAPTURES_NONEMPTY.with(|f| f.set(false));
+            }
+            got
+        })
+    } else {
+        None
+    };
     drop(pop);
     r.map_err(|e| match seen {
         Some(Capture {

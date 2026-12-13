@@ -164,9 +164,27 @@ const PREGUARDED: &[(&str, &str)] = &[
     (REG_FRAME_METHODS, "IsVisible"),
     (REG_FRAME_METHODS, "GetID"),
     (REG_FRAME_METHODS, "GetFrameLevel"),
+    (REG_FRAME_METHODS, "GetFrameStrata"),
     (REG_FRAME_METHODS, "GetScale"),
     (REG_FRAME_METHODS, "GetAlpha"),
+    (REG_FRAME_METHODS, "SetAlpha"),
     (REG_FRAME_METHODS, "GetEffectiveScale"),
+    (REG_FRAME_METHODS, "GetChildren"),
+    (REG_FRAME_METHODS, "GetNumChildren"),
+    (REG_FRAME_METHODS, "GetRegions"),
+    (REG_FRAME_METHODS, "GetNumRegions"),
+    (REG_FRAME_METHODS, "IsMouseEnabled"),
+    (super::REG_REGION_METHODS, "Show"),
+    (super::REG_REGION_METHODS, "Hide"),
+    (super::REG_REGION_METHODS, "IsShown"),
+    (super::REG_REGION_METHODS, "IsVisible"),
+    (super::REG_REGION_METHODS, "GetAlpha"),
+    (super::REG_REGION_METHODS, "GetVertexColor"),
+    (super::REG_FONTSTRING_METHODS, "GetText"),
+    (super::slider::REG_SLIDER_METHODS, "GetMinMaxValues"),
+    (super::slider::REG_SLIDER_METHODS, "GetValue"),
+    (super::slider::REG_SLIDER_METHODS, "GetValueStep"),
+    (super::slider::REG_SLIDER_METHODS, "GetOrientation"),
     (super::statusbar::REG_STATUSBAR_METHODS, "GetMinMaxValues"),
     (super::statusbar::REG_STATUSBAR_METHODS, "GetValue"),
     (
@@ -402,6 +420,101 @@ pub(super) fn frame_wrapper(lua: &Lua, id: u32) -> mlua::Result<Table> {
         publish_global(lua, &name, &t)?;
     }
     Ok(t)
+}
+
+/// Look up or lazily build the per-kind frame metatable directly on `vm` (mirroring
+/// [`frame_meta_for`] without mlua handle rooting).
+fn raw_frame_meta_for(
+    vm: &mut mlua::benilla_lua::vm::Vm,
+    kind: Option<FrameKind>,
+) -> mlua::Result<mlua::benilla_lua::value::TableRef> {
+    let chain = kind_method_registries(kind);
+    let key = chain.first().copied().unwrap_or("");
+    let metas_k = vm.str(REG_KIND_METAS.as_bytes());
+    let Some(metas_t) = vm.heap.table(vm.registry).get_str(metas_k).as_table() else {
+        return Err(mlua::Error::runtime("kind metas registry missing"));
+    };
+    let key_v = vm.str(key.as_bytes());
+    if let Some(meta) = vm.heap.table(metas_t).get_str(key_v).as_table() {
+        return Ok(meta);
+    }
+    let fm_k = vm.str(REG_FRAME_METHODS.as_bytes());
+    let Some(mut below) = vm.heap.table(vm.registry).get_str(fm_k).as_table() else {
+        return Err(mlua::Error::runtime("frame methods registry missing"));
+    };
+    let index_k = vm.str(b"__index");
+    for reg in chain.iter().rev() {
+        let rk = vm.str(reg.as_bytes());
+        let Some(own) = vm.heap.table(vm.registry).get_str(rk).as_table() else {
+            return Err(mlua::Error::runtime("method table registry missing"));
+        };
+        let link = vm.heap.new_table(0, 1);
+        let _ = vm
+            .heap
+            .table_mut(link)
+            .set(index_k, mlua::benilla_lua::Value::Table(below));
+        vm.heap.table_mut(own).meta = Some(link);
+        below = own;
+    }
+    let meta = vm.heap.new_table(0, 1);
+    let _ = vm
+        .heap
+        .table_mut(meta)
+        .set(index_k, mlua::benilla_lua::Value::Table(below));
+    let _ = vm
+        .heap
+        .table_mut(metas_t)
+        .set(key_v, mlua::benilla_lua::Value::Table(meta));
+    Ok(meta)
+}
+
+/// Look up or lazily create a frame's wrapper table directly on `vm` without mlua rooting.
+/// Fast path (cache hit) is a single integer probe in `wrappers_t`.
+pub(super) fn raw_frame_wrapper(
+    model: &Model,
+    vm: &mut mlua::benilla_lua::vm::Vm,
+    wrappers_t: mlua::benilla_lua::value::TableRef,
+    id: u32,
+) -> mlua::Result<mlua::benilla_lua::Value> {
+    let existing = match i32::try_from(id) {
+        Ok(k) => vm.heap.table(wrappers_t).get_int(k),
+        Err(_) => vm
+            .heap
+            .table(wrappers_t)
+            .get(mlua::benilla_lua::Value::Num(f64::from(id))),
+    };
+    if existing.as_table().is_some() {
+        return Ok(existing);
+    }
+    let frame = model
+        .id_to_frame
+        .get(&id)
+        .and_then(|h| model.arena.frame(*h));
+    let kind = frame.map(|f| f.kind);
+    let name = frame.and_then(|f| f.name.as_deref());
+    let meta = raw_frame_meta_for(vm, kind)?;
+    let t = vm.heap.new_table(0, 1);
+    let _ = vm.heap.table_mut(t).set(
+        mlua::benilla_lua::Value::Num(0.0),
+        mlua::benilla_lua::Value::Light(id as usize),
+    );
+    vm.heap.table_mut(t).meta = Some(meta);
+    let tv = mlua::benilla_lua::Value::Table(t);
+    let _ = vm
+        .heap
+        .table_mut(wrappers_t)
+        .set(mlua::benilla_lua::Value::Num(f64::from(id)), tv);
+    if let Some(name) = name {
+        let nk = vm.str(name.as_bytes());
+        let g = vm.globals;
+        if vm.heap.table(g).get_str(nk).is_nil() {
+            let _ = vm.heap.table_mut(g).set(nk, tv);
+        }
+    }
+    if vm.heap.take_oom() {
+        return Err(mlua::Error::MemoryError("not enough memory".into()));
+    }
+    Ok(tv)
 }
 
 /// Publish a wrapper to `_G[name]`, non-overwriting (`0x701bd0`).

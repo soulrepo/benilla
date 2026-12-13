@@ -755,15 +755,21 @@ impl Vm {
         for &(k, _) in globals {
             self.push(Value::Str(k));
         }
+        let mut fast_slots = [usize::MAX; 8];
         let set = if no_meta {
             // Fast path: `_G` has no metatable, so reading and setting string keys on it cannot
-            // raise or invoke metamethods — skip both `self.protected` (`catch_unwind`) wrappers.
-            for &(k, _) in globals {
-                let old = self.heap.table(self.globals).get_str(Value::Str(k));
+            // raise or invoke metamethods — swap each key in one hash probe and remember its slot
+            // for O(1) restore, cutting `_G` hash probes from 3N to N.
+            for (i, &(k, v)) in globals.iter().enumerate() {
+                let (slot, old) = self
+                    .heap
+                    .table_mut(self.globals)
+                    .swap_str(Value::Str(k), v)
+                    .unwrap_or((usize::MAX, Value::Nil));
+                if i < fast_slots.len() {
+                    fast_slots[i] = slot;
+                }
                 self.push(old);
-            }
-            for &(k, v) in globals {
-                let _ = self.heap.table_mut(self.globals).set_str(Value::Str(k), v);
             }
             Ok(())
         } else {
@@ -799,10 +805,11 @@ impl Vm {
         if raw_restore {
             for (i, &(k, _)) in globals.iter().enumerate() {
                 let old = self.stack[base + n + i];
+                let slot = fast_slots.get(i).copied().unwrap_or(usize::MAX);
                 let _ = self
                     .heap
                     .table_mut(self.globals)
-                    .set_str(Value::Str(k), old);
+                    .restore_str_at(slot, Value::Str(k), old);
             }
         } else {
             for (i, &(k, _)) in globals.iter().enumerate() {

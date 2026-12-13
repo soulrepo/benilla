@@ -602,7 +602,7 @@ pub(super) fn append_line(
 
 mod size;
 mod verbs;
-pub(in crate::script) use size::{size_owed, size_tooltip};
+pub(in crate::script) use size::{any_size_owed, size_owed, size_tooltip};
 pub(super) use verbs::install;
 
 /// `ANCHOR_CURSOR` (mode 6), re-anchored every frame by the update override `0x530b20`: one

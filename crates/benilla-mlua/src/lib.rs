@@ -65,6 +65,7 @@ struct UpdateKeys {
     arg1_k: benilla_lua::value::StrRef,
     scripts_t: Option<benilla_lua::value::TableRef>,
     wrappers_t: Option<benilla_lua::value::TableRef>,
+    err_fn: Option<Option<benilla_lua::Value>>,
     /// Collector roots keeping the six interned strings live in `vm_id`.
     _roots: [RefH; 6],
 }
@@ -78,10 +79,11 @@ pub(crate) struct Inner {
     /// handed.
     cur: Cell<*mut Vm>,
     app: RefCell<AppMap>,
-    /// Cached `(TypeId, *const RefCell<T>)` of the first registered app-data entry (typically
-    /// `Model`), cleared/updated on `set_app_data`/`remove_app_data` so hot callbacks bypass the
-    /// `app` `RefCell` borrow, `Vec` scan, and `Any::downcast_ref`.
-    primary_app: Cell<(TypeId, *const ())>,
+    /// 2-slot inline cache of `(TypeId, *const RefCell<T>)` for the two hottest app-data entries
+    /// (typically `Model` and `HostSlot`), cleared/updated on `set_app_data`/`remove_app_data` so
+    /// hot callbacks and `app_data_ref`/`app_data_mut` bypass the `app` `RefCell` borrow, `Vec`
+    /// scan, and `Any::downcast`.
+    fast_app: Cell<[(TypeId, *const ()); 2]>,
     /// Shared by a state and its forks: a host closure the fork copied still holds handles made
     /// on the original, and while a callback of the family runs they resolve through its VM.
     family: u64,
@@ -100,6 +102,20 @@ const LENT: &str =
 /// The host data, by type: callbacks read it on every call. Only a handful of types are ever
 /// registered (typically 2-3), so a linear `Vec` scan beats hashing `TypeId` on every call.
 type AppMap = Vec<(TypeId, Rc<dyn Any>)>;
+
+impl Inner {
+    #[inline(always)]
+    fn fast_app_ptr(&self, tid: TypeId) -> *const () {
+        let slots = self.fast_app.get();
+        if slots[0].0 == tid && !slots[0].1.is_null() {
+            slots[0].1
+        } else if slots[1].0 == tid && !slots[1].1.is_null() {
+            slots[1].1
+        } else {
+            std::ptr::null()
+        }
+    }
+}
 
 impl Drop for Inner {
     fn drop(&mut self) {
@@ -415,7 +431,10 @@ impl Lua {
             owned: ptr,
             cur: Cell::new(ptr),
             app: RefCell::new(AppMap::default()),
-            primary_app: Cell::new((TypeId::of::<()>(), std::ptr::null())),
+            fast_app: Cell::new([
+                (TypeId::of::<()>(), std::ptr::null()),
+                (TypeId::of::<()>(), std::ptr::null()),
+            ]),
             family,
             lent: Cell::new(false),
             depth: Cell::new(0),
@@ -854,9 +873,9 @@ impl Lua {
             let receiver = Self::receiver_of(vm, nargs);
             let inner_state = Lua::inner_of_vm(vm);
             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let (cached_tid, cached_ptr) = inner_state.primary_app.get();
-                if cached_tid == tid && !cached_ptr.is_null() {
-                    // SAFETY: `primary_app` points into the live `Rc<RefCell<T>>` held in
+                let cached_ptr = inner_state.fast_app_ptr(tid);
+                if !cached_ptr.is_null() {
+                    // SAFETY: `fast_app` points into the live `Rc<RefCell<T>>` held in
                     // `inner_state.app` and is cleared before removal/replacement.
                     let data = unsafe { &*(cached_ptr as *const RefCell<T>) }.borrow();
                     return check(&data, receiver);
@@ -913,9 +932,9 @@ impl Lua {
                 let n = {
                     // SAFETY: `inner_ptr` is disjoint from `*vm` and stays live for the callback.
                     let inner_state = unsafe { &*inner_ptr };
-                    let (cached_tid, cached_ptr) = inner_state.primary_app.get();
-                    if cached_tid == tid && !cached_ptr.is_null() {
-                        // SAFETY: `primary_app` points into the live `Rc<RefCell<T>>` held in
+                    let cached_ptr = inner_state.fast_app_ptr(tid);
+                    if !cached_ptr.is_null() {
+                        // SAFETY: `fast_app` points into the live `Rc<RefCell<T>>` held in
                         // `inner_state.app` and is cleared before removal/replacement.
                         let data = unsafe { &*(cached_ptr as *const RefCell<T>) }.borrow();
                         func(&data, vm, nargs)?
@@ -965,9 +984,9 @@ impl Lua {
                 let n = {
                     // SAFETY: `inner_ptr` is disjoint from `*vm` and stays live for the callback.
                     let inner_state = unsafe { &*inner_ptr };
-                    let (cached_tid, cached_ptr) = inner_state.primary_app.get();
-                    if cached_tid == tid && !cached_ptr.is_null() {
-                        // SAFETY: `primary_app` points into the live `Rc<RefCell<T>>` held in
+                    let cached_ptr = inner_state.fast_app_ptr(tid);
+                    if !cached_ptr.is_null() {
+                        // SAFETY: `fast_app` points into the live `Rc<RefCell<T>>` held in
                         // `inner_state.app` and is cleared before removal/replacement.
                         let mut data = unsafe { &*(cached_ptr as *const RefCell<T>) }.borrow_mut();
                         func(&mut data, vm, nargs)?
@@ -1032,9 +1051,13 @@ impl Lua {
             app.push((tid, boxed));
             None
         };
-        let (cached_tid, cached_ptr) = self.0.primary_app.get();
-        if cached_ptr.is_null() || cached_tid == tid {
-            self.0.primary_app.set((tid, ptr));
+        let mut slots = self.0.fast_app.get();
+        if slots[0].1.is_null() || slots[0].0 == tid {
+            slots[0] = (tid, ptr);
+            self.0.fast_app.set(slots);
+        } else if slots[1].1.is_null() || slots[1].0 == tid {
+            slots[1] = (tid, ptr);
+            self.0.fast_app.set(slots);
         }
         old.and_then(|o| {
             Rc::try_unwrap(o.downcast::<RefCell<T>>().ok()?)
@@ -1043,8 +1066,21 @@ impl Lua {
         })
     }
 
+    #[inline]
     fn app_cell<T: 'static>(&self) -> Option<Rc<RefCell<T>>> {
         let tid = TypeId::of::<T>();
+        let cached_ptr = self.0.fast_app_ptr(tid);
+        if !cached_ptr.is_null() {
+            let raw = cached_ptr as *const RefCell<T>;
+            // SAFETY: `fast_app` holds `Rc::as_ptr(&cell)` for a live `Rc<RefCell<T>>` owned by
+            // `self.0.app` (cleared before removal/replacement). Incrementing the strong count
+            // hands back a real owning `Rc<RefCell<T>>` that stays valid even if `remove_app_data`
+            // runs while the guard is live.
+            unsafe {
+                Rc::increment_strong_count(raw);
+                return Some(Rc::from_raw(raw));
+            }
+        }
         let app = self.0.app.borrow();
         let any = app.iter().find(|(id, _)| *id == tid)?.1.clone();
         any.downcast::<RefCell<T>>().ok()
@@ -1068,8 +1104,14 @@ impl Lua {
 
     pub fn remove_app_data<T: 'static>(&self) -> Option<T> {
         let tid = TypeId::of::<T>();
-        if self.0.primary_app.get().0 == tid {
-            self.0.primary_app.set((TypeId::of::<()>(), std::ptr::null()));
+        let mut slots = self.0.fast_app.get();
+        if slots[0].0 == tid {
+            slots[0] = slots[1];
+            slots[1] = (TypeId::of::<()>(), std::ptr::null());
+            self.0.fast_app.set(slots);
+        } else if slots[1].0 == tid {
+            slots[1] = (TypeId::of::<()>(), std::ptr::null());
+            self.0.fast_app.set(slots);
         }
         let mut app = self.0.app.borrow_mut();
         let pos = app.iter().position(|(id, _)| *id == tid)?;
@@ -1102,13 +1144,16 @@ impl Lua {
             .table_mut(reg)
             .set(k, x)
             .map_err(|_| Error::runtime("bad registry key"))?;
-        // Invalidate cached `scripts_t`/`wrappers_t` table refs if the registry slot was replaced.
+        // Invalidate cached `scripts_t`/`wrappers_t`/`err_fn` if the registry slot was replaced.
         if let Some(uk) = self.0.update_keys.borrow_mut().as_mut() {
             if uk.scripts_name == name {
                 uk.scripts_t = None;
             }
             if uk.wrappers_name == name {
                 uk.wrappers_t = None;
+            }
+            if uk.error_fn_name == name {
+                uk.err_fn = None;
             }
         }
         Ok(())
@@ -1321,7 +1366,7 @@ impl Lua {
         id: u32,
         elapsed: f64,
     ) -> Result<UpdateCall> {
-        let (scripts_t, on_update_k, wrappers_t, err_k, this_k, arg1_k) = {
+        let (scripts_t, on_update_k, wrappers_t, handler, this_k, arg1_k) = {
             let vm_id = self.vm().vm_id();
             let mut slot = self.0.update_keys.borrow_mut();
             let hit = slot.as_ref().is_some_and(|k| {
@@ -1363,11 +1408,12 @@ impl Lua {
                     arg1_k: ak,
                     scripts_t: None,
                     wrappers_t: None,
+                    err_fn: None,
                     _roots: roots,
                 });
             }
             let k = slot.as_mut().expect("populated");
-            if k.scripts_t.is_none() || k.wrappers_t.is_none() {
+            if k.scripts_t.is_none() || k.wrappers_t.is_none() || k.err_fn.is_none() {
                 let vm = self.vm();
                 let reg = vm.heap.table(vm.registry);
                 if k.scripts_t.is_none() {
@@ -1376,18 +1422,21 @@ impl Lua {
                 if k.wrappers_t.is_none() {
                     k.wrappers_t = reg.get_str(k.wrappers_k).as_table();
                 }
+                if k.err_fn.is_none() {
+                    let err_v = reg.get_str(k.err_k);
+                    k.err_fn = Some(matches!(err_v.unpack(), V::Func(_)).then_some(err_v));
+                }
             }
             (
                 k.scripts_t,
                 k.on_update_k,
                 k.wrappers_t,
-                k.err_k,
+                k.err_fn.flatten(),
                 k.this_k,
                 k.arg1_k,
             )
         };
         let vm = self.vm();
-        let reg = vm.registry;
         let Some(scripts_t) = scripts_t else {
             return Ok(UpdateCall::NoHandler);
         };
@@ -1413,8 +1462,6 @@ impl Lua {
         if !matches!(wrapper.unpack(), V::Table(_)) {
             return Ok(UpdateCall::NoWrapper);
         }
-        let err_v = vm.heap.table(reg).get_str(err_k);
-        let handler = matches!(err_v.unpack(), V::Func(_)).then_some(err_v);
         let sets = [(this_k, wrapper), (arg1_k, benilla_lua::Value::Num(elapsed))];
         vm.call_with_globals(func, &sets, handler)
             .map(|()| UpdateCall::Called)

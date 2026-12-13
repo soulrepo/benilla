@@ -124,139 +124,153 @@ impl UiScript {
 
             let mut cursor = 0usize;
             let mut links = 0u64;
-            while let Some((place, h)) = match (sc.initial.get(cursor), sc.dynamic.peek()) {
-                (Some(&(ip, ih)), Some(&HeapEntry(dp, dh))) => {
-                    if ip <= dp {
-                        cursor += 1;
-                        Some((ip, ih))
-                    } else {
-                        sc.dynamic.pop();
-                        Some((dp, dh))
-                    }
-                }
-                (Some(&(ip, ih)), None) => {
-                    cursor += 1;
-                    Some((ip, ih))
-                }
-                (None, Some(_)) => sc.dynamic.pop().map(|HeapEntry(p, h)| (p, h)),
-                (None, None) => None,
-            } {
-                let (on_update, kind_update, fire_scroll_only) = {
+            let dt_ms = crate::widget::pane_clock_step_ms(elapsed);
+            loop {
+                // Batch consecutive non-Lua / pure-state kind updates under a single `model_mut()`
+                // borrow, only releasing the borrow when a frame has a Lua `OnUpdate` or a kind
+                // update that can invoke Lua (`OnScrollRangeChanged`, fading `Tooltip`, active
+                // `EditBox`, armed `Model`).
+                let next_lua = {
                     let mut model = self.model_mut();
-                    let Some(f) = model.arena.frame(h) else {
-                        continue;
-                    };
-                    // Still at this place: linked, and not relinked since the place was taken.
-                    let here = f.effective_visible
-                        && match place.2 {
-                            0 => sc.relinked.is_empty() || !sc.relinked.contains_key(&h),
-                            _ => sc.relinked.get(&h) == Some(&place.3),
+                    let mut found = None;
+                    while let Some((place, h)) =
+                        match (sc.initial.get(cursor), sc.dynamic.peek()) {
+                            (Some(&(ip, ih)), Some(&HeapEntry(dp, dh))) => {
+                                if ip <= dp {
+                                    cursor += 1;
+                                    Some((ip, ih))
+                                } else {
+                                    sc.dynamic.pop();
+                                    Some((dp, dh))
+                                }
+                            }
+                            (Some(&(ip, ih)), None) => {
+                                cursor += 1;
+                                Some((ip, ih))
+                            }
+                            (None, Some(_)) => sc.dynamic.pop().map(|HeapEntry(p, h)| (p, h)),
+                            (None, None) => None,
+                        }
+                    {
+                        let Some(f) = model.arena.frame(h) else {
+                            continue;
                         };
-                    // Fixed before the `OnUpdate` runs: one virtual call does both, so a frame that
-                    // hides itself in its `OnUpdate` still takes its kind's update.
-                    let kind_update = f.kind.kind_update().filter(|_| here);
-                    let on_update = here && f.has_on_update;
-                    // The plate's override runs first and tail-calls the script (`0x7cb950`).
-                    if here && !sc.plates.is_empty() && f.strata == crate::order::Strata::World {
-                        super::nameplate::update(&mut model, h, elapsed);
-                    }
-                    // Fast paths: when a frame has no `OnUpdate`, run pure-state updates or skip
-                    // no-op kind updates inline under this borrow, avoiding two extra `model_mut()`
-                    // locks and a link-log drain.
-                    let mut fire_scroll_only = false;
-                    if !on_update {
-                        match kind_update {
-                            Some(KindUpdate::StatusBar) => {
-                                statusbar::update(&mut model, h);
-                                continue;
-                            }
-                            Some(KindUpdate::Tooltip) => {
-                                if matches!(
-                                    model.arena.frame(h).map(|f| &f.kind_state),
-                                    Some(crate::widget::KindState::Tooltip(t))
-                                        if t.fade_left.is_none()
-                                ) {
+                        // Still at this place: linked, and not relinked since the place was taken.
+                        let here = f.effective_visible
+                            && match place.2 {
+                                0 => sc.relinked.is_empty() || !sc.relinked.contains_key(&h),
+                                _ => sc.relinked.get(&h) == Some(&place.3),
+                            };
+                        if !here {
+                            continue;
+                        }
+                        // Fixed before the `OnUpdate` runs: one virtual call does both, so a frame
+                        // that hides itself in its `OnUpdate` still takes its kind's update.
+                        let kind_update = f.kind.kind_update();
+                        let on_update = f.has_on_update;
+                        // The plate's override runs first and tail-calls the script (`0x7cb950`).
+                        if !sc.plates.is_empty() && f.strata == crate::order::Strata::World {
+                            super::nameplate::update(&mut model, h, elapsed);
+                        }
+                        let mut fire_scroll_only = false;
+                        if !on_update {
+                            match kind_update {
+                                Some(KindUpdate::StatusBar) => {
+                                    statusbar::update(&mut model, h);
                                     continue;
                                 }
-                            }
-                            Some(KindUpdate::EditBox) => {
-                                if model.focused_editbox != Some(h)
-                                    && matches!(
+                                Some(KindUpdate::Tooltip) => {
+                                    if matches!(
                                         model.arena.frame(h).map(|f| &f.kind_state),
-                                        Some(crate::widget::KindState::EditBox(eb))
-                                            if eb.dirty == 0 && !eb.relayout_owed
-                                    )
-                                {
-                                    continue;
+                                        Some(crate::widget::KindState::Tooltip(t))
+                                            if t.fade_left.is_none()
+                                    ) {
+                                        continue;
+                                    }
                                 }
-                            }
-                            Some(KindUpdate::ScrollFrame) => {
-                                let rect = model.frame_rects.get(&h).copied();
-                                if let Some(crate::widget::KindState::Scroll(s)) = model
-                                    .arena
-                                    .frame_mut_untracked(h)
-                                    .map(|f| &mut f.kind_state)
-                                {
-                                    if let Some(r) = rect {
-                                        let size = [r.width(), r.height()];
-                                        let eps = crate::layout::SIZE_EPS;
-                                        if (f64::from(size[0]) - f64::from(s.seen_size[0])).abs()
-                                            >= eps
-                                            || (f64::from(size[1]) - f64::from(s.seen_size[1]))
+                                Some(KindUpdate::EditBox) => {
+                                    if model.focused_editbox != Some(h)
+                                        && matches!(
+                                            model.arena.frame(h).map(|f| &f.kind_state),
+                                            Some(crate::widget::KindState::EditBox(eb))
+                                                if eb.dirty == 0 && !eb.relayout_owed
+                                        )
+                                    {
+                                        continue;
+                                    }
+                                }
+                                Some(KindUpdate::ScrollFrame) => {
+                                    let rect = model.frame_rects.get(&h).copied();
+                                    if let Some(crate::widget::KindState::Scroll(s)) = model
+                                        .arena
+                                        .frame_mut_untracked(h)
+                                        .map(|f| &mut f.kind_state)
+                                    {
+                                        if let Some(r) = rect {
+                                            let size = [r.width(), r.height()];
+                                            let eps = crate::layout::SIZE_EPS;
+                                            if (f64::from(size[0]) - f64::from(s.seen_size[0]))
                                                 .abs()
                                                 >= eps
-                                        {
-                                            s.range_dirty = true;
+                                                || (f64::from(size[1]) - f64::from(s.seen_size[1]))
+                                                    .abs()
+                                                    >= eps
+                                            {
+                                                s.range_dirty = true;
+                                            }
+                                            s.seen_size = size;
                                         }
-                                        s.seen_size = size;
+                                        if !s.range_dirty {
+                                            continue;
+                                        }
                                     }
-                                    if !s.range_dirty {
+                                }
+                                Some(KindUpdate::Model) => {
+                                    if let Some(crate::widget::KindState::Model(m)) = model
+                                        .arena
+                                        .frame_mut_untracked(h)
+                                        .map(|f| &mut f.kind_state)
+                                    {
+                                        // Unarmed or already-finished cooldown/model panes only
+                                        // advance `clock_ms`: skip `advance_pane`.
+                                        if dt_ms == 0 || m.armed.as_ref().is_none_or(|a| a.finished)
+                                        {
+                                            m.clock_ms += dt_ms;
+                                            continue;
+                                        }
+                                    }
+                                }
+                                Some(
+                                    KindUpdate::MessageFrame | KindUpdate::ScrollingMessageFrame,
+                                ) => {
+                                    messageframe::update(&mut model, h, elapsed);
+                                    let pending_scroll = matches!(
+                                        model.arena.frame(h).map(|f| &f.kind_state),
+                                        Some(crate::widget::KindState::ScrollingMessage(smf))
+                                            if smf.scroll_changes != 0
+                                    );
+                                    if !pending_scroll {
                                         continue;
                                     }
+                                    fire_scroll_only = true;
                                 }
+                                None => continue,
                             }
-                            Some(KindUpdate::Model) => {
-                                let dt_ms = crate::widget::pane_clock_step_ms(elapsed);
-                                if let Some(crate::widget::KindState::Model(m)) = model
-                                    .arena
-                                    .frame_mut_untracked(h)
-                                    .map(|f| &mut f.kind_state)
-                                {
-                                    // Unarmed or already-finished cooldown/model panes only advance
-                                    // `clock_ms`: skip `advance_pane` (which allocates 3 Strings
-                                    // in `model_key()` and re-locks `model_mut()`).
-                                    if dt_ms == 0 || m.armed.as_ref().is_none_or(|a| a.finished) {
-                                        m.clock_ms += dt_ms;
-                                        continue;
-                                    }
-                                }
-                            }
-                            Some(
-                                KindUpdate::MessageFrame | KindUpdate::ScrollingMessageFrame,
-                            ) => {
-                                messageframe::update(&mut model, h, elapsed);
-                                let pending_scroll = matches!(
-                                    model.arena.frame(h).map(|f| &f.kind_state),
-                                    Some(crate::widget::KindState::ScrollingMessage(smf))
-                                        if smf.scroll_changes != 0
-                                );
-                                if !pending_scroll {
-                                    continue;
-                                }
-                                fire_scroll_only = true;
-                            }
-                            _ => {}
                         }
+                        found = Some((
+                            place,
+                            h,
+                            on_update.then(|| model.frame_id(h)),
+                            (!fire_scroll_only).then_some(kind_update).flatten(),
+                            fire_scroll_only,
+                        ));
+                        break;
                     }
-                    (
-                        on_update.then(|| model.frame_id(h)),
-                        (!fire_scroll_only).then_some(kind_update).flatten(),
-                        fire_scroll_only,
-                    )
+                    found
                 };
-                if on_update.is_none() && kind_update.is_none() && !fire_scroll_only {
-                    continue;
-                }
+                let Some((place, h, on_update, kind_update, fire_scroll_only)) = next_lua else {
+                    break;
+                };
                 if let Some(id) = on_update {
                     if let Err(e) = event::fire_update_handler(&self.lua, id, elapsed) {
                         self.push_error(e);

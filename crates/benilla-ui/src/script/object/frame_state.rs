@@ -212,13 +212,30 @@ pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
     // values, none when empty, the count as one number. Each count shares its list's walk.
     m.set(
         "GetChildren",
-        lua.create_function(|lua, this: Table| {
-            let ids = children_of(lua, &this)?;
-            let mut out = Vec::with_capacity(ids.len());
-            for id in ids {
-                out.push(Value::Table(frame_wrapper(lua, id)?));
+        lua.create_app_function_mut::<Model, _>("GetChildren", |model, vm, nargs| {
+            let h = raw_frame_handle(model, vm, nargs)?;
+            let count = model.arena.frame(h).map_or(0, |f| f.children.len());
+            if count == 0 {
+                return Ok(0);
             }
-            Ok(mlua::MultiValue::from_vec(out))
+            let wrappers_k = vm.str(crate::script::REG_WRAPPERS.as_bytes());
+            let Some(wrappers_t) = vm.heap.table(vm.registry).get_str(wrappers_k).as_table()
+            else {
+                return Err(mlua::Error::runtime("wrappers registry missing"));
+            };
+            // Collect child handles first to satisfy borrow checker with `model.frame_id`.
+            let children: Vec<crate::widget::FrameHandle> = model
+                .arena
+                .frame(h)
+                .map(|f| f.children.clone())
+                .unwrap_or_default();
+            vm.ensure(vm.top() + count);
+            for ch in children {
+                let id = model.frame_id(ch);
+                let v = super::raw_frame_wrapper(model, vm, wrappers_t, id)?;
+                vm.push(v);
+            }
+            Ok(count)
         })?,
     )?;
     m.set(
@@ -232,15 +249,37 @@ pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
     )?;
     m.set(
         "GetRegions",
-        lua.create_function(|lua, this: Table| {
-            let ids = regions_of(lua, &this)?;
-            let mut out = Vec::with_capacity(ids.len());
-            for id in ids {
-                out.push(Value::Table(crate::script::region::region_wrapper(
-                    lua, id,
-                )?));
+        lua.create_app_function_mut::<Model, _>("GetRegions", |model, vm, nargs| {
+            let h = raw_frame_handle(model, vm, nargs)?;
+            let regions: Vec<crate::widget::RegionHandle> = model
+                .arena
+                .frame(h)
+                .map(|f| {
+                    let title = f.title_region;
+                    f.regions
+                        .iter()
+                        .copied()
+                        .filter(|&r| Some(r) != title)
+                        .filter(|&r| model.arena.region(r).is_some_and(|reg| !reg.detached))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if regions.is_empty() {
+                return Ok(0);
             }
-            Ok(mlua::MultiValue::from_vec(out))
+            let wrappers_k = vm.str(crate::script::REG_WRAPPERS.as_bytes());
+            let Some(wrappers_t) = vm.heap.table(vm.registry).get_str(wrappers_k).as_table()
+            else {
+                return Err(mlua::Error::runtime("wrappers registry missing"));
+            };
+            let count = regions.len();
+            vm.ensure(vm.top() + count);
+            for rh in regions {
+                let id = model.region_id(rh);
+                let v = crate::script::region::raw_region_wrapper(model, vm, wrappers_t, id)?;
+                vm.push(v);
+            }
+            Ok(count)
         })?,
     )?;
     m.set(
@@ -797,38 +836,6 @@ fn set_shown(lua: &Lua, this: &Table, shown: bool) -> mlua::Result<()> {
     let h = frame_handle_of(lua, this)?;
     visibility::set_shown(lua, h, shown);
     Ok(())
-}
-
-/// The frame's child ids in link order, the one walk `GetChildren` and `GetNumChildren` share.
-fn children_of(lua: &Lua, this: &Table) -> mlua::Result<Vec<u32>> {
-    let h = frame_handle_of(lua, this)?;
-    let mut model = lua.app_data_mut::<Model>().expect("model");
-    let Some(children) = model.arena.frame(h).map(|f| f.children.clone()) else {
-        return Ok(Vec::new());
-    };
-    Ok(children.into_iter().map(|c| model.frame_id(c)).collect())
-}
-
-/// The frame's region ids in link order, the one walk `GetRegions` and `GetNumRegions` share. A
-/// detached region is left out (`SetParent(nil)` unlinks it, `0x76a7f0`), and so is the title
-/// region, which never reaches the linker `0x77fd10` (`0x773910`, `0x769b79`); a Button's label
-/// and state textures are in.
-fn regions_of(lua: &Lua, this: &Table) -> mlua::Result<Vec<u32>> {
-    let h = frame_handle_of(lua, this)?;
-    let mut model = lua.app_data_mut::<Model>().expect("model");
-    let Some((regions, title)) = model
-        .arena
-        .frame(h)
-        .map(|f| (f.regions.clone(), f.title_region))
-    else {
-        return Ok(Vec::new());
-    };
-    let live: Vec<_> = regions
-        .into_iter()
-        .filter(|r| Some(*r) != title)
-        .filter(|r| model.arena.region(*r).is_some_and(|reg| !reg.detached))
-        .collect();
-    Ok(live.into_iter().map(|r| model.region_id(r)).collect())
 }
 
 /// A backdrop colour setter's four channels (`SetBackdropColor` `0x777d30`,

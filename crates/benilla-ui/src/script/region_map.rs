@@ -183,6 +183,47 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
                     Ok(1)
                 })?
             }
+            "GetParent" => {
+                lua.create_app_function_mut::<Model, _>("GetParent", |model, vm, nargs| {
+                    let id = match Lua::receiver_of(vm, nargs) {
+                        mlua::Receiver::NotTable => {
+                            return Err(mlua::Error::runtime(super::object::ERR_NON_TABLE));
+                        }
+                        mlua::Receiver::NoObject => {
+                            return Err(mlua::Error::runtime(super::object::ERR_NO_OBJECT));
+                        }
+                        mlua::Receiver::Object(p) => p as u32,
+                    };
+                    let parent_id = if let Some(&h) = model.id_to_frame.get(&id) {
+                        model
+                            .arena
+                            .frame(h)
+                            .and_then(|f| f.parent)
+                            .map(|p| model.frame_id(p))
+                    } else if let Some(&rh) = model.id_to_region.get(&id) {
+                        let owner = model
+                            .arena
+                            .region(rh)
+                            .map(|r| r.owner)
+                            .ok_or_else(|| mlua::Error::runtime(super::object::ERR_WRONG_TYPE))?;
+                        Some(model.frame_id(owner))
+                    } else {
+                        return Err(mlua::Error::runtime(super::object::ERR_WRONG_TYPE));
+                    };
+                    match parent_id {
+                        Some(pid) => {
+                            let wk = vm.str(super::REG_WRAPPERS.as_bytes());
+                            let Some(wt) = vm.heap.table(vm.registry).get_str(wk).as_table() else {
+                                return Err(mlua::Error::runtime("wrappers registry missing"));
+                            };
+                            let v = super::object::raw_frame_wrapper(model, vm, wt, pid)?;
+                            vm.push(v);
+                        }
+                        None => vm.push(mlua::benilla_lua::Value::Nil),
+                    }
+                    Ok(1)
+                })?
+            }
             "GetNumPoints" => {
                 lua.create_app_function::<Model, _>("GetNumPoints", |model, vm, nargs| {
                     let id = match Lua::receiver_of(vm, nargs) {

@@ -40,14 +40,15 @@ pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
 
     m.set(
         "GetAlpha",
-        lua.create_function(|lua, this: Table| {
-            let rh = region_handle_of(lua, &this)?;
-            let model = lua.app_data_ref::<Model>().expect("model");
-            Ok(model
+        lua.create_app_function::<Model, _>("GetAlpha", |model, vm, nargs| {
+            let rh = super::raw_region_handle(model, vm, nargs)?;
+            let a = model
                 .region_data
                 .get(&rh)
                 .and_then(|d| d.alpha)
-                .map_or(1.0, crate::color::alpha_f64))
+                .map_or(1.0, crate::color::alpha_f64);
+            vm.push(mlua::benilla_lua::Value::Num(a));
+            Ok(1)
         })?,
     )?;
 
@@ -93,14 +94,18 @@ pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
     // `f32` before the push (`0x79ab68`, `0x79ab79`, `0x79ab3a`), red pushed as the double.
     m.set(
         "GetVertexColor",
-        lua.create_function(|lua, this: Table| {
-            let rh = region_handle_of(lua, &this)?;
-            let model = lua.app_data_ref::<Model>().expect("model");
+        lua.create_app_function::<Model, _>("GetVertexColor", |model, vm, nargs| {
+            let rh = super::raw_region_handle(model, vm, nargs)?;
             let c = model
                 .region_data
                 .get(&rh)
                 .map_or(crate::color::Rgba8::WHITE, |d| d.vertex_color_or_white());
-            Ok(crate::script::object::colour_values_f32_gba(c))
+            let (r, g, b, a) = crate::script::object::colour_values_f32_gba(c);
+            vm.push(mlua::benilla_lua::Value::Num(r));
+            vm.push(mlua::benilla_lua::Value::Num(g));
+            vm.push(mlua::benilla_lua::Value::Num(b));
+            vm.push(mlua::benilla_lua::Value::Num(a));
+            Ok(4)
         })?,
     )?;
 

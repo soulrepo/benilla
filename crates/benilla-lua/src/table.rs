@@ -418,14 +418,29 @@ impl Table {
         self.find(key).map_or(Value::Nil, |s| self.slot(s))
     }
 
-    /// Fast path for reading key `0` (the widget handle slot `t[0]`): skips array-index checks
-    /// and float math (`0.0 + 1.0 == 1.0`, hash `0x3ff0_0000`).
+    /// Fast path for reading key `0` (the widget handle slot `t[0]`): skips array-index checks,
+    /// float math (`0.0 + 1.0 == 1.0`, hash `0x3ff0_0000`), and runtime integer division (`%`) via
+    /// a 25-entry compile-time lookup table over `lsizenode` (`0..=24`).
     #[inline(always)]
     pub fn get_zero(&self) -> Value {
         const ZERO_HASH: u32 = 0x3ff0_0000;
+        const ZERO_HASH_MOD: [u32; 25] = {
+            let mut tbl = [0u32; 25];
+            let mut l = 2usize;
+            while l < 25 {
+                tbl[l] = ZERO_HASH % ((1u32 << l) - 1);
+                l += 1;
+            }
+            tbl
+        };
         let nodes = self.node.as_slice();
         debug_assert!(!nodes.is_empty());
-        let mut i = self.hashmod(ZERO_HASH);
+        let l = self.lsizenode as usize;
+        let mut i = if l < ZERO_HASH_MOD.len() {
+            ZERO_HASH_MOD[l] as usize
+        } else {
+            self.hashmod(ZERO_HASH)
+        };
         loop {
             // SAFETY: `hashmod` returns `< 2^lsizenode == nodes.len()`, and every non-negative
             // `next` link in a live table is `< nodes.len()`.
@@ -566,9 +581,13 @@ impl Table {
         debug_assert!(matches!(key.unpack(), V::Str(_)));
         self.flags = 0;
         self.index_table.set(NO_INDEX_TABLE);
-        let mut i = key.str_hash_bits() as usize & (self.node.len() - 1);
+        let nodes = self.node.as_mut_slice();
+        debug_assert!(!nodes.is_empty());
+        let mut i = key.str_hash_bits() as usize & (nodes.len() - 1);
         loop {
-            let n = &mut self.node[i];
+            // SAFETY: `nodes.len()` is a non-zero power of two, and every non-negative `next` link
+            // in a live table is `< nodes.len()`.
+            let n = unsafe { nodes.get_unchecked_mut(i) };
             if n.key == key {
                 if !n.dead {
                     n.val = val;
@@ -584,6 +603,61 @@ impl Table {
         let s = self.newkey(key)?;
         *self.slot_mut(s) = val;
         Ok(())
+    }
+
+    /// Replace a string key's value in one hash lookup, returning `(slot_index, old_value)` so
+    /// [`Self::restore_str_at`] can restore `old_value` in O(1) without re-hashing `_G`.
+    #[inline(always)]
+    pub fn swap_str(&mut self, key: Value, val: Value) -> Result<(usize, Value), KeyError> {
+        debug_assert!(matches!(key.unpack(), V::Str(_)));
+        self.flags = 0;
+        self.index_table.set(NO_INDEX_TABLE);
+        let nodes = self.node.as_mut_slice();
+        debug_assert!(!nodes.is_empty());
+        let mut i = key.str_hash_bits() as usize & (nodes.len() - 1);
+        loop {
+            // SAFETY: as `set_str`.
+            let n = unsafe { nodes.get_unchecked_mut(i) };
+            if n.key == key {
+                if !n.dead {
+                    let old = n.val;
+                    n.val = val;
+                    return Ok((i, old));
+                }
+                break;
+            }
+            if n.next < 0 {
+                break;
+            }
+            i = n.next as usize;
+        }
+        let s = self.newkey(key)?;
+        *self.slot_mut(s) = val;
+        let idx = match s {
+            Slot::Node(idx) => idx,
+            Slot::Array(_) => usize::MAX,
+        };
+        Ok((idx, Value::Nil))
+    }
+
+    /// Restore a string key's value at a previously observed `slot_index` in O(1), falling back
+    /// to [`Self::set_str`] only if the table rehashed or the slot's key moved.
+    #[inline(always)]
+    pub fn restore_str_at(
+        &mut self,
+        slot: usize,
+        key: Value,
+        old: Value,
+    ) -> Result<(), KeyError> {
+        if let Some(n) = self.node.get_mut(slot) {
+            if n.key == key && !n.dead {
+                n.val = old;
+                self.flags = 0;
+                self.index_table.set(NO_INDEX_TABLE);
+                return Ok(());
+            }
+        }
+        self.set_str(key, old)
     }
 
     /// Find an existing live hash slot for a key known to be a string.

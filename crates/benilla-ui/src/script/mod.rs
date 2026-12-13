@@ -1346,11 +1346,32 @@ impl UiScript {
             .then(|| crate::color::alpha_f32(f.alpha))
     }
 
+    /// True when [`Self::resolve`] has work to do (layout dirty, text measures owed, pending
+    /// `OnSizeChanged`, owed tooltip sizing, or un-reseated EditBoxes). Allows callers such as
+    /// `paint_script` to skip entering `hosted(...)` on quiet frames.
+    pub fn needs_resolve(&self) -> bool {
+        if layout::layout_verify_enabled() {
+            return true;
+        }
+        let model = self.model_ref();
+        !(model.layout_epoch_resolved == Some(model.layout_epoch)
+            && model.content_writes.is_empty()
+            && model.rects_moved == 0
+            && model.pending_size_changed.is_empty()
+            && model.last_editbox_reseat_solves == Some(model.layout_solves)
+            && !tooltip::any_size_owed(&model)
+            && (model.measurer.is_none()
+                || matches!(&model.measure_dirty, Some(v) if v.is_empty())))
+    }
+
     /// The layout drain (`0x768ed0`), which [`Self::tick`] runs before and after its walk: resolve
     /// and cache every frame's rect, which `GetWidth`/`GetHeight`/`extract` read, then fire
     /// `OnSizeChanged` for frames whose size moved ([`event::fire_size_changes`]) and re-seat the
     /// text of every resized EditBox.
     pub fn resolve(&mut self) {
+        if !self.needs_resolve() {
+            return;
+        }
         self.resolve_and_measure();
         event::fire_size_changes(&self.lua);
         // The EditBox's own `OnSizeChanged` (`0x77a8d0`) runs after the script fire and re-seats a
