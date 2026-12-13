@@ -15,6 +15,8 @@ const CELL: f32 = 100.0 / 3.0;
 #[derive(Resource, Default)]
 pub(crate) struct WaterIndex {
     cells: HashMap<[i32; 2], Vec<Entity>>,
+    /// Per-cell wet-footprint XY AABBs `[lo, hi]` for fast exact dry-land checks without ECS queries.
+    cell_boxes: HashMap<[i32; 2], Vec<([f32; 2], [f32; 2])>>,
 }
 
 impl WaterIndex {
@@ -28,6 +30,19 @@ impl WaterIndex {
         self.cells
             .get(&Self::cell_of(x, y))
             .map_or(&[], Vec::as_slice)
+    }
+
+    /// Whether any loaded liquid surface's wet-footprint XY box actually contains `(x, y)`.
+    /// Narrower than `!self.over(x, y).is_empty()` (which tests the entire 33.33×33.33 yd cell),
+    /// so dry cobblestones beside a city canal return `false` without querying `WaterChunkInfo`.
+    pub(crate) fn has_wet_box_at(&self, x: f32, y: f32) -> bool {
+        self.cell_boxes
+            .get(&Self::cell_of(x, y))
+            .is_some_and(|boxes| {
+                boxes
+                    .iter()
+                    .any(|&(lo, hi)| x >= lo[0] && x <= hi[0] && y >= lo[1] && y <= hi[1])
+            })
     }
 
     /// Whether the spatial index has no indexed liquid cells.
@@ -82,6 +97,7 @@ pub(crate) fn maintain_water_index(
         return;
     }
     index.cells.clear();
+    index.cell_boxes.clear();
     for (entity, chunk) in &chunks {
         let Some([lo, hi]) = chunk.xy_bounds() else {
             continue; // an empty grid claims no area
@@ -91,6 +107,7 @@ pub(crate) fn maintain_water_index(
         for cx in x0..=x1 {
             for cy in y0..=y1 {
                 index.cells.entry([cx, cy]).or_default().push(entity);
+                index.cell_boxes.entry([cx, cy]).or_default().push((lo, hi));
             }
         }
     }

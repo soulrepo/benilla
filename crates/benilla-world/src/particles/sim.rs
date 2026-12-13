@@ -318,11 +318,11 @@ impl WaterInterleave<'_, '_> {
         !self.changed_rooms.is_empty()
     }
 
-    /// True when no water surface box overlaps `point_world`'s horizontal `(x, y)` column.
+    /// True when no water surface's wet-footprint XY box overlaps `point_world`'s `(x, y)` column.
     #[inline]
     pub(crate) fn is_dry_at(&self, point_world: Vec3) -> bool {
         let wow = benilla_assets::coords::bevy_to_wow(point_world);
-        self.index.over(wow[0], wow[1]).is_empty()
+        !self.index.has_wet_box_at(wow[0], wow[1])
     }
 }
 

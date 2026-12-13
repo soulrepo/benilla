@@ -600,7 +600,11 @@ const GC_DEADLINE_SECS: f32 = 2.0;
 
 /// Minimum squared translation delta (yd²) before a moving [`WaterBlendPart`] re-queries the
 /// water plane; skips pure-rotation and sub-centimetre transform propagation churn.
+/// Minimum squared translation delta (yd²) before a moving `WaterBlendPart` re-samples water.
 const WATER_RESAMPLE_DIST_SQ: f32 = 1e-4;
+/// Coarser squared translation delta (0.2 yd) for near-side, non-straddling parts under a dry eye,
+/// so subtle breathing/idle bobbing on anchored attachments does not re-sample water every frame.
+const WATER_DRY_RESAMPLE_DIST_SQ: f32 = 0.04;
 
 /// Marker placed by [`classify_water_side`] on transparent non-WMO M2 batches that qualify for
 /// water-plane side classification, so per-frame transform/layer change scans touch only the
@@ -868,9 +872,12 @@ pub(crate) fn classify_water_side(
         for (e, gt, mut blend, layers, marked, straddling) in set.p3().iter_mut() {
             let layers_changed = layers.is_some_and(|l| l.is_changed());
             let pos = gt.translation();
-            if !layers_changed
-                && pos.distance_squared(blend.last_pos) < WATER_RESAMPLE_DIST_SQ
-            {
+            let dist_sq_gate = if !eye && !marked && !straddling {
+                WATER_DRY_RESAMPLE_DIST_SQ
+            } else {
+                WATER_RESAMPLE_DIST_SQ
+            };
+            if !layers_changed && pos.distance_squared(blend.last_pos) < dist_sq_gate {
                 continue;
             }
             // Dry-land fast skip: when the eye is dry, the part is already near-side and not
@@ -1167,6 +1174,14 @@ pub fn plugin(app: &mut App) {
         .add_observer(visibility::on_add_static_vis_part)
         .add_observer(visibility::on_add_static_aabb)
         .add_observer(visibility::on_add_static_far_side)
+        .add_observer(visibility::on_add_unit_model_part)
+        .add_observer(visibility::on_add_dynamic_vis_feature::<crate::doodad_anim::MatAnim>)
+        .add_observer(visibility::on_add_dynamic_vis_feature::<crate::model_fade::DoodadFade>)
+        .add_observer(visibility::on_add_dynamic_vis_feature::<crate::wmo_portal::WmoGroupVis>)
+        .add_observer(
+            visibility::on_add_dynamic_vis_feature::<crate::exterior_cull::ExteriorScene>,
+        )
+        .add_observer(visibility::on_add_dynamic_vis_feature::<crate::billboard::BillboardCard>)
         .add_systems(
             Update,
             visibility::apply_model_visibility
@@ -1264,6 +1279,12 @@ pub(crate) struct NeverWaterBlend;
 /// `Add` observers into `VisDirtyParts`).
 #[derive(Component)]
 pub(crate) struct StaticWorldVisPart;
+
+/// Marker on creature / GameObject [`ModelPart`]s that carry no distance fade, WMO portal group,
+/// exterior window gate, billboard card, or `MatAnim`: their [`apply_model_visibility`] verdict
+/// depends solely on `DebugState::models` toggles, never on `GlobalTransform` or camera movement.
+#[derive(Component)]
+pub(crate) struct StaticUnitVisPart;
 
 fn mark_wmo_geometry_part(
     mut world: bevy::ecs::world::DeferredWorld,

@@ -51,6 +51,7 @@ type PartItem<'w> = (
 // from per-frame tick scans on `scene_still` frames.
 type ReactivePartFilter = (
     Without<super::StaticWorldVisPart>,
+    Without<super::StaticUnitVisPart>,
     Or<(
         Added<ModelPart>,
         Added<Aabb>,
@@ -89,6 +90,50 @@ pub(super) fn on_add_static_far_side(
     mut dirty: ResMut<VisDirtyParts>,
 ) {
     if statics.contains(trigger.entity) {
+        dirty.0.push(trigger.entity);
+    }
+}
+
+/// Tags newly spawned creature/GameObject [`ModelPart`]s that have no dynamic visibility inputs
+/// with [`super::StaticUnitVisPart`] and queues them for a one-time initial visibility evaluation.
+#[allow(clippy::type_complexity)]
+pub(super) fn on_add_unit_model_part(
+    trigger: On<Add, ModelPart>,
+    candidates: Query<
+        &ModelPart,
+        (
+            Without<DoodadFade>,
+            Without<WmoGroupVis>,
+            Without<crate::exterior_cull::ExteriorScene>,
+            Without<crate::billboard::BillboardCard>,
+            Without<crate::doodad_anim::MatAnim>,
+        ),
+    >,
+    mut dirty: ResMut<VisDirtyParts>,
+    mut commands: Commands,
+) {
+    if let Ok(part) = candidates.get(trigger.entity) {
+        if matches!(part.kind, ModelKind::Creature | ModelKind::GameObject) {
+            commands
+                .entity(trigger.entity)
+                .insert(super::StaticUnitVisPart);
+            dirty.0.push(trigger.entity);
+        }
+    }
+}
+
+/// Strips [`super::StaticUnitVisPart`] if a dynamic visibility component is inserted after
+/// [`ModelPart`] (e.g., `MatAnim` attached via `child.insert(...)` after spawn) and re-queues it.
+pub(super) fn on_add_dynamic_vis_feature<C: Component>(
+    trigger: On<Add, C>,
+    tagged: Query<(), With<super::StaticUnitVisPart>>,
+    mut dirty: ResMut<VisDirtyParts>,
+    mut commands: Commands,
+) {
+    if tagged.contains(trigger.entity) {
+        commands
+            .entity(trigger.entity)
+            .remove::<super::StaticUnitVisPart>();
         dirty.0.push(trigger.entity);
     }
 }
@@ -270,12 +315,14 @@ pub(super) fn apply_model_visibility(
     // Billboard card owners (a model root or a rig joint): a card is a world root, so nothing
     // else carries its owner's hide to it.
     card_owners: Query<Ref<'static, InheritedVisibility>>,
-    // - p0: full parallel walk when scene-wide inputs moved/changed, plus random-access fallback
-    //   for `unmarked` parts under a still scene.
-    // - p1: reactive walk when `scene_still == true` (only touches changed/added non-static parts).
+    // - p0: full parallel walk when `debug` toggles changed, plus random-access lookup for
+    //   `unmarked` / `vis_dirty` parts.
+    // - p1: reactive walk when `scene_still == true` (only touches changed/added dynamic parts).
     // - p2: non-exterior billboard cards whose owner's `InheritedVisibility` may have flipped.
     // - p3: narrow `Changed<MatAnim>` query (archetype-excludes all non-MatAnim entities and also
     //   covers static world doodads that carry `StaticWorldVisPart`).
+    // - p4: moving-camera walk excluding `StaticUnitVisPart` (whose verdict depends only on
+    //   `debug.models` toggles, never on camera position or `GlobalTransform`).
     mut parts: ParamSet<(
         Query<PartRow>,
         Query<PartRow, ReactivePartFilter>,
@@ -287,6 +334,7 @@ pub(super) fn apply_model_visibility(
             ),
         >,
         Query<PartRow, Changed<crate::doodad_anim::MatAnim>>,
+        Query<PartRow, Without<super::StaticUnitVisPart>>,
     )>,
     // A building's MLIQ surfaces: a `WmoGroupVis` but no `ModelPart`, so none of the submesh
     // rules. Split into unfiltered (`p0`, `!scene_still`) and reactive (`p1`, `scene_still`).
@@ -387,14 +435,36 @@ pub(super) fn apply_model_visibility(
                 }
             }
         }
-    } else {
+    } else if debug.is_changed() {
         // Drain `unmarked` and `vis_dirty` so stale entries don't queue up for the next still frame.
         let _ = unmarked.read().last();
         if let Some(ref mut dirty) = vis_dirty {
             dirty.0.clear();
         }
-        // Parallel over every resident model submesh (~100k in a city); every write is change-gated.
+        // Dev model toggles changed: evaluate every resident model submesh including unit parts.
         parts.p0().par_iter_mut().for_each(|item| {
+            eval_part(&ctx, item);
+        });
+    } else {
+        // Camera/view/portals moved without dev toggle changes: evaluate newly spawned/updated
+        // `VisDirtyParts` (e.g. fresh `StaticUnitVisPart`s) and skip all settled `StaticUnitVisPart`
+        // submeshes during the parallel sweep.
+        let _ = unmarked.read().last();
+        unmarked_scratch.clear();
+        if let Some(ref mut dirty) = vis_dirty {
+            if !dirty.0.is_empty() {
+                unmarked_scratch.append(&mut dirty.0);
+            }
+        }
+        if !unmarked_scratch.is_empty() {
+            let mut all = parts.p0();
+            for &e in unmarked_scratch.iter() {
+                if let Ok(item) = all.get_mut(e) {
+                    eval_part(&ctx, item);
+                }
+            }
+        }
+        parts.p4().par_iter_mut().for_each(|item| {
             eval_part(&ctx, item);
         });
     }

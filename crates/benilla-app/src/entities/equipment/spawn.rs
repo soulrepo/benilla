@@ -42,10 +42,17 @@ struct WearerCtx<'a> {
     scale: f32,
 }
 
+/// Companion root parented directly under `pose.joints_root` holding skinned [`RigRider`] meshes
+/// for an anchored item (`NeedsBoneAnchor`): keeps vertex-skinned equipment off the per-frame-mutated
+/// `RigAnchor` transform hierarchy while glows, emitters, trails, and bowstrings ride the anchor.
+#[derive(Component)]
+pub(in crate::entities) struct RiderMeshRoot(pub Entity);
+
 /// Everything under an item root that caches where on the body it sits, re-seated on a move.
 #[derive(bevy::ecs::system::SystemParam)]
 pub(in crate::entities) struct SeatWriters<'w, 's> {
     children: Query<'w, 's, &'static Children>,
+    rider_mesh_roots: Query<'w, 's, &'static RiderMeshRoot>,
     riders: Query<'w, 's, &'static mut crate::portrait::PortraitRider>,
     cards: Query<'w, 's, &'static mut crate::portrait::PortraitBillboard>,
     effects: Query<'w, 's, &'static mut crate::portrait::PortraitEffects>,
@@ -58,6 +65,9 @@ impl SeatWriters<'_, '_> {
     /// the widgets' attach reset. Recursive: glow instances hang two levels down.
     fn reseat(&mut self, root: Entity, bone: u16, attach: u16, delta: Vec3) {
         let mut stack = vec![root];
+        if let Ok(mr) = self.rider_mesh_roots.get(root) {
+            stack.push(mr.0);
+        }
         while let Some(e) = stack.pop() {
             if let Ok(mut r) = self.riders.get_mut(e) {
                 r.bone = bone;
@@ -268,6 +278,9 @@ pub(in crate::entities) fn attach_held_items(
             }
             // A different item, or none: rebuild.
             if let Some(old) = root.take() {
+                if let Ok(mr) = seats.rider_mesh_roots.get(old) {
+                    commands.entity(mr.0).despawn();
+                }
                 commands.entity(old).despawn();
             }
             *root = wants.and_then(|hs| {
@@ -519,86 +532,110 @@ fn spawn_slot(
         }
         benilla_world::rig_anim::RigPose::new(root, &dm.skeleton)
     });
+    // When `root` rides a per-frame-mutated `RigAnchor` (glows, trails, emitters, etc.) but the
+    // item's meshes are palette-skinned via `RigRider`, keep those skinned `Mesh3d` parts under a
+    // stationary companion root on `pose.joints_root` so bone animation does not wake transform
+    // propagation, water classification, or GPU mesh extraction on every equipped weapon/pauldron.
+    let rider_mesh_parent = if needs_anchor && rider.is_some() {
+        let mr = commands
+            .spawn((
+                Transform::IDENTITY,
+                Visibility::default(),
+                benilla_world::model_fade::ParentModel(entity),
+            ))
+            .vis_chain_only()
+            .id();
+        commands.entity(pose.joints_root).add_child(mr);
+        commands.entity(root).insert(RiderMeshRoot(mr));
+        mr
+    } else {
+        root
+    };
     // The slot each part's `MeshTag` carries: the item's own when it has one, as the vertex stage
     // indexes the palette by it and the tint arrives up the `ParentModel` chain (`0x714000`),
     // else the wearer's, which carries the body's tint.
     let rig_slot = item_rig.or(rider).unwrap_or(ctx.rig_slot);
     // Billboard batches spawn as world-root cards below; as children they would sit at the grip.
     let mut billboard_parts = Vec::new();
-    commands.entity(root).with_children(|parent| {
-        for part in parts {
-            if let Some(info) = &part.billboard {
-                billboard_parts.push((info.clone(), part));
-                continue;
-            }
-            // A part joining the unit's fade opens at the ramp's current alpha: it never flashes.
-            let set = item_fade_set(part);
-            let effective = PartFade::resolve(joined, &set);
-            let (init_mat, tag_alpha) = effective.seed(&set, now);
-            // An item with a palette slot draws every part's skinned twin, a slotless one `mesh`.
-            let skinned = item_rig.or(rider).and(part.skinned_mesh.as_ref());
-            let mut child = parent.spawn((
-                Mesh3d(skinned.unwrap_or(&part.mesh).clone()),
-                MeshMaterial3d(init_mat),
-                Transform::default(),
-                ModelPart {
-                    kind: ModelKind::Creature,
-                    blend: part.blend,
-                },
-                // The picker's triangles; the render meshes are `RENDER_WORLD`-only.
-                benilla_world::interact::PickMesh(part.geometry.clone()),
-                // The booth's mirror: the static mesh and steady material at the bone's bind pose.
-                crate::portrait::PortraitRider {
-                    static_mesh: part.mesh.clone(),
-                    material: part.material.clone(),
-                    bone,
-                    offset,
-                    attach: Some(hs.attach),
-                },
-            ));
-            if skinned.is_some() {
-                // The palette replaces the part's world matrix, so its `Aabb` is not where it
-                // draws; and the reference elects a scene object once, at the body root.
-                child.insert((
-                    benilla_world::rig_palette::RigPart(root),
-                    bevy::camera::visibility::NoFrustumCulling,
-                ));
-            }
-            // Lit as its wearer, whose light collector an equipped item aliases
-            // (`[item+0x3b8] = [wearer+0x3b8]`, `0x718960`). Every part gets a tag, interior
-            // variant or not, so the tint and the ground shade reach it.
-            child.insert(MeshTag(benilla_world::mesh_tag::spawn_tag(
-                rig_slot, tag_alpha,
-            )));
-            // The build-time bound, as the render mesh is `RENDER_WORLD`-only; none when skinned.
-            if let (None, Some(aabb)) = (skinned, part.aabb) {
-                child.insert(aabb);
-            }
-            if let Some(lit) = part_interior_lit(
-                &part.material,
-                part.material_interior.as_ref(),
-                part.material_interior_bake.as_ref(),
-                ctx.body_center.unwrap_or(dm.bake_center_local),
-                entity,
-            ) {
-                child.insert(lit);
-            }
-            // The authored alpha, `colourAlpha × weight` (`0x707680`), pinned to the file's first
-            // sequence and composed into the tag in the unit lane's order.
-            if let Some(anim) = &part.alpha_anim {
-                // A flexing prop's alpha follows its own player.
-                child.insert(if flexes {
-                    benilla_world::doodad_anim::MatAnim::following(anim.clone(), root)
-                } else {
-                    benilla_world::doodad_anim::MatAnim::resting(anim.clone())
-                });
-            }
-            if part.uv_loops().animates() {
-                child.insert(benilla_world::doodad_anim::AnimMatPart);
-            }
-            effective.dress(&mut child, &set);
+    for part in parts {
+        if let Some(info) = &part.billboard {
+            billboard_parts.push((info.clone(), part));
+            continue;
         }
-    });
+        // A part joining the unit's fade opens at the ramp's current alpha: it never flashes.
+        let set = item_fade_set(part);
+        let effective = PartFade::resolve(joined, &set);
+        let (init_mat, tag_alpha) = effective.seed(&set, now);
+        // An item with a palette slot draws every part's skinned twin, a slotless one `mesh`.
+        let skinned = item_rig.or(rider).and(part.skinned_mesh.as_ref());
+        let part_parent = if skinned.is_some() && rider.is_some() {
+            rider_mesh_parent
+        } else {
+            root
+        };
+        let mut child = commands.spawn((
+            Mesh3d(skinned.unwrap_or(&part.mesh).clone()),
+            MeshMaterial3d(init_mat),
+            Transform::default(),
+            ModelPart {
+                kind: ModelKind::Creature,
+                blend: part.blend,
+            },
+            // The picker's triangles; the render meshes are `RENDER_WORLD`-only.
+            benilla_world::interact::PickMesh(part.geometry.clone()),
+            // The booth's mirror: the static mesh and steady material at the bone's bind pose.
+            crate::portrait::PortraitRider {
+                static_mesh: part.mesh.clone(),
+                material: part.material.clone(),
+                bone,
+                offset,
+                attach: Some(hs.attach),
+            },
+        ));
+        if skinned.is_some() {
+            // The palette replaces the part's world matrix, so its `Aabb` is not where it
+            // draws; and the reference elects a scene object once, at the body root.
+            child.insert((
+                benilla_world::rig_palette::RigPart(root),
+                bevy::camera::visibility::NoFrustumCulling,
+            ));
+        }
+        // Lit as its wearer, whose light collector an equipped item aliases
+        // (`[item+0x3b8] = [wearer+0x3b8]`, `0x718960`). Every part gets a tag, interior
+        // variant or not, so the tint and the ground shade reach it.
+        child.insert(MeshTag(benilla_world::mesh_tag::spawn_tag(
+            rig_slot, tag_alpha,
+        )));
+        // The build-time bound, as the render mesh is `RENDER_WORLD`-only; none when skinned.
+        if let (None, Some(aabb)) = (skinned, part.aabb) {
+            child.insert(aabb);
+        }
+        if let Some(lit) = part_interior_lit(
+            &part.material,
+            part.material_interior.as_ref(),
+            part.material_interior_bake.as_ref(),
+            ctx.body_center.unwrap_or(dm.bake_center_local),
+            entity,
+        ) {
+            child.insert(lit);
+        }
+        // The authored alpha, `colourAlpha × weight` (`0x707680`), pinned to the file's first
+        // sequence and composed into the tag in the unit lane's order.
+        if let Some(anim) = &part.alpha_anim {
+            // A flexing prop's alpha follows its own player.
+            child.insert(if flexes {
+                benilla_world::doodad_anim::MatAnim::following(anim.clone(), root)
+            } else {
+                benilla_world::doodad_anim::MatAnim::resting(anim.clone())
+            });
+        }
+        if part.uv_loops().animates() {
+            child.insert(benilla_world::doodad_anim::AnimMatPart);
+        }
+        effective.dress(&mut child, &set);
+        let child_id = child.id();
+        commands.entity(part_parent).add_child(child_id);
+    }
     // The billboard cards: world-root entities following `root`, which they despawn with.
     for (info, part) in billboard_parts {
         // The booths mirror only the unit's descendants, so the card's mirror sits under `root`,
