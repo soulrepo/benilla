@@ -569,7 +569,7 @@ pub(super) fn install_in_game(lua: &Lua) -> mlua::Result<()> {
     Ok(())
 }
 
-mod layout;
+pub(super) mod layout;
 mod paint;
 mod text;
 
@@ -1017,7 +1017,7 @@ pub(super) fn region_ladder_context(lua: &Lua, rh: RegionHandle) -> (String, Str
 }
 
 /// Bit-exact size equality, the layout gate's own test, so a setter's no-op check agrees with it.
-pub(super) fn size_bits_eq(a: Option<(Len, Len)>, b: Option<(Len, Len)>) -> bool {
+pub(in crate::script) fn size_bits_eq(a: Option<(Len, Len)>, b: Option<(Len, Len)>) -> bool {
     match (a, b) {
         (None, None) => true,
         (Some((aw, ah)), Some((bw, bh))) => aw.bits() == bw.bits() && ah.bits() == bh.bits(),

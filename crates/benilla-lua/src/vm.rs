@@ -191,6 +191,12 @@ pub struct Vm {
     bufs: Vec<Vec<u8>>,
     /// The base library's `next`: a generic `for` over it steps the table in place.
     pub(crate) builtin_next: Value,
+    /// The base library's `ipairs`: a generic `for` over it steps the table array in place.
+    pub(crate) builtin_ipairs: Value,
+    /// Cached `_G` hash-node slot indices for the first two keys of [`Self::call_with_globals`]
+    /// (typically `this` and `arg1`) so steady-state `OnUpdate`/`OnEvent` calls avoid re-hashing
+    /// `_G` on entry.
+    global_slots: [(StrRef, usize); 2],
     pub globals: TableRef,
     pub registry: TableRef,
     pub names: Names,
@@ -476,6 +482,8 @@ impl Vm {
             concat_buf: Vec::new(),
             bufs: Vec::new(),
             builtin_next: Value::Nil,
+            builtin_ipairs: Value::Nil,
+            global_slots: [(StrRef { id: 0, hash: 0 }, usize::MAX); 2],
             globals,
             registry,
             names,
@@ -761,11 +769,20 @@ impl Vm {
             // raise or invoke metamethods — swap each key in one hash probe and remember its slot
             // for O(1) restore, cutting `_G` hash probes from 3N to N.
             for (i, &(k, v)) in globals.iter().enumerate() {
-                let (slot, old) = self
-                    .heap
-                    .table_mut(self.globals)
-                    .swap_str(Value::Str(k), v)
-                    .unwrap_or((usize::MAX, Value::Nil));
+                let gtbl = self.heap.table_mut(self.globals);
+                let (slot, old) = if i < self.global_slots.len()
+                    && self.global_slots[i].0 == k
+                    && self.global_slots[i].1 != usize::MAX
+                {
+                    gtbl.swap_str_at(self.global_slots[i].1, Value::Str(k), v)
+                        .unwrap_or((usize::MAX, Value::Nil))
+                } else {
+                    gtbl.swap_str(Value::Str(k), v)
+                        .unwrap_or((usize::MAX, Value::Nil))
+                };
+                if i < self.global_slots.len() {
+                    self.global_slots[i] = (k, slot);
+                }
                 if i < fast_slots.len() {
                     fast_slots[i] = slot;
                 }
@@ -1874,7 +1891,8 @@ impl Vm {
             unreachable!("a native")
         };
         let f = *f;
-        let host = host.clone();
+        let host_ptr: Option<*const dyn Fn(&mut Vm, usize) -> Result<usize, LuaError>> =
+            host.as_ref().map(std::rc::Rc::as_ptr);
         let base = func_idx + 1;
         self.top = base + nargs;
         self.checkstack(self.top, LUA_MINSTACK);
@@ -1894,8 +1912,11 @@ impl Vm {
             boundary: false,
         });
         let id = self.identity();
-        let r = match host {
-            Some(h) => h(self, nargs),
+        let r = match host_ptr {
+            // SAFETY: `fref` is pushed onto `self.frames` above and marked as a GC root for the
+            // entire duration of this call, so the `Rc<dyn Fn>` stored inside `FuncObj::Native`
+            // stays alive and its heap allocation does not move even if `self.heap.funcs` grows.
+            Some(h) => unsafe { (&*h)(self, nargs) },
             None => f(self, nargs),
         };
         self.check_identity(id);
@@ -2446,6 +2467,7 @@ impl Vm {
         // The generic `for` fast path compares against it by identity: a freed `next` whose id
         // a new function took would step a table without calling that function.
         roots.push(self.builtin_next);
+        roots.push(self.builtin_ipairs);
         let open: Vec<u32> = self.open.iter().map(|&(_, u)| u).collect();
         // Names live forever: the VM reads them by id, so a freed one would come back under
         // another.
@@ -3456,6 +3478,38 @@ impl Vm {
                         let nv = nvar as usize;
                         let ctl = a as usize + 2;
                         let cb = ctl + nv;
+                        // The built-in `ipairs` over a table, stepped without a call when no
+                        // `Proto::clears` is active and the loop binds 1 or 2 variables.
+                        if !SLOW
+                            && (nv == 1 || nv == 2)
+                            && r!(a) == self.builtin_ipairs
+                            && !self.builtin_ipairs.is_nil()
+                        {
+                            if let (V::Table(t), V::Num(n)) =
+                                (r!(a + 1).unpack(), r!(ctl).unpack())
+                            {
+                                let next_n = n + 1.0;
+                                let v = self.heap.table(t).get_int(crate::api::c_int(next_n));
+                                if !v.is_nil() {
+                                    r!(ctl) = Value::Num(next_n);
+                                    if nv == 2 {
+                                        r!(ctl + 1) = v;
+                                    }
+                                    // SAFETY: a `TForLoop` is always followed by its `Jmp`.
+                                    let Op::Jmp(back) = (unsafe { *ip }) else {
+                                        unreachable!()
+                                    };
+                                    jump!(1 + back);
+                                } else {
+                                    r!(ctl) = Value::Nil;
+                                    if nv == 2 {
+                                        r!(ctl + 1) = Value::Nil;
+                                    }
+                                    skip!(1);
+                                }
+                                continue;
+                            }
+                        }
                         // The built-in `next` over a table, stepped without a call: what the
                         // call would do, minus the frame. An invalid key takes the call, which
                         // raises from inside `next` as before.
@@ -3470,14 +3524,16 @@ impl Vm {
                                     // down to `cb`, nil past those given; those then copy into
                                     // the variables. A body can read past its variables
                                     // (`Proto::clears`).
-                                    if !SLOW && nv == 2 {
-                                        // Normal `for k, v in pairs(t) do` with no `Proto::clears`
-                                        // active (`self.clear_below == 0`): write the two loop
+                                    if !SLOW && (nv == 1 || nv == 2) {
+                                        // Normal `for k [, v] in pairs(t) do` with no `Proto::clears`
+                                        // active (`self.clear_below == 0`): write the loop
                                         // variables directly without touching scratch slots above.
                                         match step {
                                             Some((k, v)) => {
                                                 r!(ctl) = k;
-                                                r!(ctl + 1) = v;
+                                                if nv == 2 {
+                                                    r!(ctl + 1) = v;
+                                                }
                                                 // SAFETY: a `TForLoop` is always followed by its `Jmp`.
                                                 let Op::Jmp(back) = (unsafe { *ip }) else {
                                                     unreachable!()
@@ -3486,7 +3542,9 @@ impl Vm {
                                             }
                                             None => {
                                                 r!(ctl) = Value::Nil;
-                                                r!(ctl + 1) = Value::Nil;
+                                                if nv == 2 {
+                                                    r!(ctl + 1) = Value::Nil;
+                                                }
                                                 skip!(1);
                                             }
                                         }

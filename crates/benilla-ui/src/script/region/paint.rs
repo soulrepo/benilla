@@ -19,22 +19,28 @@ pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
     // unclamped (`0x79b638`, `0x79cc28`); `GetAlpha` reads it times the double 1/255 (`0x79b754`).
     m.set(
         "SetAlpha",
-        lua.create_function(|lua, (this, alpha): (Table, Value)| {
-            let rh = region_handle_of(lua, &this)?;
-            let Some(alpha) = lua.coerce_number(alpha)? else {
-                return Err(usage(lua, &this, "SetAlpha(alpha)"));
+        lua.create_app_function_mut::<Model, _>("SetAlpha", |model, vm, nargs| {
+            let rh = super::raw_region_handle(model, vm, nargs)?;
+            let Some(alpha) = vm.args(nargs).get(1).and_then(|&v| vm.tonumber(v)) else {
+                let who = model
+                    .arena
+                    .region(rh)
+                    .and_then(|r| r.name.as_deref())
+                    .unwrap_or("<unnamed>");
+                return Err(mlua::Error::runtime(format!(
+                    "Usage: {who}:SetAlpha(alpha)"
+                )));
             };
             let byte = crate::color::wrap_alpha_byte(alpha);
-            let mut model = lua.app_data_mut::<Model>().expect("model");
             if model
                 .region_data
                 .get(&rh)
                 .is_some_and(|d| d.alpha == Some(byte))
             {
-                return Ok(());
+                return Ok(0);
             }
             model.region_data.entry(rh).or_default().alpha = Some(byte);
-            Ok(())
+            Ok(0)
         })?,
     )?;
 
@@ -60,33 +66,29 @@ pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
     // (`ActionButton.lua:274-281`) leans on it: a ring `ActionButton_ShowGrid` dimmed stays dim.
     m.set(
         "SetVertexColor",
-        lua.create_function(
-            |lua, (this, r, g, b, a): (Table, Value, Value, Value, Value)| {
-                let given = crate::script::object::alpha_arg(lua, &a).is_some();
-                let c = crate::script::object::colour_args(lua, &r, &g, &b, &a);
-                let rh = region_handle_of(lua, &this)?;
-                let mut model = lua.app_data_mut::<Model>().expect("model");
-                if let Some(d) = model.region_data.get(&rh) {
-                    let target = if given {
-                        c
-                    } else {
-                        c.with_alpha(d.vertex_color_or_white().a)
-                    };
-                    if d.gradient.is_none()
-                        && d.vertex_color == Some(target)
-                        && !d.font_mask.has(super::super::FontMask::COLOR)
-                    {
-                        return Ok(());
-                    }
+        lua.create_app_function_mut::<Model, _>("SetVertexColor", |model, vm, nargs| {
+            let rh = super::raw_region_handle(model, vm, nargs)?;
+            let (c, given) = crate::script::object::raw_colour_args(vm, nargs);
+            if let Some(d) = model.region_data.get(&rh) {
+                let target = if given {
+                    c
+                } else {
+                    c.with_alpha(d.vertex_color_or_white().a)
+                };
+                if d.gradient.is_none()
+                    && d.vertex_color == Some(target)
+                    && !d.font_mask.has(super::super::FontMask::COLOR)
+                {
+                    return Ok(0);
                 }
-                let d = model.region_data.entry(rh).or_default();
-                let kept = d.vertex_color_or_white().a;
-                d.set_vertex_color(Some(if given { c } else { c.with_alpha(kept) }));
-                // The slot `SetTextColor` writes on a FontString, so it overrides the font object.
-                d.font_mask.clear(super::super::FontMask::COLOR);
-                Ok(())
-            },
-        )?,
+            }
+            let d = model.region_data.entry(rh).or_default();
+            let kept = d.vertex_color_or_white().a;
+            d.set_vertex_color(Some(if given { c } else { c.with_alpha(kept) }));
+            // The slot `SetTextColor` writes on a FontString, so it overrides the font object.
+            d.font_mask.clear(super::super::FontMask::COLOR);
+            Ok(0)
+        })?,
     )?;
 
     // GetVertexColor (`0x79aa50`): white when never set, and under a gradient (`0x77f8c0` answers

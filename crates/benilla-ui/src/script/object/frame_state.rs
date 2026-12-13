@@ -52,14 +52,38 @@ pub(in crate::script) fn type_chain(kind: FrameKind) -> &'static [&'static str] 
 /// Populate `m`'s visibility, hierarchy, strata, backdrop and input methods.
 pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
     // Show / Hide / visibility. No `SetShown`: no 1.12 method table registers it.
-    m.set(
-        "Show",
-        lua.create_function(|lua, this: Table| set_shown(lua, &this, true))?,
-    )?;
-    m.set(
-        "Hide",
-        lua.create_function(|lua, this: Table| set_shown(lua, &this, false))?,
-    )?;
+    for (name, shown) in [("Show", true), ("Hide", false)] {
+        m.set(
+            name,
+            lua.create_fast_fallback::<Model, _, _>(
+                name,
+                move |model, vm, nargs| {
+                    let h = raw_frame_handle(model, vm, nargs)?;
+                    let Some(f) = model.arena.frame(h) else {
+                        return Ok(Some(0));
+                    };
+                    if f.shown == shown && f.kind != FrameKind::GameTooltip {
+                        let noop = if shown {
+                            !model.arena.show_gate(h)
+                        } else {
+                            !f.effective_visible
+                        };
+                        if noop {
+                            return Ok(Some(0));
+                        }
+                    }
+                    Ok(None)
+                },
+                move |lua, args| {
+                    let Some(Value::Table(this)) = args.front() else {
+                        return Err(mlua::Error::runtime(super::ERR_NON_TABLE));
+                    };
+                    set_shown(lua, this, shown)?;
+                    Ok(MultiValue::new())
+                },
+            )?,
+        )?;
+    }
     m.set(
         "IsShown",
         lua.create_app_function::<Model, _>("IsShown", |model, vm, nargs| {

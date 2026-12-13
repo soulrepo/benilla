@@ -44,9 +44,11 @@ pub(super) fn cursor_position(model: &super::Model) -> (f64, f64) {
 pub(super) fn install(lua: &mlua::Lua) -> mlua::Result<()> {
     lua.globals().set(
         "GetCursorPosition",
-        lua.create_function(|lua, ()| {
-            let model = lua.app_data_ref::<super::Model>().expect("model app_data");
-            Ok(cursor_position(&model))
+        lua.create_app_function::<super::Model, _>("GetCursorPosition", |model, vm, _nargs| {
+            let (x, y) = cursor_position(model);
+            vm.push(mlua::benilla_lua::Value::Num(x));
+            vm.push(mlua::benilla_lua::Value::Num(y));
+            Ok(2)
         })?,
     )?;
 
@@ -54,19 +56,23 @@ pub(super) fn install(lua: &mlua::Lua) -> mlua::Result<()> {
     // its frame object (not its name), or nil.
     lua.globals().set(
         "GetMouseFocus",
-        lua.create_function(|lua, ()| {
-            let id = {
-                let mut model = lua.app_data_mut::<super::Model>().expect("model app_data");
-                // A frame destroyed since the hover answers nil.
-                model
-                    .mouseover
-                    .filter(|&h| model.arena.frame(h).is_some())
-                    .map(|h| model.frame_id(h))
-            };
+        lua.create_app_function_mut::<super::Model, _>("GetMouseFocus", |model, vm, _nargs| {
+            let id = model
+                .mouseover
+                .filter(|&h| model.arena.frame(h).is_some())
+                .map(|h| model.frame_id(h));
             match id {
-                Some(id) => Ok(Value::Table(super::object::frame_wrapper(lua, id)?)),
-                None => Ok(Value::Nil),
+                Some(id) => {
+                    let wk = vm.str(super::REG_WRAPPERS.as_bytes());
+                    let Some(wt) = vm.heap.table(vm.registry).get_str(wk).as_table() else {
+                        return Err(mlua::Error::runtime("wrappers registry missing"));
+                    };
+                    let v = super::object::raw_frame_wrapper(model, vm, wt, id)?;
+                    vm.push(v);
+                }
+                None => vm.push(mlua::benilla_lua::Value::Nil),
             }
+            Ok(1)
         })?,
     )?;
     Ok(())

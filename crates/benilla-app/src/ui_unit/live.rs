@@ -17,8 +17,8 @@ use benilla_ui::script::live::LiveAsk;
 use benilla_ui::script::{
     ControlBypassQuery, DefaultLanguageQuery, FarSightOnQuery, HeldCandidatesQuery,
     KnownLanguagesQuery, LiveCandidate, LiveCandidates, PlayerFactionMasksQuery, RelationQuery,
-    UnitHeld, UnitHeldQuery, UnitReach, UnitReachQuery, UnitRelations, UnitStateAnswer,
-    UnitStateQuery,
+    UnitHeld, UnitHeldQuery, UnitPresence, UnitPresenceQuery, UnitReach, UnitReachQuery,
+    UnitRelations, UnitStateAnswer, UnitStateQuery,
 };
 
 use benilla_ui::script::UnitState;
@@ -322,28 +322,69 @@ impl UnitFeedLive<'_, '_> {
     /// Whether `q` names a unit held as of here, with the legs a reader takes beside the object:
     /// built from the descriptor and the relation inputs alone, nothing copied; `None` for a guid
     /// held as no unit.
-    fn unit_held(&self, q: &UnitStateQuery) -> Option<UnitHeld> {
+    fn unit_held(&self, q: &UnitHeldQuery) -> Option<UnitHeld> {
+        let s = &q.state;
         let entity = self
             .index
             .as_deref()
-            .and_then(|i| i.0.get(&q.guid).copied());
-        let Some(store) = self.stores.at(q.guid, entity) else {
+            .and_then(|i| i.0.get(&s.guid).copied());
+        let Some(store) = self.stores.at(s.guid, entity) else {
             return Some(UnitHeld::Unheld);
         };
         if !store.is_unit() {
             return None;
         }
         // `"player"` carries no reaction toward itself; any other token the unit's toward us
-        // (`0x5167e0`), plus one.
-        let reaction = if q.player {
+        // (`0x5167e0`), plus one. Skip roster clone + reaction math when the caller never reads it.
+        let reaction = if !q.need_reaction || s.player {
             0
         } else {
-            let unit = self.relations.unit_of(q.guid, store);
+            let unit = self.relations.unit_of(s.guid, store);
             super::unit_reaction(&self.rel(self.roster().as_ref()), &unit, self.me().as_ref())
         };
         Some(UnitHeld::Held {
-            is_player: q.player || benilla_protocol::guid::is_player(q.guid),
+            is_player: s.player || benilla_protocol::guid::is_player(s.guid),
             reaction,
+        })
+    }
+
+    /// Zero-allocation presence flags for `UnitExists`/`UnitIsVisible`/`UnitIsPlayer`/
+    /// `UnitIsConnected`/`UnitInRaid`, matching [`Self::unit_state`] without allocating strings.
+    fn unit_presence(&self, q: &UnitPresenceQuery) -> Option<UnitPresence> {
+        let entity = self
+            .index
+            .as_deref()
+            .and_then(|i| i.0.get(&q.guid).copied());
+        if let Some(store) = self.stores.at(q.guid, entity) {
+            if !store.is_unit() {
+                return None;
+            }
+            return Some(UnitPresence {
+                exists: true,
+                has_object: true,
+                is_player: q.player || benilla_protocol::guid::is_player(q.guid),
+                is_connected: true,
+            });
+        }
+        let group = self.state.group.as_deref()?;
+        let as_of = self.group_as_of(group);
+        let me = self.player().map(|(_, store)| store);
+        let me_guid = self.relations.me_guid();
+        let exists = as_of.member_or_pet(q.guid, me_guid.map(|g| (g, me.map(|m| &m.0))), |g| {
+            self.held(g).map(|(_, store)| &store.0)
+        });
+        let (is_connected, is_player) = if let Some(record) = as_of.member_record(q.guid) {
+            (record.is_online(), true)
+        } else if as_of.pet_record(q.guid).is_some() {
+            (true, false)
+        } else {
+            (false, false)
+        };
+        Some(UnitPresence {
+            exists,
+            has_object: false,
+            is_player,
+            is_connected,
         })
     }
 
@@ -434,7 +475,8 @@ impl UnitRelations for UnitFeedLive<'_, '_> {
 
 impl crate::script_calls::live::LiveFamily for UnitFeedLive<'_, '_> {
     fn answer(&mut self, ask: &mut LiveAsk<'_>) -> bool {
-        ask.answer(|q: &UnitHeldQuery| self.unit_held(&q.0))
+        ask.answer(|q: &UnitPresenceQuery| self.unit_presence(q))
+            || ask.answer(|q: &UnitHeldQuery| self.unit_held(q))
             || ask.answer(|q: &UnitStateQuery| self.unit_state(q))
             || ask.answer(|_: &HeldCandidatesQuery| self.candidates())
             || ask.answer(|q: &RelationQuery| Some(q.answer(&*self)))

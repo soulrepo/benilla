@@ -13,7 +13,8 @@ use super::super::stat_read::read_self;
 use super::super::Model;
 use super::{
     check_unit_token, classification_word, grey_band, level_is_hidden_at, names_self,
-    object_predicate, read_identity, read_object, read_record, unit_is_grey, unit_predicate,
+    object_predicate, presence_of, presence_predicate, read_identity, read_object,
+    read_object_with_reaction, read_record, unit_guid_of, unit_is_grey, unit_predicate,
     unknownobject, with_object, with_unit, PlayerRecord, SelectionRequest,
 };
 
@@ -62,7 +63,7 @@ pub(in crate::script) fn install(lua: &Lua) -> mlua::Result<()> {
         "UnitExists",
         lua.create_function(|lua, token: Value| {
             let token = optional_string(lua, &token);
-            unit_predicate(lua, &token, |u| u.exists)
+            presence_predicate(lua, &token, |p| p.exists)
         })?,
     )?;
 
@@ -72,7 +73,7 @@ pub(in crate::script) fn install(lua: &Lua) -> mlua::Result<()> {
         "UnitIsVisible",
         lua.create_function(|lua, token: Value| {
             let token = optional_string(lua, &token);
-            unit_predicate(lua, &token, |u| u.has_object)
+            presence_predicate(lua, &token, |p| p.has_object)
         })?,
     )?;
 
@@ -235,7 +236,7 @@ pub(in crate::script) fn install(lua: &Lua) -> mlua::Result<()> {
                 .and_then(|t| read_record(lua, t, |_, r| r.rank))
                 .unwrap_or(0);
             let Some((hidden, level, has_object, guid)) = token.as_deref().and_then(|t| {
-                read_object(lua, t, |u, o| {
+                read_object_with_reaction(lua, t, |u, o| {
                     let level = o.level();
                     let hidden = level_is_hidden_at(u, level, rank, player_level);
                     (hidden, level, u.has_object, u.guid)
@@ -372,7 +373,7 @@ pub(in crate::script) fn install(lua: &Lua) -> mlua::Result<()> {
             // The record's civilian flag is read off the name cache as the call runs.
             Ok(flag(unit.is_some_and(|t| {
                 let civilian = read_record(lua, &t, |_, r| r.civilian).unwrap_or(false);
-                read_object(lua, &t, |u, o| {
+                read_object_with_reaction(lua, &t, |u, o| {
                     super::civilian_kill_of(u, civilian, o, player_level)
                 }) == Some(true)
             })))
@@ -393,7 +394,7 @@ pub(in crate::script) fn install(lua: &Lua) -> mlua::Result<()> {
         "UnitIsPlayer",
         lua.create_function(|lua, token: Value| {
             let token = optional_string(lua, &token);
-            unit_predicate(lua, &token, |u| u.is_player)
+            presence_predicate(lua, &token, |p| p.is_player)
         })?,
     )?;
     // UnitIsPlusMob(unit) (`0x516d40`): `UNIT_FIELD_FLAGS` bit 0x40, never the creature rank
@@ -438,8 +439,7 @@ pub(in crate::script) fn install(lua: &Lua) -> mlua::Result<()> {
             let model = lua.app_data_ref::<Model>().expect("model app_data");
             let guid = |t: &Option<String>| {
                 t.as_deref()
-                    .and_then(|t| super::view(lua, &model, t))
-                    .map_or(0, |u| u.guid)
+                    .map_or(0, |t| unit_guid_of(lua, &model, t))
             };
             let (ga, gb) = (guid(&a), guid(&b));
             Ok(flag(ga != 0 && ga == gb))
@@ -547,16 +547,16 @@ pub(in crate::script) fn install(lua: &Lua) -> mlua::Result<()> {
             check_unit_token(&token)?;
             let model = lua.app_data_ref::<Model>().expect("model app_data");
             let hit = token
-                .as_ref()
-                .and_then(|t| super::view(lua, &model, t))
-                .filter(|u| u.exists && u.guid != 0)
-                .is_some_and(|u| match roster_read::live_membership(lua, u.guid) {
+                .as_deref()
+                .and_then(|t| presence_of(lua, &model, t))
+                .filter(|&(guid, p)| p.exists && guid != 0)
+                .is_some_and(|(guid, _)| match roster_read::live_membership(lua, guid) {
                     Some(m) => m.raid,
                     None => model
                         .party
                         .raid
                         .iter()
-                        .any(|m| m.guid != 0 && m.guid == u.guid),
+                        .any(|m| m.guid != 0 && m.guid == guid),
                 });
             Ok(flag(hit))
         })?,
@@ -615,7 +615,7 @@ pub(in crate::script) fn install(lua: &Lua) -> mlua::Result<()> {
                 token,
                 r#"Usage: UnitIsConnected("unit")"#,
             )?);
-            unit_predicate(lua, &token, |u| u.is_connected)
+            presence_predicate(lua, &token, |p| p.is_connected)
         })?,
     )?;
     g.set(

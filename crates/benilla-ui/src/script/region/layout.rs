@@ -249,7 +249,7 @@ pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
 
 /// The region's layout scale, its owner frame's effective scale (1 for an orphan), which the edge
 /// and centre getters divide by.
-fn owner_scale(model: &Model, rh: crate::widget::RegionHandle) -> f32 {
+pub(in crate::script) fn owner_scale(model: &Model, rh: crate::widget::RegionHandle) -> f32 {
     model
         .arena
         .region(rh)

@@ -67,8 +67,7 @@ pub(crate) fn store_text_of(lua: &Lua, this: &Table, text: Option<String>) -> ml
 }
 
 /// [`store_text_of`] by handle, the tail Lua's `SetText` shares.
-fn store_text(lua: &Lua, rh: crate::widget::RegionHandle, text: Option<String>) {
-    let mut model = lua.app_data_mut::<Model>().expect("model");
+fn store_text_in(model: &mut Model, rh: crate::widget::RegionHandle, text: Option<String>) {
     // The grammar rewrite and the separator pass run before the same-text test (`0x771d98`,
     // `0x771d9f`, `0x771dea`).
     let text = text.map(|t| model.localized_text(t));
@@ -96,30 +95,83 @@ fn store_text(lua: &Lua, rh: crate::widget::RegionHandle, text: Option<String>) 
     }
 }
 
+fn store_text(lua: &Lua, rh: crate::widget::RegionHandle, text: Option<String>) {
+    let mut model = lua.app_data_mut::<Model>().expect("model");
+    store_text_in(&mut model, rh, text);
+}
+
 /// Install the FontString methods into `m`.
 pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
     m.set(
         "SetText",
-        lua.create_function(|lua, (this, text): (Table, mlua::Value)| {
-            let rh = region_handle_of(lua, &this)?;
+        lua.create_app_function_mut::<Model, _>("SetText", |model, vm, nargs| {
+            let id = match Lua::receiver_of(vm, nargs) {
+                mlua::Receiver::NotTable => {
+                    return Err(mlua::Error::runtime(crate::script::object::ERR_NON_TABLE));
+                }
+                mlua::Receiver::NoObject => {
+                    return Err(mlua::Error::runtime(crate::script::object::ERR_NO_OBJECT));
+                }
+                mlua::Receiver::Object(p) => p as u32,
+            };
+            let &rh = model
+                .id_to_region
+                .get(&id)
+                .filter(|&&rh| {
+                    model
+                        .arena
+                        .region(rh)
+                        .is_some_and(|r| r.kind == crate::widget::RegionKind::FontString)
+                })
+                .ok_or_else(|| mlua::Error::runtime(crate::script::object::ERR_WRONG_TYPE))?;
             // A string with no font raises before its argument is read and sets nothing
             // (`0x79d7e5`, `0x79d810`), naming the receiver or `<unnamed>`.
-            let fonted = {
-                let model = lua.app_data_ref::<Model>().expect("model");
-                crate::script::font_block::has_font(&model, rh)
-            };
-            if !fonted {
-                return Err(mlua::Error::runtime(format!(
-                    "{}:SetText(): Font not set",
-                    crate::script::binding_abi::name_of(lua, &this)
-                )));
+            if !crate::script::font_block::has_font(model, rh) {
+                let who = model
+                    .arena
+                    .region(rh)
+                    .and_then(|r| r.name.as_deref())
+                    .unwrap_or("<unnamed>");
+                return Err(mlua::Error::runtime(format!("{who}:SetText(): Font not set")));
             }
             // `lua_tostring` (`0x79d81f`) answers NULL for anything but a string or a number
-            // (`0x6f36c5`), and `0x771d80(NULL, 1)` empties the text: a boolean or a table clears
-            // as nil does and never raises. Lossy, as a Lua string is bytes.
-            let text = crate::script::binding_abi::optional_string(lua, &text);
-            store_text(lua, rh, text);
-            Ok(())
+            // (`0x6f36c5`), and `0x771d80(NULL, 1)` empties the text.
+            let arg = vm
+                .args(nargs)
+                .get(1)
+                .copied()
+                .unwrap_or(mlua::benilla_lua::Value::Nil);
+            let sref = match arg.unpack() {
+                mlua::benilla_lua::value::V::Str(s) => Some(s),
+                mlua::benilla_lua::value::V::Num(_) => {
+                    let sr = vm.tostr(arg);
+                    if vm.heap.take_oom() {
+                        return Err(mlua::Error::MemoryError("not enough memory".into()));
+                    }
+                    sr
+                }
+                _ => None,
+            };
+            if let Some(sr) = sref {
+                let bytes = vm.heap.str(sr);
+                // Zero-allocation fast path: when neither European number swap nor grammar escapes
+                // apply and the stored bytes already match with no active alpha gradient, return
+                // without allocating a String.
+                if !model.european_numbers && !bytes.contains(&b'|') {
+                    if let Some(existing) = model.region_data.get(&rh) {
+                        if existing.alpha_gradient.is_none()
+                            && existing.text.as_deref().map(str::as_bytes) == Some(bytes)
+                        {
+                            return Ok(0);
+                        }
+                    }
+                }
+                let text = String::from_utf8_lossy(bytes).into_owned();
+                store_text_in(model, rh, Some(text));
+            } else {
+                store_text_in(model, rh, None);
+            }
+            Ok(0)
         })?,
     )?;
 

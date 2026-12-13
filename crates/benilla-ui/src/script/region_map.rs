@@ -315,6 +315,362 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
                     Ok(1)
                 })?
             }
+            "ClearAllPoints" => {
+                lua.create_app_function_mut::<Model, _>("ClearAllPoints", |model, vm, nargs| {
+                    let id = match Lua::receiver_of(vm, nargs) {
+                        mlua::Receiver::NotTable => {
+                            return Err(mlua::Error::runtime(super::object::ERR_NON_TABLE));
+                        }
+                        mlua::Receiver::NoObject => {
+                            return Err(mlua::Error::runtime(super::object::ERR_NO_OBJECT));
+                        }
+                        mlua::Receiver::Object(p) => p as u32,
+                    };
+                    if let Some(&h) = model.id_to_frame.get(&id) {
+                        let cleared = model
+                            .layout_inputs
+                            .get_mut(&h)
+                            .is_some_and(|input| input.anchors.clear());
+                        if let Some(rec) = model.drag_authored.get_mut(&h) {
+                            rec.0.clear();
+                        }
+                        if cleared {
+                            model.touch_layout_frame(h);
+                        }
+                        Ok(0)
+                    } else if let Some(&rh) = model.id_to_region.get(&id) {
+                        super::region::layout::clear_points(model, rh);
+                        Ok(0)
+                    } else {
+                        Err(mlua::Error::runtime(super::object::ERR_WRONG_TYPE))
+                    }
+                })?
+            }
+            "SetWidth" | "SetHeight" => {
+                let is_width = name == "SetWidth";
+                let usage_sig = if is_width {
+                    "SetWidth(width)"
+                } else {
+                    "SetHeight(height)"
+                };
+                lua.create_app_function_mut::<Model, _>(name, move |model, vm, nargs| {
+                    let id = match Lua::receiver_of(vm, nargs) {
+                        mlua::Receiver::NotTable => {
+                            return Err(mlua::Error::runtime(super::object::ERR_NON_TABLE));
+                        }
+                        mlua::Receiver::NoObject => {
+                            return Err(mlua::Error::runtime(super::object::ERR_NO_OBJECT));
+                        }
+                        mlua::Receiver::Object(p) => p as u32,
+                    };
+                    let val_opt = vm.args(nargs).get(1).and_then(|&v| vm.tonumber(v));
+                    if let Some(&h) = model.id_to_frame.get(&id) {
+                        let Some(val) = val_opt else {
+                            let who = model
+                                .arena
+                                .frame(h)
+                                .and_then(|f| f.name.as_deref())
+                                .unwrap_or("<unnamed>");
+                            return Err(mlua::Error::runtime(format!("Usage: {who}:{usage_sig}")));
+                        };
+                        let len = crate::layout::Len::Script(val as f32);
+                        let input = model.layout_inputs.entry(h).or_default();
+                        let changed = if is_width {
+                            let c = input.width.bits() != len.bits();
+                            input.width = len;
+                            c
+                        } else {
+                            let c = input.height.bits() != len.bits();
+                            input.height = len;
+                            c
+                        };
+                        if let Some(rec) = model.drag_authored.get_mut(&h) {
+                            if is_width {
+                                rec.1 = len;
+                            } else {
+                                rec.2 = len;
+                            }
+                        }
+                        model.invalidate_frame(h, changed);
+                        model.note_authored_size(h);
+                        Ok(0)
+                    } else if let Some(&rh) = model.id_to_region.get(&id) {
+                        let Some(val) = val_opt else {
+                            let who = model
+                                .arena
+                                .region(rh)
+                                .and_then(|r| r.name.as_deref())
+                                .unwrap_or("<unnamed>");
+                            return Err(mlua::Error::runtime(format!("Usage: {who}:{usage_sig}")));
+                        };
+                        let len = crate::layout::Len::Script(val as f32);
+                        let d = model.region_data.entry(rh).or_default();
+                        let new = if is_width {
+                            Some((len, d.size.map_or(crate::layout::Len::Script(0.0), |s| s.1)))
+                        } else {
+                            Some((d.size.map_or(crate::layout::Len::Script(0.0), |s| s.0), len))
+                        };
+                        let changed = !super::region::size_bits_eq(d.size, new);
+                        d.size = new;
+                        if changed {
+                            model.touch_measure(rh);
+                        }
+                        model.invalidate_region(rh, changed);
+                        Ok(0)
+                    } else {
+                        Err(mlua::Error::runtime(super::object::ERR_WRONG_TYPE))
+                    }
+                })?
+            }
+            "GetWidth" | "GetHeight" => {
+                let is_width = name == "GetWidth";
+                let on_frame_fb = on_frame.clone();
+                let on_region_fb = on_region.clone();
+                lua.create_fast_fallback::<Model, _, _>(
+                    name,
+                    move |model, vm, nargs| {
+                        let id = match Lua::receiver_of(vm, nargs) {
+                            mlua::Receiver::NotTable => {
+                                return Err(mlua::Error::runtime(super::object::ERR_NON_TABLE));
+                            }
+                            mlua::Receiver::NoObject => {
+                                return Err(mlua::Error::runtime(super::object::ERR_NO_OBJECT));
+                            }
+                            mlua::Receiver::Object(p) => p as u32,
+                        };
+                        if let Some(&h) = model.id_to_frame.get(&id) {
+                            let units = model.layout_units();
+                            let set = model
+                                .layout_inputs
+                                .get(&h)
+                                .map_or(crate::layout::Len::Script(0.0), |i| {
+                                    if is_width {
+                                        i.width
+                                    } else {
+                                        i.height
+                                    }
+                                });
+                            let stored = set.layout(units);
+                            if stored != 0.0 {
+                                vm.push(mlua::benilla_lua::Value::Num(units.load(stored)));
+                                return Ok(Some(1));
+                            }
+                            if model.node_pending(id) {
+                                return Ok(None);
+                            }
+                            super::UiScript::resolve_layout(model);
+                            let val = model.frame_rects.get(&h).map_or(0.0, |r| {
+                                if is_width {
+                                    units.span(r.left, r.right)
+                                } else {
+                                    units.span(r.bottom, r.top)
+                                }
+                            });
+                            vm.push(mlua::benilla_lua::Value::Num(val));
+                            Ok(Some(1))
+                        } else if let Some(&rh) = model.id_to_region.get(&id) {
+                            super::measure::ensure_measured_in(model, rh);
+                            let units = model.layout_units();
+                            let text = model
+                                .arena
+                                .region(rh)
+                                .is_some_and(|r| matches!(r.kind, crate::widget::RegionKind::FontString));
+                            let slot = super::region::virtual_slot(model, rh);
+                            let stored = (if is_width { slot.0 } else { slot.1 }) as f32;
+                            if stored != 0.0 || text {
+                                vm.push(mlua::benilla_lua::Value::Num(units.load(stored)));
+                                return Ok(Some(1));
+                            }
+                            if model.node_pending(id) {
+                                return Ok(None);
+                            }
+                            super::UiScript::resolve_layout(model);
+                            let val = model.region_rects.get(&rh).map_or(0.0, |r| {
+                                if is_width {
+                                    units.span(r.left, r.right)
+                                } else {
+                                    units.span(r.bottom, r.top)
+                                }
+                            });
+                            vm.push(mlua::benilla_lua::Value::Num(val));
+                            Ok(Some(1))
+                        } else {
+                            Err(mlua::Error::runtime(super::object::ERR_WRONG_TYPE))
+                        }
+                    },
+                    move |lua, args| {
+                        let side = {
+                            let Some(Value::Table(this)) = args.iter().next() else {
+                                return Err(mlua::Error::runtime(super::object::ERR_NON_TABLE));
+                            };
+                            side_of(lua, this)?
+                        };
+                        match side {
+                            Some(Side::Frame) => on_frame_fb(lua, args),
+                            Some(Side::Region) => on_region_fb(lua, args),
+                            None => Err(mlua::Error::runtime(super::object::ERR_WRONG_TYPE)),
+                        }
+                    },
+                )?
+            }
+            "GetLeft" | "GetRight" | "GetTop" | "GetBottom" => {
+                let pick: u8 = match name {
+                    "GetLeft" => 0,
+                    "GetRight" => 1,
+                    "GetTop" => 2,
+                    _ => 3,
+                };
+                let on_frame_fb = on_frame.clone();
+                let on_region_fb = on_region.clone();
+                lua.create_fast_fallback::<Model, _, _>(
+                    name,
+                    move |model, vm, nargs| {
+                        let id = match Lua::receiver_of(vm, nargs) {
+                            mlua::Receiver::NotTable => {
+                                return Err(mlua::Error::runtime(super::object::ERR_NON_TABLE));
+                            }
+                            mlua::Receiver::NoObject => {
+                                return Err(mlua::Error::runtime(super::object::ERR_NO_OBJECT));
+                            }
+                            mlua::Receiver::Object(p) => p as u32,
+                        };
+                        if let Some(&h) = model.id_to_frame.get(&id) {
+                            if model.node_pending(id) {
+                                return Ok(None);
+                            }
+                            super::UiScript::resolve_layout(model);
+                            let (units, s) =
+                                (model.layout_units(), super::object::layout_scale(model, h));
+                            match model.frame_rects.get(&h) {
+                                Some(r) => {
+                                    let e = match pick {
+                                        0 => r.left,
+                                        1 => r.right,
+                                        2 => r.top,
+                                        _ => r.bottom,
+                                    };
+                                    vm.push(mlua::benilla_lua::Value::Num(units.edge(e, s)));
+                                }
+                                None => vm.push(mlua::benilla_lua::Value::Nil),
+                            }
+                            Ok(Some(1))
+                        } else if let Some(&rh) = model.id_to_region.get(&id) {
+                            if model.node_pending(id) {
+                                return Ok(None);
+                            }
+                            super::UiScript::resolve_layout(model);
+                            let (units, s) =
+                                (model.layout_units(), super::region::layout::owner_scale(model, rh));
+                            match model.region_rects.get(&rh) {
+                                Some(r) => {
+                                    let e = match pick {
+                                        0 => r.left,
+                                        1 => r.right,
+                                        2 => r.top,
+                                        _ => r.bottom,
+                                    };
+                                    vm.push(mlua::benilla_lua::Value::Num(units.edge(e, s)));
+                                }
+                                None => vm.push(mlua::benilla_lua::Value::Nil),
+                            }
+                            Ok(Some(1))
+                        } else {
+                            Err(mlua::Error::runtime(super::object::ERR_WRONG_TYPE))
+                        }
+                    },
+                    move |lua, args| {
+                        let side = {
+                            let Some(Value::Table(this)) = args.iter().next() else {
+                                return Err(mlua::Error::runtime(super::object::ERR_NON_TABLE));
+                            };
+                            side_of(lua, this)?
+                        };
+                        match side {
+                            Some(Side::Frame) => on_frame_fb(lua, args),
+                            Some(Side::Region) => on_region_fb(lua, args),
+                            None => Err(mlua::Error::runtime(super::object::ERR_WRONG_TYPE)),
+                        }
+                    },
+                )?
+            }
+            "GetCenter" => {
+                let on_frame_fb = on_frame.clone();
+                let on_region_fb = on_region.clone();
+                lua.create_fast_fallback::<Model, _, _>(
+                    "GetCenter",
+                    move |model, vm, nargs| {
+                        let id = match Lua::receiver_of(vm, nargs) {
+                            mlua::Receiver::NotTable => {
+                                return Err(mlua::Error::runtime(super::object::ERR_NON_TABLE));
+                            }
+                            mlua::Receiver::NoObject => {
+                                return Err(mlua::Error::runtime(super::object::ERR_NO_OBJECT));
+                            }
+                            mlua::Receiver::Object(p) => p as u32,
+                        };
+                        if let Some(&h) = model.id_to_frame.get(&id) {
+                            if model.node_pending(id) {
+                                return Ok(None);
+                            }
+                            super::UiScript::resolve_layout(model);
+                            let (units, s) =
+                                (model.layout_units(), super::object::layout_scale(model, h));
+                            match model.frame_rects.get(&h) {
+                                Some(r) => {
+                                    vm.push(mlua::benilla_lua::Value::Num(
+                                        units.center(r.left, r.right, s),
+                                    ));
+                                    vm.push(mlua::benilla_lua::Value::Num(
+                                        units.center(r.bottom, r.top, s),
+                                    ));
+                                }
+                                None => {
+                                    vm.push(mlua::benilla_lua::Value::Nil);
+                                    vm.push(mlua::benilla_lua::Value::Nil);
+                                }
+                            }
+                            Ok(Some(2))
+                        } else if let Some(&rh) = model.id_to_region.get(&id) {
+                            if model.node_pending(id) {
+                                return Ok(None);
+                            }
+                            super::UiScript::resolve_layout(model);
+                            let (units, s) =
+                                (model.layout_units(), super::region::layout::owner_scale(model, rh));
+                            match model.region_rects.get(&rh) {
+                                Some(r) => {
+                                    vm.push(mlua::benilla_lua::Value::Num(
+                                        units.center(r.left, r.right, s),
+                                    ));
+                                    vm.push(mlua::benilla_lua::Value::Num(
+                                        units.center(r.bottom, r.top, s),
+                                    ));
+                                }
+                                None => {
+                                    vm.push(mlua::benilla_lua::Value::Nil);
+                                    vm.push(mlua::benilla_lua::Value::Nil);
+                                }
+                            }
+                            Ok(Some(2))
+                        } else {
+                            Err(mlua::Error::runtime(super::object::ERR_WRONG_TYPE))
+                        }
+                    },
+                    move |lua, args| {
+                        let side = {
+                            let Some(Value::Table(this)) = args.iter().next() else {
+                                return Err(mlua::Error::runtime(super::object::ERR_NON_TABLE));
+                            };
+                            side_of(lua, this)?
+                        };
+                        match side {
+                            Some(Side::Frame) => on_frame_fb(lua, args),
+                            Some(Side::Region) => on_region_fb(lua, args),
+                            None => Err(mlua::Error::runtime(super::object::ERR_WRONG_TYPE)),
+                        }
+                    },
+                )?
+            }
             _ => lua.create_function(move |lua, args: MultiValue| {
                 // The receiver is argument 1, borrowed: a `Value::Table` clone would register a
                 // second ref-thread reference on the hottest verbs.

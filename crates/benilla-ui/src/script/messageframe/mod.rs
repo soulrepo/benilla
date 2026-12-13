@@ -542,17 +542,24 @@ impl UiScript {
             if wrap_width <= 1.0 {
                 continue; // no width to wrap against
             }
-            let font = Self::message_frame_font(model, fh);
             // Skip a frame whose line generation and measure environment match its last clean
-            // sweep. Only a sweep with no requests stores the token, so an unanswered request
-            // keeps re-requesting.
+            // sweep, borrowing the font region directly without cloning `font_path`. Only a sweep
+            // with no requests stores the token, so an unanswered request keeps re-requesting.
             let env = {
                 let mut h = std::collections::hash_map::DefaultHasher::new();
-                font.path.hash(&mut h);
-                font.height.map(f32::to_bits).hash(&mut h);
+                let font_d = Self::message_font_region(model, fh)
+                    .and_then(|rh| model.region_data.get(&rh));
+                font_d.and_then(|d| d.font_path.as_deref()).hash(&mut h);
+                font_d
+                    .and_then(|d| d.font_height_script(model.layout_units()))
+                    .map(f32::to_bits)
+                    .hash(&mut h);
                 wrap_width.to_bits().hash(&mut h);
-                (font.outline as u8).hash(&mut h);
-                font.shadow.map(|s| s.offset[0]).hash(&mut h);
+                (font_d.map_or_else(Outline::default, |d| d.outline) as u8).hash(&mut h);
+                font_d
+                    .and_then(|d| d.font_shadow)
+                    .map(|s| s.offset[0])
+                    .hash(&mut h);
                 scale.to_bits().hash(&mut h);
                 european.hash(&mut h);
                 h.finish()
@@ -560,6 +567,7 @@ impl UiScript {
             if model.msg_swept.get(&fh) == Some(&(lines_gen, env)) {
                 continue;
             }
+            let font = Self::message_frame_font(model, fh);
             let frame_id = model.frame_id(fh);
             let Some(frame) = model.arena.frame(fh) else {
                 continue;

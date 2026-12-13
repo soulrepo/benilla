@@ -125,13 +125,57 @@ impl UiScript {
             let mut cursor = 0usize;
             let mut links = 0u64;
             let dt_ms = crate::widget::pane_clock_step_ms(elapsed);
+            let mut last_place: Option<Place> = None;
             loop {
-                // Batch consecutive non-Lua / pure-state kind updates under a single `model_mut()`
-                // borrow, only releasing the borrow when a frame has a Lua `OnUpdate` or a kind
-                // update that can invoke Lua (`OnScrollRangeChanged`, fading `Tooltip`, active
-                // `EditBox`, armed `Model`).
+                // Batch consecutive non-Lua / pure-state kind updates (and drain link/join deltas
+                // from the previous Lua turn) under a single `model_mut()` borrow, only releasing
+                // the borrow when a frame has a Lua `OnUpdate` or a kind update that can invoke Lua
+                // (`OnScrollRangeChanged`, fading `Tooltip`, active `EditBox`, armed `Model`).
                 let next_lua = {
                     let mut model = self.model_mut();
+                    if let Some(prev_place) = last_place {
+                        for linked in model.arena.take_linked() {
+                            links += 1;
+                            sc.relinked.insert(linked, links);
+                            let Some(f) = model.arena.frame(linked) else {
+                                continue;
+                            };
+                            if (f.strata as u8, f.level) > (prev_place.0, prev_place.1) {
+                                sc.dynamic
+                                    .push(HeapEntry((f.strata as u8, f.level, 1, links), linked));
+                            }
+                        }
+                        // A frame that gained an `OnUpdate` keeps its place if the walk has not
+                        // passed it. Its stamp compares with the walk's only while no renumber came
+                        // between; else it waits.
+                        if model.on_update_joins != joins {
+                            joins = model.on_update_joins;
+                            if model.arena.renumbers() == renumbers {
+                                sc.joined.clear();
+                                sc.joined.extend(
+                                    model
+                                        .on_update_frames
+                                        .iter()
+                                        .copied()
+                                        .filter(|h| {
+                                            !sc.seen.contains(h) && !sc.relinked.contains_key(h)
+                                        }),
+                                );
+                                for j in sc.joined.drain(..) {
+                                    sc.seen.insert(j);
+                                    let Some(f) =
+                                        model.arena.frame(j).filter(|f| f.effective_visible)
+                                    else {
+                                        continue;
+                                    };
+                                    let at = (f.strata as u8, f.level, 0, u64::from(f.insertion_seq));
+                                    if at > prev_place {
+                                        sc.dynamic.push(HeapEntry(at, j));
+                                    }
+                                }
+                            }
+                        }
+                    }
                     let mut found = None;
                     while let Some((place, h)) =
                         match (sc.initial.get(cursor), sc.dynamic.peek()) {
@@ -266,11 +310,15 @@ impl UiScript {
                         ));
                         break;
                     }
+                    if found.is_none() {
+                        model.arena.close_link_log();
+                    }
                     found
                 };
                 let Some((place, h, on_update, kind_update, fire_scroll_only)) = next_lua else {
                     break;
                 };
+                last_place = Some(place);
                 if let Some(id) = on_update {
                     if let Err(e) = event::fire_update_handler(&self.lua, id, elapsed) {
                         self.push_error(e);
@@ -281,46 +329,7 @@ impl UiScript {
                 } else if let Some(k) = kind_update {
                     self.kind_update(k, h, elapsed);
                 }
-                let mut model = self.model_mut();
-                for linked in model.arena.take_linked() {
-                    links += 1;
-                    sc.relinked.insert(linked, links);
-                    let Some(f) = model.arena.frame(linked) else {
-                        continue;
-                    };
-                    if (f.strata as u8, f.level) > (place.0, place.1) {
-                        sc.dynamic
-                            .push(HeapEntry((f.strata as u8, f.level, 1, links), linked));
-                    }
-                }
-                // A frame that gained an `OnUpdate` keeps its place if the walk has not passed it. Its
-                // stamp compares with the walk's only while no renumber came between; else it waits.
-                if model.on_update_joins != joins {
-                    joins = model.on_update_joins;
-                    if model.arena.renumbers() == renumbers {
-                        sc.joined.clear();
-                        sc.joined.extend(
-                            model
-                                .on_update_frames
-                                .iter()
-                                .copied()
-                                .filter(|h| !sc.seen.contains(h) && !sc.relinked.contains_key(h)),
-                        );
-                        for j in sc.joined.drain(..) {
-                            sc.seen.insert(j);
-                            let Some(f) = model.arena.frame(j).filter(|f| f.effective_visible)
-                            else {
-                                continue;
-                            };
-                            let at = (f.strata as u8, f.level, 0, u64::from(f.insertion_seq));
-                            if at > place {
-                                sc.dynamic.push(HeapEntry(at, j));
-                            }
-                        }
-                    }
-                }
             }
-            self.model_mut().arena.close_link_log();
         });
     }
 

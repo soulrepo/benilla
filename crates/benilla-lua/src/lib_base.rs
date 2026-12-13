@@ -41,6 +41,7 @@ pub fn open(vm: &mut Vm, host: crate::heap::NativeFn) {
     vm.register("next", next);
     vm.builtin_next = vm.get_global("next");
     vm.register("ipairs", ipairs);
+    vm.builtin_ipairs = vm.get_global("ipairs");
     // `0x702da0`: the global `next`, read raw, as the generator.
     vm.register("pairs", pairs);
     vm.register("type", type_);

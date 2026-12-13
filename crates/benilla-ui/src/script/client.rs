@@ -235,9 +235,9 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     // each world frame's render, 1000 before the first.
     g.set(
         "GetFramerate",
-        lua.create_function(|lua, ()| {
-            let model = lua.app_data_ref::<Model>().expect("model app_data");
-            Ok(model.framerate)
+        lua.create_app_function::<Model, _>("GetFramerate", |model, vm, _nargs| {
+            vm.push(mlua::benilla_lua::Value::Num(model.framerate));
+            Ok(1)
         })?,
     )?;
 

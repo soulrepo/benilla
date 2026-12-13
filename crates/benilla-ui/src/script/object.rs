@@ -160,6 +160,8 @@ const NO_PROLOGUE: &[(&str, &str)] = &[
 /// Fast-path methods built with [`Lua::create_app_function`] that already run the exact member
 /// prologue inline, so [`guard_receivers`] leaves them unwrapped to avoid a double dispatch.
 const PREGUARDED: &[(&str, &str)] = &[
+    (REG_FRAME_METHODS, "Show"),
+    (REG_FRAME_METHODS, "Hide"),
     (REG_FRAME_METHODS, "IsShown"),
     (REG_FRAME_METHODS, "IsVisible"),
     (REG_FRAME_METHODS, "GetID"),
@@ -179,14 +181,23 @@ const PREGUARDED: &[(&str, &str)] = &[
     (super::REG_REGION_METHODS, "IsShown"),
     (super::REG_REGION_METHODS, "IsVisible"),
     (super::REG_REGION_METHODS, "GetAlpha"),
+    (super::REG_REGION_METHODS, "SetAlpha"),
     (super::REG_REGION_METHODS, "GetVertexColor"),
+    (super::REG_REGION_METHODS, "SetVertexColor"),
     (super::REG_FONTSTRING_METHODS, "GetText"),
+    (super::REG_FONTSTRING_METHODS, "SetText"),
     (super::slider::REG_SLIDER_METHODS, "GetMinMaxValues"),
     (super::slider::REG_SLIDER_METHODS, "GetValue"),
     (super::slider::REG_SLIDER_METHODS, "GetValueStep"),
     (super::slider::REG_SLIDER_METHODS, "GetOrientation"),
+    (super::slider::REG_SLIDER_METHODS, "GetThumbTexture"),
     (super::statusbar::REG_STATUSBAR_METHODS, "GetMinMaxValues"),
     (super::statusbar::REG_STATUSBAR_METHODS, "GetValue"),
+    (super::statusbar::REG_STATUSBAR_METHODS, "SetValue"),
+    (super::statusbar::REG_STATUSBAR_METHODS, "GetOrientation"),
+    (super::statusbar::REG_STATUSBAR_METHODS, "GetStatusBarTexture"),
+    (super::statusbar::REG_STATUSBAR_METHODS, "SetStatusBarColor"),
+    (super::statusbar::REG_STATUSBAR_METHODS, "GetStatusBarColor"),
     (
         super::scrollframe::REG_SCROLLFRAME_METHODS,
         "GetVerticalScroll",
@@ -833,6 +844,22 @@ fn frame_type(s: &str) -> Option<FrameType> {
 /// and no raise. [`super::binding_abi::coerced_number`] narrowed to the `f32` the widgets store.
 pub(super) fn tonumber_f32(lua: &Lua, v: &Value) -> f32 {
     super::binding_abi::coerced_number(lua, Some(v.clone())) as f32
+}
+
+/// Raw-VM counterpart to [`colour_args`]: reads `(r, g, b, a)` from arguments 2..=5 directly
+/// off the VM stack with zero `RootTable` allocations. Returns `(packed, alpha_given)`.
+#[inline]
+pub(crate) fn raw_colour_args(
+    vm: &mlua::benilla_lua::Vm,
+    nargs: usize,
+) -> (crate::color::Rgba8, bool) {
+    let args = vm.args(nargs);
+    let num = |i: usize| args.get(i).and_then(|&v| vm.tonumber(v)).unwrap_or(0.0);
+    let alpha = args.get(4).and_then(|&v| vm.tonumber(v));
+    (
+        crate::color::Rgba8::pack(num(1), num(2), num(3), alpha.unwrap_or(1.0)),
+        alpha.is_some(),
+    )
 }
 
 /// A colour setter's four arguments as every one reads them: r, g and b by [`tonumber_f64`],

@@ -40,7 +40,13 @@ impl crate::script::live::LiveQuery for UnitStateQuery {
 /// fields through the host themselves: whether the object manager holds the guid as a unit, and
 /// the two legs those readers take off the state beside the object.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct UnitHeldQuery(pub UnitStateQuery);
+pub struct UnitHeldQuery {
+    pub state: UnitStateQuery,
+    /// When `false`, the host skips computing faction reaction (and cloning `GroupRoster`) and
+    /// returns `reaction = 0`; only `UnitLevel` and `UnitIsCivilian` read `reaction` off a held
+    /// object.
+    pub need_reaction: bool,
+}
 
 /// The thin answer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,7 +56,7 @@ pub enum UnitHeld {
         /// The guid is a player's.
         is_player: bool,
         /// [`UnitState::reaction`]: its reaction toward the active player plus one, 0 for
-        /// `"player"` itself.
+        /// `"player"` itself or when `need_reaction == false`.
         reaction: u8,
     },
     /// The object manager holds nothing under the guid; [`UnitStateQuery`] says what the client
@@ -61,4 +67,28 @@ pub enum UnitHeld {
 impl crate::script::live::LiveQuery for UnitHeldQuery {
     /// Declined as [`UnitStateQuery`] is.
     type Answer = UnitHeld;
+}
+
+/// Zero-allocation presence query for `UnitExists`, `UnitIsVisible`, `UnitIsPlayer`,
+/// `UnitIsConnected`, and `UnitInRaid`: avoids constructing a full ~1 KB [`UnitState`] with
+/// ~15 heap strings just to inspect four booleans.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UnitPresenceQuery {
+    pub guid: u64,
+    pub player: bool,
+}
+
+/// Answer to [`UnitPresenceQuery`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UnitPresence {
+    pub exists: bool,
+    pub has_object: bool,
+    pub is_player: bool,
+    pub is_connected: bool,
+}
+
+impl crate::script::live::LiveQuery for UnitPresenceQuery {
+    /// Declined for a guid held as anything other than a unit (game object / item) or without
+    /// the group state needed to classify an unheld guid.
+    type Answer = UnitPresence;
 }

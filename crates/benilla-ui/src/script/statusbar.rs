@@ -8,7 +8,7 @@ use mlua::{Lua, Table, Value};
 
 use super::binding_abi;
 use super::object::{draw_layer_from_str, frame_handle_of};
-use super::region::{install_into_slot, load_path_leg, region_wrapper, slot_arg, SlotArg};
+use super::region::{install_into_slot, load_path_leg, slot_arg, SlotArg};
 use super::{event, Model};
 use crate::order::DrawLayer;
 use crate::widget::{KindState, RegionHandle, StatusBarState};
@@ -215,13 +215,66 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     )?;
     m.set(
         "SetValue",
-        lua.create_function(|lua, (this, v): (Table, Value)| {
-            // `lua_isnumber` (`0x78f720`) else `Usage: %s:SetValue(value)` (`0x87b184`).
-            with_bar_ref(lua, &this, |_| ())?;
-            let v = binding_abi::method_number(lua, &this, v, "SetValue(value)")? as f32;
-            let changed = with_bar_untracked(lua, &this, |sb| sb.set_value(v))?;
-            fire_value_changed(lua, &this, changed)
-        })?,
+        lua.create_fast_fallback::<Model, _, _>(
+            "SetValue",
+            |model, vm, nargs| {
+                let h = super::object::raw_frame_handle(model, vm, nargs)?;
+                let Some(val) = vm.args(nargs).get(1).and_then(|&v| vm.tonumber(v)) else {
+                    let who = model
+                        .arena
+                        .frame(h)
+                        .and_then(|f| f.name.as_deref())
+                        .unwrap_or("<unnamed>");
+                    if !matches!(
+                        model.arena.frame(h).map(|f| &f.kind_state),
+                        Some(KindState::StatusBar(_))
+                    ) {
+                        return Err(mlua::Error::runtime(crate::script::object::ERR_WRONG_TYPE));
+                    }
+                    return Err(mlua::Error::runtime(format!("Usage: {who}:SetValue(value)")));
+                };
+                let frame = model
+                    .arena
+                    .frame_mut_untracked(h)
+                    .ok_or_else(|| mlua::Error::runtime("stale frame handle"))?;
+                let KindState::StatusBar(sb) = &mut frame.kind_state else {
+                    return Err(mlua::Error::runtime(crate::script::object::ERR_WRONG_TYPE));
+                };
+                if sb.set_value(val as f32).is_none() {
+                    return Ok(Some(0));
+                }
+                // Value changed: check if an `OnValueChanged` script exists on this frame.
+                let id = model.frame_id(h);
+                let sk = vm.str(super::REG_SCRIPTS.as_bytes());
+                let ovc = vm.str(b"OnValueChanged");
+                let has_handler = vm
+                    .heap
+                    .table(vm.registry)
+                    .get_str(sk)
+                    .as_table()
+                    .and_then(|st| vm.heap.table(st).get_int(id as i32).as_table())
+                    .is_some_and(|per| {
+                        matches!(
+                            vm.heap.table(per).get_str(ovc).unpack(),
+                            mlua::benilla_lua::value::V::Func(_)
+                        )
+                    });
+                if !has_handler {
+                    return Ok(Some(0));
+                }
+                // Has `OnValueChanged`: fall back to slow path (note: `sb.set_value` already set
+                // the new value, so fire the handler directly in `slow`!).
+                Ok(None)
+            },
+            |lua, args| {
+                let Some(Value::Table(this)) = args.front() else {
+                    return Err(mlua::Error::runtime(crate::script::object::ERR_NON_TABLE));
+                };
+                let v = with_bar_ref(lua, this, |sb| sb.value())?;
+                fire_value_changed(lua, this, Some(v))?;
+                Ok(mlua::MultiValue::new())
+            },
+        )?,
     )?;
     m.set(
         "GetValue",
@@ -248,9 +301,26 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     )?;
     m.set(
         "GetOrientation",
-        lua.create_function(|lua, this: Table| {
-            let v = with_bar_ref(lua, &this, |sb| sb.vertical())?;
-            Ok(if v { "VERTICAL" } else { "HORIZONTAL" }.to_string())
+        lua.create_app_function::<Model, _>("GetOrientation", |model, vm, nargs| {
+            let h = super::object::raw_frame_handle(model, vm, nargs)?;
+            let frame = model
+                .arena
+                .frame(h)
+                .ok_or_else(|| mlua::Error::runtime("stale frame handle"))?;
+            let KindState::StatusBar(sb) = &frame.kind_state else {
+                return Err(mlua::Error::runtime(crate::script::object::ERR_WRONG_TYPE));
+            };
+            let s = if sb.vertical() {
+                "VERTICAL"
+            } else {
+                "HORIZONTAL"
+            };
+            let v = vm.str(s.as_bytes());
+            if vm.heap.take_oom() {
+                return Err(mlua::Error::MemoryError("not enough memory".into()));
+            }
+            vm.push(v);
+            Ok(1)
         })?,
     )?;
 
@@ -287,16 +357,31 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     )?;
     m.set(
         "GetStatusBarTexture",
-        lua.create_function(|lua, this: Table| {
-            let bar = with_bar_ref(lua, &this, |sb| sb.bar)?;
-            let id = {
-                let mut model = lua.app_data_mut::<Model>().expect("model app_data");
-                bar.map(|rh| model.region_id(rh))
+        lua.create_app_function_mut::<Model, _>("GetStatusBarTexture", |model, vm, nargs| {
+            let h = super::object::raw_frame_handle(model, vm, nargs)?;
+            let bar = {
+                let frame = model
+                    .arena
+                    .frame(h)
+                    .ok_or_else(|| mlua::Error::runtime("stale frame handle"))?;
+                let KindState::StatusBar(sb) = &frame.kind_state else {
+                    return Err(mlua::Error::runtime(crate::script::object::ERR_WRONG_TYPE));
+                };
+                sb.bar
             };
-            match id {
-                Some(id) => Ok(Value::Table(region_wrapper(lua, id)?)),
-                None => Ok(Value::Nil),
+            match bar {
+                Some(rh) => {
+                    let id = model.region_id(rh);
+                    let wk = vm.str(super::REG_WRAPPERS.as_bytes());
+                    let Some(wt) = vm.heap.table(vm.registry).get_str(wk).as_table() else {
+                        return Err(mlua::Error::runtime("wrappers registry missing"));
+                    };
+                    let v = super::region::raw_region_wrapper(model, vm, wt, id)?;
+                    vm.push(v);
+                }
+                None => vm.push(mlua::benilla_lua::Value::Nil),
             }
+            Ok(1)
         })?,
     )?;
     // `0x78fc20` reads r, g, b by a bare `lua_tonumber` (`0x6f3620`), so nil, a table or a
@@ -304,43 +389,58 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     // colour setters nils: `QuestLogFrame.lua:337` passes three to `SetVertexColor`.
     m.set(
         "SetStatusBarColor",
-        lua.create_function(
-            |lua, (this, r, g, b, a): (Table, Value, Value, Value, Value)| {
-                let c = crate::script::object::colour_args(lua, &r, &g, &b, &a);
-                // `0x78fc20` hands the colour to the bar (`0x782dd0`), which sets its vertex colour
-                // (`0x77f750`, collapsing a gradient) only if a bar exists and keeps nothing
-                // otherwise.
-                let Some(rh) = with_bar_ref(lua, &this, |sb| sb.bar)? else {
-                    return Ok(());
+        lua.create_app_function_mut::<Model, _>("SetStatusBarColor", |model, vm, nargs| {
+            let h = super::object::raw_frame_handle(model, vm, nargs)?;
+            let bar = {
+                let frame = model
+                    .arena
+                    .frame(h)
+                    .ok_or_else(|| mlua::Error::runtime("stale frame handle"))?;
+                let KindState::StatusBar(sb) = &frame.kind_state else {
+                    return Err(mlua::Error::runtime(crate::script::object::ERR_WRONG_TYPE));
                 };
-                let mut model = lua.app_data_mut::<Model>().expect("model app_data");
-                if model
-                    .region_data
-                    .get(&rh)
-                    .is_some_and(|d| d.gradient.is_none() && d.vertex_color == Some(c))
-                {
-                    return Ok(());
-                }
-                model
-                    .region_data
-                    .entry(rh)
-                    .or_default()
-                    .set_vertex_color(Some(c));
-                Ok(())
-            },
-        )?,
+                sb.bar
+            };
+            let (c, _) = crate::script::object::raw_colour_args(vm, nargs);
+            let Some(rh) = bar else {
+                return Ok(0);
+            };
+            if model
+                .region_data
+                .get(&rh)
+                .is_some_and(|d| d.gradient.is_none() && d.vertex_color == Some(c))
+            {
+                return Ok(0);
+            }
+            model
+                .region_data
+                .entry(rh)
+                .or_default()
+                .set_vertex_color(Some(c));
+            Ok(0)
+        })?,
     )?;
     m.set(
         "GetStatusBarColor",
-        lua.create_function(|lua, this: Table| {
-            let bar = with_bar_ref(lua, &this, |sb| sb.bar)?;
-            let model = lua.app_data_ref::<Model>().expect("model app_data");
-            // Each byte times the float at `0x81c6b4` (`0x78fab0`), pushed r, g, b, a with g, b
-            // and a stored through `f32` first (`0x78fbb6`, `0x78fbc7`, `0x78fb90`).
-            let c = bar
+        lua.create_app_function::<Model, _>("GetStatusBarColor", |model, vm, nargs| {
+            let h = super::object::raw_frame_handle(model, vm, nargs)?;
+            let frame = model
+                .arena
+                .frame(h)
+                .ok_or_else(|| mlua::Error::runtime("stale frame handle"))?;
+            let KindState::StatusBar(sb) = &frame.kind_state else {
+                return Err(mlua::Error::runtime(crate::script::object::ERR_WRONG_TYPE));
+            };
+            let c = sb
+                .bar
                 .and_then(|rh| model.region_data.get(&rh))
                 .map_or(crate::color::Rgba8::WHITE, |d| d.vertex_color_or_white());
-            Ok(crate::script::object::colour_values_f32_gba(c))
+            let (r, g, b, a) = crate::script::object::colour_values_f32_gba(c);
+            vm.push(mlua::benilla_lua::Value::Num(r));
+            vm.push(mlua::benilla_lua::Value::Num(g));
+            vm.push(mlua::benilla_lua::Value::Num(b));
+            vm.push(mlua::benilla_lua::Value::Num(a));
+            Ok(4)
         })?,
     )?;
 

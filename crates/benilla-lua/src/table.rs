@@ -605,6 +605,28 @@ impl Table {
         Ok(())
     }
 
+    /// Replace a string key's value at a previously observed `slot_index` in O(1), falling back to
+    /// [`Self::swap_str`] if the table rehashed or the slot holds another key.
+    #[inline(always)]
+    pub fn swap_str_at(
+        &mut self,
+        slot: usize,
+        key: Value,
+        val: Value,
+    ) -> Result<(usize, Value), KeyError> {
+        debug_assert!(matches!(key.unpack(), V::Str(_)));
+        if let Some(n) = self.node.get_mut(slot) {
+            if n.key == key && !n.dead {
+                self.flags = 0;
+                self.index_table.set(NO_INDEX_TABLE);
+                let old = n.val;
+                n.val = val;
+                return Ok((slot, old));
+            }
+        }
+        self.swap_str(key, val)
+    }
+
     /// Replace a string key's value in one hash lookup, returning `(slot_index, old_value)` so
     /// [`Self::restore_str_at`] can restore `old_value` in O(1) without re-hashing `_G`.
     #[inline(always)]

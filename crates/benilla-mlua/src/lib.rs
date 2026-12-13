@@ -121,7 +121,10 @@ impl Drop for Inner {
     fn drop(&mut self) {
         // SAFETY: `owned` came from `Box::into_raw` in `Lua::over` and is freed only here; no
         // reference to the VM outlives the last `Lua`, which is going.
-        let vm = unsafe { Box::from_raw(self.owned) };
+        let mut vm = unsafe { Box::from_raw(self.owned) };
+        // Clear `host_ptr` before dropping `vm` so any destructor callback during teardown sees
+        // null rather than a dangling pointer to this `Inner`.
+        vm.host_ptr = std::ptr::null();
         let id = vm.vm_id();
         drop(vm);
         // Its panics' error values went with it. `try_with`: the thread may be ending.
@@ -458,12 +461,12 @@ impl Lua {
     }
 
     /// Raw pointer to the state a host closure runs in without bumping the `Rc` count or
-    /// downcasting through `dyn Any`. Valid as long as `vm.host`'s `Rc` stays live (guaranteed for
-    /// the duration of a host callback invoked through `Lua`).
-    #[inline]
+    /// downcasting through `dyn Any`. Valid while `vm.host_ptr` is non-null (`Inner::drop` clears
+    /// it before dropping the owned `Vm`).
+    #[inline(always)]
     fn inner_ptr_of_vm(vm: &Vm) -> *const Inner {
         let ptr = vm.host_ptr as *const Inner;
-        if !ptr.is_null() && vm.host.as_ref().is_some_and(|w| w.strong_count() > 0) {
+        if !ptr.is_null() {
             return ptr;
         }
         panic!("a VM called back after its Lua state was dropped");
@@ -471,10 +474,10 @@ impl Lua {
 
     /// Borrow the state a host closure runs in without bumping the `Rc` count or downcasting
     /// through `dyn Any`.
-    #[inline]
+    #[inline(always)]
     fn inner_of_vm(vm: &Vm) -> &Inner {
-        // SAFETY: `inner_ptr_of_vm` verified `ptr` came from `Rc::as_ptr(&lua.0)` and
-        // `strong_count > 0`.
+        // SAFETY: `inner_ptr_of_vm` verified `ptr` came from `Rc::as_ptr(&lua.0)` and `Inner`
+        // has not started dropping.
         unsafe { &*Self::inner_ptr_of_vm(vm) }
     }
 
@@ -483,9 +486,9 @@ impl Lua {
     #[inline]
     fn of_vm(vm: &Vm) -> Lua {
         let ptr = vm.host_ptr as *const Inner;
-        if !ptr.is_null() && vm.host.as_ref().is_some_and(|w| w.strong_count() > 0) {
-            // SAFETY: `ptr` was stored from `Rc::as_ptr(&lua.0)` in `Lua::over` and `strong_count`
-            // is positive; incrementing strong count creates a valid `Rc<Inner>`.
+        if !ptr.is_null() {
+            // SAFETY: `ptr` was stored from `Rc::as_ptr(&lua.0)` in `Lua::over` and `Inner::drop`
+            // clears `vm.host_ptr` before dropping `vm`, so `strong_count >= 1`.
             unsafe {
                 Rc::increment_strong_count(ptr);
                 return Lua(Rc::from_raw(ptr));
@@ -805,6 +808,10 @@ impl Lua {
     where
         C: Fn(&Lua, Receiver) -> Result<()> + 'static,
     {
+        enum GuardTarget {
+            Host(HostFn),
+            Native(benilla_lua::heap::NativeFn),
+        }
         let (inner, name) = {
             let vm = self.vm();
             let V::Func(r) = f.0.get().unpack() else {
@@ -815,7 +822,13 @@ impl Lua {
                     host: Some(host),
                     name,
                     ..
-                } => (host.clone(), *name),
+                } => (GuardTarget::Host(host.clone()), *name),
+                benilla_lua::heap::FuncObj::Native {
+                    f,
+                    host: None,
+                    name,
+                    ..
+                } => (GuardTarget::Native(*f), *name),
                 _ => return Ok(None),
             }
         };
@@ -840,7 +853,10 @@ impl Lua {
                     Err(payload) => Err(raise_panic(lua.vm(), payload)),
                 }
             })?;
-            inner(vm, nargs)
+            match &inner {
+                GuardTarget::Host(h) => h(vm, nargs),
+                GuardTarget::Native(f) => f(vm, nargs),
+            }
         });
         let g = self.vm().new_host(name, host);
         Ok(Some(Function(self.make_ref(g))))
@@ -854,6 +870,10 @@ impl Lua {
         T: 'static,
         C: Fn(&T, Receiver) -> Result<()> + 'static,
     {
+        enum GuardTarget {
+            Host(HostFn),
+            Native(benilla_lua::heap::NativeFn),
+        }
         let (inner, name) = {
             let vm = self.vm();
             let V::Func(r) = f.0.get().unpack() else {
@@ -864,7 +884,13 @@ impl Lua {
                     host: Some(host),
                     name,
                     ..
-                } => (host.clone(), *name),
+                } => (GuardTarget::Host(host.clone()), *name),
+                benilla_lua::heap::FuncObj::Native {
+                    f,
+                    host: None,
+                    name,
+                    ..
+                } => (GuardTarget::Native(*f), *name),
                 _ => return Ok(None),
             }
         };
@@ -890,7 +916,10 @@ impl Lua {
                 check(&data, receiver)
             }));
             match res {
-                Ok(Ok(())) => inner(vm, nargs),
+                Ok(Ok(())) => match &inner {
+                    GuardTarget::Host(h) => h(vm, nargs),
+                    GuardTarget::Native(f) => f(vm, nargs),
+                },
                 Ok(Err(e)) => {
                     let lua = Lua::of_vm(vm);
                     in_callback(&lua, vm, || Err(raise(&lua, nargs, e)))
@@ -917,54 +946,124 @@ impl Lua {
         }
     }
 
+    #[inline(always)]
+    fn run_app_fn<T: 'static, F: Fn(&T, &mut Vm, usize) -> Result<usize>>(
+        func: &F,
+        vm: &mut Vm,
+        nargs: usize,
+    ) -> std::result::Result<usize, LuaError> {
+        let tid = TypeId::of::<T>();
+        let inner_ptr = Lua::inner_ptr_of_vm(vm);
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let n = {
+                // SAFETY: `inner_ptr` is disjoint from `*vm` and stays live for the callback.
+                let inner_state = unsafe { &*inner_ptr };
+                let cached_ptr = inner_state.fast_app_ptr(tid);
+                if !cached_ptr.is_null() {
+                    // SAFETY: `fast_app` points into the live `Rc<RefCell<T>>` held in
+                    // `inner_state.app` and is cleared before removal/replacement.
+                    let data = unsafe { &*(cached_ptr as *const RefCell<T>) }.borrow();
+                    func(&data, vm, nargs)?
+                } else {
+                    let app = inner_state.app.borrow();
+                    let cell = app
+                        .iter()
+                        .find(|(id, _)| *id == tid)
+                        .and_then(|(_, any)| any.downcast_ref::<RefCell<T>>())
+                        .expect("app_data missing for create_app_function");
+                    let data = cell.borrow();
+                    func(&data, vm, nargs)?
+                }
+            };
+            if nargs + n >= MAXCSTACK {
+                return Err(Error::StackError);
+            }
+            Ok(n)
+        }));
+        match res {
+            Ok(Ok(n)) => Ok(n),
+            Ok(Err(e)) => {
+                let lua = Lua::of_vm(vm);
+                in_callback(&lua, vm, || Err(raise(&lua, nargs, e)))
+            }
+            Err(payload) => {
+                let lua = Lua::of_vm(vm);
+                in_callback(&lua, vm, || Err(raise_panic(lua.vm(), payload)))
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn run_app_fn_mut<T: 'static, F: Fn(&mut T, &mut Vm, usize) -> Result<usize>>(
+        func: &F,
+        vm: &mut Vm,
+        nargs: usize,
+    ) -> std::result::Result<usize, LuaError> {
+        let tid = TypeId::of::<T>();
+        let inner_ptr = Lua::inner_ptr_of_vm(vm);
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let n = {
+                // SAFETY: `inner_ptr` is disjoint from `*vm` and stays live for the callback.
+                let inner_state = unsafe { &*inner_ptr };
+                let cached_ptr = inner_state.fast_app_ptr(tid);
+                if !cached_ptr.is_null() {
+                    // SAFETY: `fast_app` points into the live `Rc<RefCell<T>>` held in
+                    // `inner_state.app` and is cleared before removal/replacement.
+                    let mut data = unsafe { &*(cached_ptr as *const RefCell<T>) }.borrow_mut();
+                    func(&mut data, vm, nargs)?
+                } else {
+                    let app = inner_state.app.borrow();
+                    let cell = app
+                        .iter()
+                        .find(|(id, _)| *id == tid)
+                        .and_then(|(_, any)| any.downcast_ref::<RefCell<T>>())
+                        .expect("app_data missing for create_app_function_mut");
+                    let mut data = cell.borrow_mut();
+                    func(&mut data, vm, nargs)?
+                }
+            };
+            if nargs + n >= MAXCSTACK {
+                return Err(Error::StackError);
+            }
+            Ok(n)
+        }));
+        match res {
+            Ok(Ok(n)) => Ok(n),
+            Ok(Err(e)) => {
+                let lua = Lua::of_vm(vm);
+                in_callback(&lua, vm, || Err(raise(&lua, nargs, e)))
+            }
+            Err(payload) => {
+                let lua = Lua::of_vm(vm);
+                in_callback(&lua, vm, || Err(raise_panic(lua.vm(), payload)))
+            }
+        }
+    }
+
     /// Fast-path host callback that only reads app data `T` and pushes raw [`benilla_lua::Value`]
     /// results without entering `in_callback`, bumping `Lua`'s `Rc`, or rooting arguments in
-    /// `RootTable`. Enters `in_callback` only on an error or panic.
+    /// `RootTable`. Zero-sized closures register as direct `NativeFn` pointers with zero `Rc` or
+    /// `dyn Fn` vtable indirection. Enters `in_callback` only on an error or panic.
     pub fn create_app_function<T, F>(&self, name: &'static str, func: F) -> Result<Function>
     where
         T: 'static,
         F: Fn(&T, &mut Vm, usize) -> Result<usize> + 'static,
     {
-        let tid = TypeId::of::<T>();
-        let host: HostFn = Rc::new(move |vm: &mut Vm, nargs: usize| {
-            let inner_ptr = Lua::inner_ptr_of_vm(vm);
-            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let n = {
-                    // SAFETY: `inner_ptr` is disjoint from `*vm` and stays live for the callback.
-                    let inner_state = unsafe { &*inner_ptr };
-                    let cached_ptr = inner_state.fast_app_ptr(tid);
-                    if !cached_ptr.is_null() {
-                        // SAFETY: `fast_app` points into the live `Rc<RefCell<T>>` held in
-                        // `inner_state.app` and is cleared before removal/replacement.
-                        let data = unsafe { &*(cached_ptr as *const RefCell<T>) }.borrow();
-                        func(&data, vm, nargs)?
-                    } else {
-                        let app = inner_state.app.borrow();
-                        let cell = app
-                            .iter()
-                            .find(|(id, _)| *id == tid)
-                            .and_then(|(_, any)| any.downcast_ref::<RefCell<T>>())
-                            .expect("app_data missing for create_app_function");
-                        let data = cell.borrow();
-                        func(&data, vm, nargs)?
-                    }
-                };
-                if nargs + n >= MAXCSTACK {
-                    return Err(Error::StackError);
-                }
-                Ok(n)
-            }));
-            match res {
-                Ok(Ok(n)) => Ok(n),
-                Ok(Err(e)) => {
-                    let lua = Lua::of_vm(vm);
-                    in_callback(&lua, vm, || Err(raise(&lua, nargs, e)))
-                }
-                Err(payload) => {
-                    let lua = Lua::of_vm(vm);
-                    in_callback(&lua, vm, || Err(raise_panic(lua.vm(), payload)))
-                }
+        if std::mem::size_of::<F>() == 0 && !std::mem::needs_drop::<F>() {
+            fn invoke<T: 'static, F: Fn(&T, &mut Vm, usize) -> Result<usize> + 'static>(
+                vm: &mut Vm,
+                nargs: usize,
+            ) -> std::result::Result<usize, LuaError> {
+                // SAFETY: `F` is a proven-inhabited zero-sized type with no drop glue (we received
+                // a live value `func: F` above), so a dangling aligned reference is a valid `&F`.
+                let f: &F = unsafe { &*std::ptr::NonNull::<F>::dangling().as_ptr() };
+                Lua::run_app_fn::<T, F>(f, vm, nargs)
             }
+            let f = self.vm().new_native(name, invoke::<T, F>);
+            return Ok(Function(self.make_ref(f)));
+        }
+        let host: HostFn = Rc::new(move |vm: &mut Vm, nargs: usize| {
+            Lua::run_app_fn::<T, F>(&func, vm, nargs)
         });
         let f = self.vm().new_host(name, host);
         Ok(Function(self.make_ref(f)))
@@ -977,46 +1076,105 @@ impl Lua {
         T: 'static,
         F: Fn(&mut T, &mut Vm, usize) -> Result<usize> + 'static,
     {
+        if std::mem::size_of::<F>() == 0 && !std::mem::needs_drop::<F>() {
+            fn invoke<T: 'static, F: Fn(&mut T, &mut Vm, usize) -> Result<usize> + 'static>(
+                vm: &mut Vm,
+                nargs: usize,
+            ) -> std::result::Result<usize, LuaError> {
+                // SAFETY: `F` is a proven-inhabited zero-sized type with no drop glue.
+                let f: &F = unsafe { &*std::ptr::NonNull::<F>::dangling().as_ptr() };
+                Lua::run_app_fn_mut::<T, F>(f, vm, nargs)
+            }
+            let f = self.vm().new_native(name, invoke::<T, F>);
+            return Ok(Function(self.make_ref(f)));
+        }
+        let host: HostFn = Rc::new(move |vm: &mut Vm, nargs: usize| {
+            Lua::run_app_fn_mut::<T, F>(&func, vm, nargs)
+        });
+        let f = self.vm().new_host(name, host);
+        Ok(Function(self.make_ref(f)))
+    }
+
+    /// Hybrid fast-path callback: runs `fast` with a direct mutable borrow of `T` and zero
+    /// `in_callback`/rooting overhead; if `fast` returns `Ok(Some(n))`, returns immediately, and
+    /// if `fast` returns `Ok(None)`, drops the borrow of `T` and falls back to `slow` with full
+    /// `&Lua` and `MultiValue` arguments (for rare re-entrant Lua paths like `OnSizeChanged` or
+    /// `OnShow`/`OnHide`).
+    pub fn create_fast_fallback<T, F, G>(
+        &self,
+        name: &'static str,
+        fast: F,
+        slow: G,
+    ) -> Result<Function>
+    where
+        T: 'static,
+        F: Fn(&mut T, &mut Vm, usize) -> Result<Option<usize>> + 'static,
+        G: Fn(&Lua, MultiValue) -> Result<MultiValue> + 'static,
+    {
         let tid = TypeId::of::<T>();
         let host: HostFn = Rc::new(move |vm: &mut Vm, nargs: usize| {
             let inner_ptr = Lua::inner_ptr_of_vm(vm);
-            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let n = {
+            let fast_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let opt = {
                     // SAFETY: `inner_ptr` is disjoint from `*vm` and stays live for the callback.
                     let inner_state = unsafe { &*inner_ptr };
                     let cached_ptr = inner_state.fast_app_ptr(tid);
                     if !cached_ptr.is_null() {
-                        // SAFETY: `fast_app` points into the live `Rc<RefCell<T>>` held in
-                        // `inner_state.app` and is cleared before removal/replacement.
                         let mut data = unsafe { &*(cached_ptr as *const RefCell<T>) }.borrow_mut();
-                        func(&mut data, vm, nargs)?
+                        fast(&mut data, vm, nargs)?
                     } else {
                         let app = inner_state.app.borrow();
                         let cell = app
                             .iter()
                             .find(|(id, _)| *id == tid)
                             .and_then(|(_, any)| any.downcast_ref::<RefCell<T>>())
-                            .expect("app_data missing for create_app_function_mut");
+                            .expect("app_data missing for create_fast_fallback");
                         let mut data = cell.borrow_mut();
-                        func(&mut data, vm, nargs)?
+                        fast(&mut data, vm, nargs)?
                     }
                 };
-                if nargs + n >= MAXCSTACK {
-                    return Err(Error::StackError);
+                if let Some(n) = opt {
+                    if nargs + n >= MAXCSTACK {
+                        return Err(Error::StackError);
+                    }
                 }
-                Ok(n)
+                Ok(opt)
             }));
-            match res {
-                Ok(Ok(n)) => Ok(n),
+            match fast_res {
+                Ok(Ok(Some(n))) => return Ok(n),
+                Ok(Ok(None)) => {}
                 Ok(Err(e)) => {
                     let lua = Lua::of_vm(vm);
-                    in_callback(&lua, vm, || Err(raise(&lua, nargs, e)))
+                    return in_callback(&lua, vm, || Err(raise(&lua, nargs, e)));
                 }
                 Err(payload) => {
                     let lua = Lua::of_vm(vm);
-                    in_callback(&lua, vm, || Err(raise_panic(lua.vm(), payload)))
+                    return in_callback(&lua, vm, || Err(raise_panic(lua.vm(), payload)));
                 }
             }
+            let lua = Lua::of_vm(vm);
+            in_callback(&lua, vm, || {
+                let raw: Vec<benilla_lua::Value> = lua.vm().args(nargs).to_vec();
+                let mut mv = MultiValue::with_capacity(raw.len());
+                for v in raw {
+                    mv.push_back(lua.wrap(v));
+                }
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| slow(&lua, mv)));
+                let out = match res {
+                    Ok(Ok(out)) => out,
+                    Ok(Err(e)) => return Err(raise(&lua, nargs, e)),
+                    Err(payload) => return Err(raise_panic(lua.vm(), payload)),
+                };
+                let n = out.len();
+                if nargs + n >= MAXCSTACK {
+                    return Err(raise(&lua, nargs, Error::StackError));
+                }
+                for v in &out {
+                    let raw = lua.unwrap(v);
+                    lua.vm().push(raw);
+                }
+                Ok(n)
+            })
         });
         let f = self.vm().new_host(name, host);
         Ok(Function(self.make_ref(f)))

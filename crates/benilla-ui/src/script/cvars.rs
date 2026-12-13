@@ -696,30 +696,86 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     // `GetCVar(name)` (`0x488ba0`).
     lua.globals().set(
         "GetCVar",
-        lua.create_function(|lua, args: mlua::MultiValue| {
-            // `lua_isstring(1)` (`0x488ba8`): a string or a number names it.
-            let Some(name) = cvar_arg(args.front()) else {
+        lua.create_app_function::<Model, _>("GetCVar", |model, vm, nargs| {
+            let arg = vm
+                .args(nargs)
+                .first()
+                .copied()
+                .unwrap_or(mlua::benilla_lua::Value::Nil);
+            let sref = match arg.unpack() {
+                mlua::benilla_lua::value::V::Str(s) => Some(s),
+                mlua::benilla_lua::value::V::Num(_) => vm.tostr(arg),
+                _ => None,
+            };
+            let Some(sr) = sref else {
                 return Err(mlua::Error::runtime(USAGE_GET_CVAR));
             };
-            let model = lua.app_data_ref::<Model>().expect("model app_data");
-            match model.cvars.get(&name.to_ascii_lowercase()) {
-                Some(slot) => Ok(Value::String(lua.create_string(&slot.value)?)),
-                None => Err(unknown_cvar(&name)),
+            let bytes = vm.heap.str(sr);
+            let mut stack_buf = [0u8; 64];
+            let slot = if bytes.len() <= stack_buf.len() {
+                for (d, &b) in stack_buf[..bytes.len()].iter_mut().zip(bytes) {
+                    *d = b.to_ascii_lowercase();
+                }
+                std::str::from_utf8(&stack_buf[..bytes.len()])
+                    .ok()
+                    .and_then(|k| model.cvars.get(k))
+            } else {
+                let lower = String::from_utf8_lossy(bytes).to_ascii_lowercase();
+                model.cvars.get(&lower)
+            };
+            match slot {
+                Some(slot) => {
+                    let v = vm.str(slot.value.as_bytes());
+                    if vm.heap.take_oom() {
+                        return Err(mlua::Error::MemoryError("not enough memory".into()));
+                    }
+                    vm.push(v);
+                    Ok(1)
+                }
+                None => Err(unknown_cvar(&String::from_utf8_lossy(bytes))),
             }
         })?,
     )?;
     // `GetCVarDefault(name)` (`0x488cf0`).
     lua.globals().set(
         "GetCVarDefault",
-        lua.create_function(|lua, args: mlua::MultiValue| {
-            // `lua_isstring(1)` (`0x488cf8`): a string or a number names it.
-            let Some(name) = cvar_arg(args.front()) else {
+        lua.create_app_function::<Model, _>("GetCVarDefault", |model, vm, nargs| {
+            let arg = vm
+                .args(nargs)
+                .first()
+                .copied()
+                .unwrap_or(mlua::benilla_lua::Value::Nil);
+            let sref = match arg.unpack() {
+                mlua::benilla_lua::value::V::Str(s) => Some(s),
+                mlua::benilla_lua::value::V::Num(_) => vm.tostr(arg),
+                _ => None,
+            };
+            let Some(sr) = sref else {
                 return Err(mlua::Error::runtime(USAGE_GET_CVAR_DEFAULT));
             };
-            let model = lua.app_data_ref::<Model>().expect("model app_data");
-            match model.cvars.get(&name.to_ascii_lowercase()) {
-                Some(slot) => Ok(Value::String(lua.create_string(&slot.default)?)),
-                None => Err(unknown_cvar(&name)),
+            let bytes = vm.heap.str(sr);
+            let mut stack_buf = [0u8; 64];
+            let slot = if bytes.len() <= stack_buf.len() {
+                for (d, &b) in stack_buf[..bytes.len()].iter_mut().zip(bytes) {
+                    *d = b.to_ascii_lowercase();
+                }
+                std::str::from_utf8(&stack_buf[..bytes.len()])
+                    .ok()
+                    .and_then(|k| model.cvars.get(k))
+            } else {
+                let lower = String::from_utf8_lossy(bytes).to_ascii_lowercase();
+                model.cvars.get(&lower)
+            };
+            match slot {
+                Some(slot) => {
+                    let v = vm.str(slot.default.as_bytes());
+                    if vm.heap.take_oom() {
+                        return Err(mlua::Error::MemoryError("not enough memory".into()));
+                    }
+                    vm.push(v);
+                    Ok(1)
+                }
+                None => Err(unknown_cvar(&String::from_utf8_lossy(bytes))),
             }
         })?,
     )?;

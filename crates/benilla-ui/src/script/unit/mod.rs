@@ -594,7 +594,7 @@ pub(crate) fn check_unit_token(token: &Option<String>) -> mlua::Result<()> {
 /// else what the getters read for the guid ([`Model::unit_of_guid`]), else
 /// [`Model::snapshot_unit`].
 pub(crate) fn view<'m>(lua: &Lua, model: &'m Model, token: &str) -> Option<Cow<'m, UnitState>> {
-    view_as(lua, model, token, false)
+    view_as(lua, model, token, false, false)
 }
 
 /// [`view`] for a reader that takes the held unit's own fields off the object through the host
@@ -605,7 +605,85 @@ pub(crate) fn view_held<'m>(
     model: &'m Model,
     token: &str,
 ) -> Option<Cow<'m, UnitState>> {
-    view_as(lua, model, token, true)
+    view_as(lua, model, token, true, false)
+}
+
+/// [`view_held`] including faction reaction (only for `UnitLevel` and `UnitIsCivilian`).
+pub(crate) fn view_held_with_reaction<'m>(
+    lua: &Lua,
+    model: &'m Model,
+    token: &str,
+) -> Option<Cow<'m, UnitState>> {
+    view_as(lua, model, token, true, true)
+}
+
+/// Fast zero-allocation GUID lookup matching `view(lua, model, token).map_or(0, |u| u.guid)`.
+pub(crate) fn unit_guid_of(lua: &Lua, model: &Model, token: &str) -> u64 {
+    if let UnitTokenParse::Unit { base, hops } = parse_unit_token(token) {
+        if let Some(live) = resolve::live_parsed(lua, &model.unit_guids, base, hops) {
+            return live.unwrap_or(0);
+        }
+    }
+    model.snapshot_unit(token).map_or(0, |u| u.guid)
+}
+
+/// Fast zero-allocation presence lookup matching `UnitExists`/`UnitIsVisible`/`UnitIsPlayer`/
+/// `UnitIsConnected`/`UnitInRaid` without constructing a full [`UnitState`].
+pub(crate) fn presence_of(lua: &Lua, model: &Model, token: &str) -> Option<(u64, UnitPresence)> {
+    let from_state = |u: &UnitState| {
+        (
+            u.guid,
+            UnitPresence {
+                exists: u.exists,
+                has_object: u.has_object,
+                is_player: u.is_player,
+                is_connected: u.is_connected,
+            },
+        )
+    };
+    let snapshot = model.snapshot_unit(token);
+    let UnitTokenParse::Unit { base, hops } = parse_unit_token(token) else {
+        return snapshot.map(from_state);
+    };
+    let Some(live) = resolve::live_parsed(lua, &model.unit_guids, base, hops) else {
+        return snapshot.map(from_state);
+    };
+    match (snapshot, live) {
+        (Some(pushed), None) if pushed.guid == 0 => Some(from_state(pushed)),
+        (_, None) => None,
+        (snapshot, Some(guid)) => {
+            let q = UnitPresenceQuery {
+                guid,
+                player: base == UnitBase::Player && hops == 0,
+            };
+            if let Some(p) = super::live::ask(lua, &q) {
+                return Some((guid, p));
+            }
+            if let Some(pushed) = snapshot.filter(|p| p.guid == guid) {
+                return Some(from_state(pushed));
+            }
+            let held = super::host::read_host(lua, |h| h.read_unit_object(guid, &mut |_| {}))
+                == Some(true)
+                && super::live::ask(lua, &ObjectNameQuery(guid)).is_none();
+            let u = model.unit_of_guid(guid, held);
+            Some(from_state(&u))
+        }
+    }
+}
+
+/// Predicate over [`presence_of`] answering `1` or `nil`, after checking the unit token.
+pub(super) fn presence_predicate(
+    lua: &Lua,
+    token: &Option<String>,
+    pred: impl FnOnce(UnitPresence) -> bool,
+) -> mlua::Result<mlua::Value> {
+    check_unit_token(token)?;
+    let model = lua.app_data_ref::<Model>().expect("model app_data");
+    let hit = token
+        .as_deref()
+        .and_then(|t| presence_of(lua, &model, t))
+        .is_some_and(|(_, p)| pred(p));
+    Ok(super::binding_abi::flag(hit))
 }
 
 /// The unit `guid` names as a builder that finds it by guid reads it (`0x529fe0` looks the object
@@ -626,7 +704,13 @@ pub(crate) fn view_of_guid<'m>(lua: &Lua, model: &'m Model, guid: u64) -> Cow<'m
     model.unit_of_guid(guid, held)
 }
 
-fn view_as<'m>(lua: &Lua, model: &'m Model, token: &str, thin: bool) -> Option<Cow<'m, UnitState>> {
+fn view_as<'m>(
+    lua: &Lua,
+    model: &'m Model,
+    token: &str,
+    thin: bool,
+    need_reaction: bool,
+) -> Option<Cow<'m, UnitState>> {
     let snapshot = model.snapshot_unit(token);
     let UnitTokenParse::Unit { base, hops } = parse_unit_token(token) else {
         return snapshot.map(Cow::Borrowed);
@@ -648,8 +732,13 @@ fn view_as<'m>(lua: &Lua, model: &'m Model, token: &str, thin: bool) -> Option<C
                 if let Some(UnitHeld::Held {
                     is_player,
                     reaction,
-                }) = super::live::ask(lua, &UnitHeldQuery(query))
-                {
+                }) = super::live::ask(
+                    lua,
+                    &UnitHeldQuery {
+                        state: query,
+                        need_reaction,
+                    },
+                ) {
                     return Some(Cow::Owned(UnitState {
                         exists: true,
                         has_object: true,
@@ -742,8 +831,30 @@ pub(crate) fn read_object<T>(
     token: &str,
     f: impl FnOnce(&UnitState, &dyn UnitObjectRead) -> T,
 ) -> Option<T> {
+    read_object_inner(lua, token, false, f)
+}
+
+/// [`read_object`] including faction reaction (only needed by `UnitLevel` and `UnitIsCivilian`).
+pub(super) fn read_object_with_reaction<T>(
+    lua: &Lua,
+    token: &str,
+    f: impl FnOnce(&UnitState, &dyn UnitObjectRead) -> T,
+) -> Option<T> {
+    read_object_inner(lua, token, true, f)
+}
+
+fn read_object_inner<T>(
+    lua: &Lua,
+    token: &str,
+    need_reaction: bool,
+    f: impl FnOnce(&UnitState, &dyn UnitObjectRead) -> T,
+) -> Option<T> {
     let model = lua.app_data_ref::<Model>().expect("model app_data");
-    let unit = view_held(lua, &model, token)?;
+    let unit = if need_reaction {
+        view_held_with_reaction(lua, &model, token)?
+    } else {
+        view_held(lua, &model, token)?
+    };
     let unit: &UnitState = &unit;
     let mut f = Some(f);
     let mut out = None;
@@ -866,6 +977,8 @@ pub use resolve::{
 };
 pub(crate) use resolve::{token_flags_in, token_guid, with_live_objects, LiveGlobals};
 pub use selection_read::{ObjectNameQuery, SelectionGlobals, SelectionQuery};
-pub use state_read::{UnitHeld, UnitHeldQuery, UnitStateAnswer, UnitStateQuery};
+pub use state_read::{
+    UnitHeld, UnitHeldQuery, UnitPresence, UnitPresenceQuery, UnitStateAnswer, UnitStateQuery,
+};
 
 pub(super) use bindings::install;

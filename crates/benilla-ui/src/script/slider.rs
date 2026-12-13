@@ -11,7 +11,7 @@ use mlua::{Lua, Table, Value};
 use super::binding_abi;
 use super::object::frame_handle_of;
 use super::pointer::point_in_rect;
-use super::region::{install_into_slot, load_path_leg, region_wrapper, slot_arg, SlotArg};
+use super::region::{install_into_slot, load_path_leg, slot_arg, SlotArg};
 use super::{event, Model};
 use crate::layout::Rect;
 use crate::order::DrawLayer;
@@ -295,16 +295,31 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     )?;
     m.set(
         "GetThumbTexture",
-        lua.create_function(|lua, this: Table| {
-            let thumb = with_slider_ref(lua, &this, |s| s.thumb)?;
-            let id = {
-                let mut model = lua.app_data_mut::<Model>().expect("model app_data");
-                thumb.map(|rh| model.region_id(rh))
+        lua.create_app_function_mut::<Model, _>("GetThumbTexture", |model, vm, nargs| {
+            let h = super::object::raw_frame_handle(model, vm, nargs)?;
+            let thumb = {
+                let frame = model
+                    .arena
+                    .frame(h)
+                    .ok_or_else(|| mlua::Error::runtime("stale frame handle"))?;
+                let KindState::Slider(s) = &frame.kind_state else {
+                    return Err(mlua::Error::runtime(crate::script::object::ERR_WRONG_TYPE));
+                };
+                s.thumb
             };
-            match id {
-                Some(id) => Ok(Value::Table(region_wrapper(lua, id)?)),
-                None => Ok(Value::Nil),
+            match thumb {
+                Some(rh) => {
+                    let id = model.region_id(rh);
+                    let wk = vm.str(super::REG_WRAPPERS.as_bytes());
+                    let Some(wt) = vm.heap.table(vm.registry).get_str(wk).as_table() else {
+                        return Err(mlua::Error::runtime("wrappers registry missing"));
+                    };
+                    let v = super::region::raw_region_wrapper(model, vm, wt, id)?;
+                    vm.push(v);
+                }
+                None => vm.push(mlua::benilla_lua::Value::Nil),
             }
+            Ok(1)
         })?,
     )?;
 
