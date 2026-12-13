@@ -484,21 +484,10 @@ fn fire_lane(vm: &mut NoticeVm, lane: &mut NoticeLane, firing: &mut NoticeFiring
                         marks.mark(guid);
                     }
                 } else {
-                    let skip_unwatched = matches!(
-                        n,
-                        FieldNotice::Unit { guid, id }
-                            if !matches!(
-                                id,
-                                crate::field_watch::id::UNIT_HEALTH
-                                    | crate::field_watch::id::UNIT_MAXHEALTH
-                            ) && !script.unit_has_field_watchers(guid)
-                    );
-                    if !skip_unwatched {
-                        let (yielded, moved) =
-                            crate::lanes::firing(st, || firing.fire(script, n, tr));
-                        if moved || yielded {
-                            return true;
-                        }
+                    let (yielded, moved) =
+                        crate::lanes::firing(st, || firing.fire(script, n, tr));
+                    if moved || yielded {
+                        return true;
                     }
                 }
                 if !lane.peek_notice(until).is_some_and(is_batchable_notice) {

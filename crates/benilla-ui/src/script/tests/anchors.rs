@@ -547,3 +547,31 @@ fn get_width_resolves_only_at_a_zero_size() {
         "w 19.999999701977,span,w 199.99999701977,fixed"
     );
 }
+
+#[test]
+fn nan_anchor_offset_converges_without_cycle_warning() {
+    let mut s = script();
+    s.run(
+        r#"
+        NanFrame = CreateFrame("Frame", "NanFrame")
+        NanFrame:SetWidth(40); NanFrame:SetHeight(20)
+        NanFrame:SetPoint("BOTTOMLEFT", 0/0, 0)
+        NanTex = NanFrame:CreateTexture("NanTex")
+        NanTex:SetWidth(10); NanTex:SetHeight(10)
+        NanTex:SetPoint("BOTTOMLEFT", NanFrame, "BOTTOMLEFT", 0/0, 0)
+    "#,
+    )
+    .unwrap();
+    let before = s.layout_rounds();
+    s.resolve();
+    let used = s.layout_rounds() - before;
+    assert!(
+        used <= 3,
+        "NaN rect must converge via bitwise equality, used {used} rounds"
+    );
+    let warnings = s.take_warnings();
+    assert!(
+        warnings.is_empty(),
+        "NaN rect must not trigger a cycle warning: {warnings:?}"
+    );
+}

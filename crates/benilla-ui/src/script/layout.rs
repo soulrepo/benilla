@@ -691,6 +691,47 @@ fn deferral_state(model: &Model) -> (Vec<FrameHandle>, Vec<RegionHandle>) {
     (frames, regions)
 }
 
+/// Bitwise equality on `Option<Rect>`, so an unchanged `NaN` rect does not force extra fixpoint
+/// rounds.
+#[inline]
+fn opt_rect_bits_eq(a: Option<Rect>, b: Option<Rect>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => a.bits_eq(b),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+/// Bitwise map equality for `WOW_LAYOUT_VERIFY` so identical `NaN` rects match.
+fn rect_map_bits_eq<K: Eq + std::hash::Hash>(
+    a: &FastHashMap<K, Rect>,
+    b: &FastHashMap<K, Rect>,
+) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .all(|(k, &v)| b.get(k).is_some_and(|&bv| v.bits_eq(bv)))
+}
+
+/// SplitMix64 hash of `(id, opt_rect)` for O(1) incremental XOR oscillation detection in the
+/// layout fixpoint loop.
+#[inline]
+fn node_rect_hash(id: u32, r: Option<Rect>) -> u64 {
+    #[inline]
+    fn mix(mut v: u64) -> u64 {
+        v = (v ^ (v >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        v = (v ^ (v >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        v ^ (v >> 31)
+    }
+    let mut x = mix(u64::from(id).wrapping_add(0x9e37_79b9_7f4a_7c15));
+    if let Some(r) = r {
+        let lo = u64::from(r.bottom.to_bits()) | (u64::from(r.left.to_bits()) << 32);
+        let hi = u64::from(r.top.to_bits()) | (u64::from(r.right.to_bits()) << 32);
+        x = mix(x ^ lo);
+        x = mix(x ^ hi);
+    }
+    x
+}
+
 /// The layout id of the first frame or region whose rect differs between the model and `frames`
 /// and `regions`, in id order.
 fn first_rect_diff(
@@ -700,7 +741,7 @@ fn first_rect_diff(
 ) -> Option<u32> {
     let mut ids: Vec<u32> = Vec::new();
     for (h, r) in &model.frame_rects {
-        if frames.get(h) != Some(r) {
+        if !opt_rect_bits_eq(frames.get(h).copied(), Some(*r)) {
             ids.extend(model.frame_to_id.get(h));
         }
     }
@@ -708,7 +749,7 @@ fn first_rect_diff(
         ids.extend(model.frame_to_id.get(h));
     }
     for (h, r) in &model.region_rects {
-        if regions.get(h) != Some(r) {
+        if !opt_rect_bits_eq(regions.get(h).copied(), Some(*r)) {
             ids.extend(model.region_to_id.get(h));
         }
     }
@@ -718,7 +759,8 @@ fn first_rect_diff(
     {
         ids.extend(model.region_to_id.get(h));
     }
-    let differs = frames != &model.frame_rects || regions != &model.region_rects;
+    let differs = !rect_map_bits_eq(frames, &model.frame_rects)
+        || !rect_map_bits_eq(regions, &model.region_rects);
     ids.into_iter().min().or(differs.then_some(u32::MAX))
 }
 
@@ -1395,7 +1437,16 @@ impl UiScript {
             .map(|&i| region_resolved.get(&scope.regions[i as usize].rh).copied())
             .collect();
         solver.set_keep_eps(resolve_eps);
-        let round_cap = scope.plan.len() + region_data.len() + 2;
+        // Pure frame-to-frame chains of any length resolve in one `solver.solve()` pass; extra
+        // rounds only propagate frame↔region alternations, reverse-ordered region→region chains,
+        // and newly-pulled deferred targets. Bounding by the active scope and a hard cap prevents
+        // an anchor cycle in a large UI from spinning tens of thousands of rounds.
+        const MAX_LAYOUT_ROUNDS: usize = 64;
+        let round_cap = (solve_frames.len() + sweep_regions.len() + 2).min(MAX_LAYOUT_ROUNDS);
+        let mut state_hash = 0u64;
+        let mut seen_states: Vec<u64> = Vec::with_capacity(8);
+        seen_states.push(0);
+        let mut moved_sample: [(u32, Option<Rect>, Option<Rect>); 4] = [(0, None, None); 4];
         // `WOW_LAYOUT_PROF=1`: rounds, graph size, and the frame-solve and region-sweep split.
         let prof = layout_prof_enabled();
         let mut t_frames = std::time::Duration::ZERO;
@@ -1415,6 +1466,8 @@ impl UiScript {
             *layout_rounds += 1;
             let t_round = prof.then(std::time::Instant::now);
             let mut changed = false;
+            let mut deferral_changed = false;
+            let mut moved_sample_len = 0usize;
 
             // Seed the screen root and every read rect this pass does not recompute.
             solver.begin();
@@ -1475,10 +1528,16 @@ impl UiScript {
                 let (h, id) = scope.plan[i as usize];
                 match solver.rect(id) {
                     Some(r) => {
-                        if resolved.get(&h) != Some(&r) {
+                        let old = resolved.get(&h).copied();
+                        if !opt_rect_bits_eq(old, Some(r)) {
                             resolved.insert(h, r);
                             *mouse_rect_gen = mouse_rect_gen.wrapping_add(1);
                             paint_dirty_frames.push(h);
+                            state_hash ^= node_rect_hash(id, old) ^ node_rect_hash(id, Some(r));
+                            if moved_sample_len < moved_sample.len() {
+                                moved_sample[moved_sample_len] = (id, old, Some(r));
+                                moved_sample_len += 1;
+                            }
                             changed = true;
                             // The rect store's callback runs `0x764a20` (`0x76b648`).
                             if let Some(f) = arena.frame(h) {
@@ -1490,9 +1549,14 @@ impl UiScript {
                         }
                     }
                     None => {
-                        if resolved.remove(&h).is_some() {
+                        if let Some(old) = resolved.remove(&h) {
                             *mouse_rect_gen = mouse_rect_gen.wrapping_add(1);
                             paint_dirty_frames.push(h);
+                            state_hash ^= node_rect_hash(id, Some(old)) ^ node_rect_hash(id, None);
+                            if moved_sample_len < moved_sample.len() {
+                                moved_sample[moved_sample_len] = (id, Some(old), None);
+                                moved_sample_len += 1;
+                            }
                             if arena.frame(h).is_some_and(|f| {
                                 matches!(f.kind_state, crate::widget::KindState::Scroll(_))
                             }) {
@@ -1538,15 +1602,28 @@ impl UiScript {
                     match solver.entry(region_id) {
                         Some(kept) => {
                             solver.set_external(region_id, kept);
-                            if region_resolved.get(&rh) != Some(&kept) {
+                            let old = region_resolved.get(&rh).copied();
+                            if !opt_rect_bits_eq(old, Some(kept)) {
                                 region_resolved.insert(rh, kept);
                                 paint_dirty_regions.push(rh);
+                                state_hash ^= node_rect_hash(region_id, old)
+                                    ^ node_rect_hash(region_id, Some(kept));
+                                if moved_sample_len < moved_sample.len() {
+                                    moved_sample[moved_sample_len] = (region_id, old, Some(kept));
+                                    moved_sample_len += 1;
+                                }
                                 changed = true;
                             }
                         }
                         None => {
-                            if region_resolved.remove(&rh).is_some() {
+                            if let Some(old) = region_resolved.remove(&rh) {
                                 paint_dirty_regions.push(rh);
+                                state_hash ^= node_rect_hash(region_id, Some(old))
+                                    ^ node_rect_hash(region_id, None);
+                                if moved_sample_len < moved_sample.len() {
+                                    moved_sample[moved_sample_len] = (region_id, Some(old), None);
+                                    moved_sample_len += 1;
+                                }
                                 changed = true;
                             }
                         }
@@ -1606,6 +1683,12 @@ impl UiScript {
                     // resolve wrote (`0x770670`), as its emit checks only its texture (`0x7706e0`).
                     if let Some(last) = region_resolved.remove(&rh) {
                         paint_dirty_regions.push(rh);
+                        state_hash ^= node_rect_hash(region_id, Some(last))
+                            ^ node_rect_hash(region_id, None);
+                        if moved_sample_len < moved_sample.len() {
+                            moved_sample[moved_sample_len] = (region_id, Some(last), None);
+                            moved_sample_len += 1;
+                        }
                         changed = true;
                         if !is_fontstring {
                             region_kept.insert(rh, last);
@@ -1621,9 +1704,16 @@ impl UiScript {
                     .unwrap_or(rect);
                 // Into the solver too: a later region in this sweep that anchors here needs it.
                 solver.set_external(region_id, rect);
-                if region_resolved.get(&rh) != Some(&rect) {
+                let old = region_resolved.get(&rh).copied();
+                if !opt_rect_bits_eq(old, Some(rect)) {
                     region_resolved.insert(rh, rect);
                     paint_dirty_regions.push(rh);
+                    state_hash ^= node_rect_hash(region_id, old)
+                        ^ node_rect_hash(region_id, Some(rect));
+                    if moved_sample_len < moved_sample.len() {
+                        moved_sample[moved_sample_len] = (region_id, old, Some(rect));
+                        moved_sample_len += 1;
+                    }
                     changed = true;
                 }
                 if region_kept.remove(&rh).is_some() {
@@ -1643,6 +1733,7 @@ impl UiScript {
                 if !scope.has(id, MARK_PASSING) {
                     scope.mark(id, MARK_PASSING);
                     passing.push(id);
+                    deferral_changed = true;
                     changed = true;
                 }
             }
@@ -1686,6 +1777,7 @@ impl UiScript {
                 if let Some(&rh) = id_to_region.get(&t) {
                     fail_loose(rh, arena, region_resolved, region_kept, paint_dirty_regions);
                 }
+                deferral_changed = true;
                 changed = true;
             }
 
@@ -1709,7 +1801,8 @@ impl UiScript {
                 }
                 if let Some((frames_before, regions_before)) = &verify_against {
                     assert!(
-                        frames_before == resolved && regions_before == region_resolved,
+                        rect_map_bits_eq(frames_before, resolved)
+                            && rect_map_bits_eq(regions_before, region_resolved),
                         "WOW_LAYOUT_VERIFY: the change gate skipped a resolve that would have \
                          MOVED something — the fingerprint's read set is incomplete. \
                          frames {} -> {} changed, regions {} -> {} changed",
@@ -1729,7 +1822,6 @@ impl UiScript {
                 }
                 // ── Re-arm the ledger ─────────────────────────────────────────────────────────
                 // The graph now describes a converged model, so writes may name nodes against it.
-                // Only here: the cycle bail below leaves it `None`.
                 *layout_touched = Some(Vec::new());
                 // Under verify, `resolve_layout` re-derives this frame from scratch and compares.
                 *layout_verify_recheck = incremental && verify;
@@ -1747,20 +1839,75 @@ impl UiScript {
                 );
                 return;
             }
-            if round + 1 == round_cap {
+            let repeated_state = if deferral_changed {
+                seen_states.clear();
+                seen_states.push(state_hash);
+                false
+            } else if seen_states.contains(&state_hash) {
+                true
+            } else {
+                seen_states.push(state_hash);
+                false
+            };
+            if repeated_state || round + 1 == round_cap {
+                let reason = if repeated_state {
+                    "oscillation"
+                } else {
+                    "round cap"
+                };
+                let mut sample = String::new();
+                for &(id, old, new) in &moved_sample[..moved_sample_len] {
+                    use std::fmt::Write;
+                    if !sample.is_empty() {
+                        sample.push_str(", ");
+                    }
+                    if let Some(&h) = id_to_frame.get(&id) {
+                        let name = arena
+                            .frame(h)
+                            .and_then(|f| f.name.as_deref())
+                            .unwrap_or("<unnamed>");
+                        let _ = write!(sample, "frame#{id}({name}) {old:?} -> {new:?}");
+                    } else if let Some(&rh) = id_to_region.get(&id) {
+                        let r = arena.region(rh);
+                        let name = r.and_then(|r| r.name.as_deref()).unwrap_or("<unnamed>");
+                        let owner = r
+                            .and_then(|r| arena.frame(r.owner))
+                            .and_then(|f| f.name.as_deref())
+                            .unwrap_or("<unnamed>");
+                        let _ = write!(
+                            sample,
+                            "region#{id}({name} on {owner}) {old:?} -> {new:?}"
+                        );
+                    } else {
+                        let _ = write!(sample, "id#{id} {old:?} -> {new:?}");
+                    }
+                }
                 // `Model::record_warning` inlined, as the model is destructured. Verify's re-run
                 // truncates `warnings` but not the log, so a verify build may count a row twice.
                 let msg = format!(
-                    "layout: anchor graph did not converge in {round_cap} rounds — \
-                     an anchor cycle? (rects left at their last pass)"
+                    "layout: anchor graph did not converge in {} rounds ({reason}) — \
+                     an anchor cycle? (rects left at their last pass; moving: {sample})",
+                    round + 1,
                 );
                 diagnostics.record(super::diagnostics::DiagnosticKind::Warning, &msg);
                 warnings.push(msg);
+                break;
             }
         }
-        // The cycle bail: its rects are this frame's, so their size changes still fire, and the
-        // scope forgets a graph that never settled.
-        scope.invalidate();
+        // The cycle bail: commit the graph inputs (which are valid even when a cycle prevented
+        // rect convergence) and close tier 1 so a persistent cycle does not poison every
+        // subsequent frame into a full-scope re-derivation; any future layout write still re-opens
+        // it via `layout_epoch`. Leave `layout_verify_recheck` false because a bailed cycle's last
+        // rects depend on iteration order/count.
+        *layout_fingerprint = fp;
+        *layout_screen = Some(*screen);
+        if incremental {
+            scope.commit_incremental();
+        } else {
+            scope.commit(*screen);
+        }
+        *layout_touched = Some(Vec::new());
+        *layout_epoch_resolved = Some(epoch_at_entry);
         *layout_chain = chain;
         queue_size_changes(
             &watched,
@@ -2218,4 +2365,78 @@ fn stale_measure_key(model: &Model, rh: RegionHandle) -> Option<(u64, f32)> {
         return None;
     }
     Some((key, scale))
+}
+
+#[cfg(test)]
+mod cycle_tests {
+    use super::*;
+    use crate::layout::{Anchor, Point};
+
+    #[test]
+    fn drifting_frame_region_cycle_bails_within_cap_and_names_node() {
+        let mut s = UiScript::new().unwrap();
+        s.run(
+            r#"
+            for i = 1, 100 do
+                local pad = CreateFrame("Frame", "PadFrame" .. i)
+                pad:SetWidth(10); pad:SetHeight(10)
+                pad:SetPoint("BOTTOMLEFT", i, 0)
+            end
+            CycleFrame = CreateFrame("Frame", "CycleFrame")
+            CycleFrame:SetWidth(40); CycleFrame:SetHeight(20)
+            CycleFrame:SetPoint("BOTTOMLEFT", 10, 10)
+            CycleTex = CycleFrame:CreateTexture("CycleTex")
+            CycleTex:SetWidth(20); CycleTex:SetHeight(20)
+            CycleTex:SetPoint("BOTTOMLEFT", CycleFrame, "BOTTOMLEFT", 5, 0)
+        "#,
+        )
+        .unwrap();
+        s.resolve();
+        s.take_warnings();
+
+        // Directly inject a frame -> region anchor (bypassing Lua's SetPoint cycle guard, as XML
+        // or engine anchor rewrites can) so CycleFrame <-> CycleTex drifts by +10 every round.
+        {
+            let mut m = s.model_mut();
+            let fh = m.arena.lookup("CycleFrame").expect("CycleFrame");
+            let rh = m.arena.frame(fh).unwrap().regions[0];
+            let rid = m.region_id(rh);
+            let units = m.layout_units();
+            let input = m.layout_inputs.entry(fh).or_default();
+            input.anchors.clear();
+            input
+                .anchors
+                .set(Anchor::new(Point::BottomLeft, rid, Point::BottomLeft, 5.0, 0.0), units);
+            m.invalidate_frame(fh, true);
+        }
+
+        let before = s.layout_rounds();
+        s.resolve();
+        let used = s.layout_rounds() - before;
+        assert!(
+            used <= 64,
+            "drifting cycle must bail within MAX_LAYOUT_ROUNDS (64), used {used}"
+        );
+        let warnings = s.take_warnings();
+        assert!(
+            warnings.iter().any(|w| w.contains("did not converge")
+                && (w.contains("CycleFrame") || w.contains("CycleTex"))),
+            "cycle warning must name the moving node(s): {warnings:?}"
+        );
+        // The layout scope stays valid (not invalidated) and tier 1 closes at entry epoch.
+        let m = s.model_ref();
+        assert_eq!(m.layout_epoch_resolved, Some(m.layout_epoch));
+        assert!(m.layout_touched.is_some());
+    }
+
+    #[test]
+    fn node_rect_hash_cancels_on_round_trip() {
+        let r1 = Rect::new(0.0, 10.0, 20.0, 50.0);
+        let r2 = Rect::new(0.0, 30.0, 20.0, 70.0);
+        let mut h = 0u64;
+        h ^= node_rect_hash(7, Some(r1)) ^ node_rect_hash(7, Some(r2));
+        assert_ne!(h, 0);
+        h ^= node_rect_hash(7, Some(r2)) ^ node_rect_hash(7, Some(r1));
+        assert_eq!(h, 0);
+    }
 }

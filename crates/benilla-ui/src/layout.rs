@@ -97,6 +97,16 @@ impl Rect {
         }
     }
 
+    /// Bitwise equality across all four edges, treating identical `NaN` payloads as equal so a
+    /// `NaN` rect converges instead of tripping `!=` on every layout fixpoint round.
+    #[inline]
+    pub fn bits_eq(self, other: Rect) -> bool {
+        self.bottom.to_bits() == other.bottom.to_bits()
+            && self.left.to_bits() == other.left.to_bits()
+            && self.top.to_bits() == other.top.to_bits()
+            && self.right.to_bits() == other.right.to_bits()
+    }
+
     #[inline]
     pub const fn to_array(self) -> [f32; 4] {
         [self.bottom, self.left, self.top, self.right]
