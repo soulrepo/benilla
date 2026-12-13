@@ -706,16 +706,21 @@ impl ViewNode for StaticGxNode {
             return Ok(());
         }
         // All four pipelines or none: a region drawing only its opaque half would flash its
-        // cutout content off for a frame.
-        let mut ready: HashMap<(bool, bool), &RenderPipeline> = HashMap::default();
-        for (k, id) in &pipes.pipelines {
-            match pipeline_cache.get_render_pipeline(*id) {
-                Some(p) => {
-                    ready.insert(*k, p);
-                }
+        // cutout content off for a frame. Indexed by `(cutout << 1) | two_sided` on the stack.
+        let mut ready: [Option<&RenderPipeline>; 4] = [None; 4];
+        for (&k, &id) in &pipes.pipelines {
+            let idx = (usize::from(k.0) << 1) | usize::from(k.1);
+            match pipeline_cache.get_render_pipeline(id) {
+                Some(p) => ready[idx] = Some(p),
                 None => return Ok(()),
             }
         }
+        let ready: [&RenderPipeline; 4] = [
+            ready[0].unwrap(),
+            ready[1].unwrap(),
+            ready[2].unwrap(),
+            ready[3].unwrap(),
+        ];
         let depth_attachment = depth.get_attachment(StoreOp::Store);
         let color_attachment = target.get_color_attachment();
         // `render/static_gx/elapsed_gpu` on Vulkan and DX12: the perf journal's `gpu_static`.
@@ -754,7 +759,9 @@ impl ViewNode for StaticGxNode {
                         continue;
                     }
                 }
-                pass.set_render_pipeline(ready[&(run.cutout, run.two_sided)]);
+                pass.set_render_pipeline(
+                    ready[(usize::from(run.cutout) << 1) | usize::from(run.two_sided)],
+                );
                 pass.set_bind_group(1, &gpu.bind_groups[run.slot].1, &[]);
                 pass.draw_indexed(
                     (islice.range.start + run.index_range.start)

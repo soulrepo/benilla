@@ -217,6 +217,9 @@ pub(crate) struct Owners<'w, 's> {
     /// Parked rigs (`AnimParked`): entity-owned emitters whose model/host is PVS- or frustum-parked
     /// freeze alongside the rig without waiting for `Visibility::Hidden`.
     parked: Query<'w, 's, (), With<crate::rig_anim::AnimParked>>,
+    /// Attached-model parent chain so equipment/weapon/spell emitters freeze when their wearer is
+    /// `AnimParked`.
+    parent_models: Query<'w, 's, &'static crate::model_fade::ParentModel>,
     /// The transport the owner's model rides, if any: world-mode particles' stored frame.
     rides: crate::ride_frame::RideFrames<'w, 's>,
     /// Quick emptiness check: skips the `ParentModel` chain walk when nobody rides a transport.
@@ -232,17 +235,30 @@ impl Owners<'_, '_> {
             .map(|gt| (*gt, gt.is_changed()))
     }
 
-    /// Is the owner's model undrawn (last propagate's verdict) and did visibility change?
-    fn hidden_with_changed(&self, owner: Entity) -> (bool, bool) {
-        match self.visibility.get(owner) {
-            Ok(v) => (!v.get(), v.is_changed()),
-            Err(_) => (false, false),
-        }
+    /// Is the entity undrawn (last propagate's verdict) and did visibility change?
+    fn try_hidden_with_changed(&self, entity: Entity) -> Option<(bool, bool)> {
+        self.visibility
+            .get(entity)
+            .ok()
+            .map(|v| (!v.get(), v.is_changed()))
     }
 
+    /// True if `entity` or any of its attached-model ancestors (up to 3 hops) is `AnimParked`.
     #[inline]
-    fn is_parked(&self, entity: Entity) -> bool {
-        self.parked.contains(entity)
+    fn is_parked_chain(&self, mut entity: Entity) -> bool {
+        if self.parked.contains(entity) {
+            return true;
+        }
+        for _ in 0..3 {
+            let Ok(pm) = self.parent_models.get(entity) else {
+                break;
+            };
+            entity = pm.0;
+            if self.parked.contains(entity) {
+                return true;
+            }
+        }
+        false
     }
 }
 
@@ -798,11 +814,11 @@ fn step_emitter(
             None => Some((emitter.anchor_pos, false)),
         };
         // And the owner's own draw verdict: an emitter is a world root, so a hide on its
-        // model's hierarchy never reaches it. Also freeze when the owner/anchor/host rig is
-        // `AnimParked` (off-frustum or PVS-culled interior unit).
-        let owner_parked = emitter.anchor.is_some_and(|a| ctx.owners.is_parked(a))
-            || emitter.host.is_some_and(|h| ctx.owners.is_parked(h))
-            || emitter.owner.is_some_and(|o| ctx.owners.is_parked(o));
+        // model's hierarchy never reaches it. Also freeze when the owner/anchor/host rig (or an
+        // attached-model wearer up to 3 `ParentModel` hops) is `AnimParked`.
+        let owner_parked = emitter.anchor.is_some_and(|a| ctx.owners.is_parked_chain(a))
+            || emitter.host.is_some_and(|h| ctx.owners.is_parked_chain(h))
+            || emitter.owner.is_some_and(|o| ctx.owners.is_parked_chain(o));
         if owner_parked {
             if !emitter.gated {
                 emitter.gated = true;
@@ -817,7 +833,13 @@ fn step_emitter(
         }
         let (owner_hidden, vis_changed) = emitter
             .owner
-            .map_or((false, false), |o| ctx.owners.hidden_with_changed(o));
+            .and_then(|o| ctx.owners.try_hidden_with_changed(o))
+            .or_else(|| {
+                emitter
+                    .anchor
+                    .and_then(|a| ctx.owners.try_hidden_with_changed(a))
+            })
+            .unwrap_or((false, false));
         if let Some((at, pos_changed)) = subject {
             if emitter.gate_evaluated && ctx.gate_inputs_still && !pos_changed && !vis_changed {
                 if emitter.gated {
@@ -1511,6 +1533,11 @@ fn step_emitter(
         } else {
             0.0
         };
+    // Emit camera-relative vertices directly in parallel `simulate_particles` (which runs after
+    // `TransformSystems::Propagate`, so `e_cam_pos` matches `ExtractedView::world_from_view`),
+    // eliminating the single-threaded render-world vertex rebase in `prepare_effects`. Keep
+    // world-space vertices only while `$WOW_PARTICLE_DEPTHDUMP` is actively dumping this frame.
+    let emit_cam_relative = dump.as_ref().is_none_or(|(_, f, _)| f.is_none());
     let start = worker.verts.len() as u32;
     if want_quads && !particles.is_empty() {
         expand_quads(
@@ -1520,6 +1547,7 @@ fn step_emitter(
             placement_affine,
             placement,
             &cam,
+            emit_cam_relative,
             &mut worker.depth_scratch,
             &mut worker.verts,
         );
@@ -1586,7 +1614,7 @@ fn step_emitter(
                 bias,
                 raster_bias: 0,
                 raster_slope: 0.0,
-                cam_relative: false,
+                cam_relative: emit_cam_relative,
                 no_depth_test: false,
                 main_entity: entity,
                 light: light_override.map(|l| l.0.clone()),
@@ -1608,6 +1636,7 @@ fn step_emitter(
             placement_affine,
             placement,
             &cam,
+            emit_cam_relative,
             &mut worker.depth_scratch,
             &mut worker.verts,
         );
@@ -1631,7 +1660,7 @@ fn step_emitter(
                     bias,
                     raster_bias: 0,
                     raster_slope: 0.0,
-                    cam_relative: false,
+                    cam_relative: emit_cam_relative,
                     no_depth_test: false,
                     main_entity: entity,
                     light: light_override.map(|l| l.0.clone()),

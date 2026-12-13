@@ -85,15 +85,21 @@ fn depth_column(
     frame: &DrawFrame,
     model_to_world: Option<&bevy::math::Affine3A>,
     cam: &CamBasis,
+    cam_relative: bool,
 ) -> [f32; 4] {
     let forward = cam.up.cross(cam.right);
     if let Some(m) = model_to_world {
         let origin = Vec3::from(m.translation);
+        let rel = if cam_relative {
+            origin
+        } else {
+            origin - cam.pos
+        };
         [
             Vec3::from(m.matrix3.x_axis).dot(forward),
             Vec3::from(m.matrix3.y_axis).dot(forward),
             Vec3::from(m.matrix3.z_axis).dot(forward),
-            (origin - cam.pos).dot(forward),
+            rel.dot(forward),
         ]
     } else if let Some(m) = frame.ride.matrix() {
         let origin = Vec3::from(m.translation);
@@ -200,8 +206,8 @@ fn depth_order(depths: impl ExactSizeIterator<Item = f32>) -> Vec<usize> {
     order
 }
 
-/// Expand one pool into the shared stream: world-space quads, corners in perimeter order for the
-/// lane's `[0,1,2, 0,2,3]` indices.
+/// Expand one pool into the shared stream: world-space (or camera-relative when `cam_relative` is
+/// set) quads, corners in perimeter order for the lane's `[0,1,2, 0,2,3]` indices.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn expand_quads(
     def: &ParticleEmitterDef,
@@ -210,11 +216,13 @@ pub(super) fn expand_quads(
     placement_affine: &bevy::math::Affine3A,
     placement: &Transform,
     cam: &CamBasis,
+    cam_relative: bool,
     depth_scratch: &mut DepthScratch,
     out: &mut Vec<EffectVertex>,
 ) {
     let anchored = frame.anchored;
     let (cam_right, cam_up) = (cam.right, cam.up);
+    let cam_origin = if cam_relative { cam.pos } else { Vec3::ZERO };
     // Pre-reserve vertices for this cloud to avoid growth reallocations inside the inner loop.
     let quads_per_particle = if def.head_tail == 2 { 2 } else { 1 };
     out.reserve(particles.len() * quads_per_particle * 4);
@@ -226,6 +234,7 @@ pub(super) fn expand_quads(
     };
     // Model-mode transform with `wow_to_bevy([x, y, z]) = (-y, z, -x)` folded into the basis
     // columns once per emitter, avoiding per-particle quaternion multiplies and `compute_affine`.
+    // When emitting camera-relative vertices, subtract `cam_origin` once in the translation column.
     let model_to_world = (!anchored).then(|| {
         bevy::math::Affine3A::from_mat3_translation(
             Mat3::from_cols(
@@ -233,7 +242,7 @@ pub(super) fn expand_quads(
                 (-placement_affine.matrix3.x_axis).into(),
                 placement_affine.matrix3.y_axis.into(),
             ),
-            placement_affine.translation.into(),
+            Vec3::from(placement_affine.translation) - cam_origin,
         )
     });
     // XY quads (file flag 0x1000, `0x7b41a3`) lie flat in the emitter's XY plane under the live
@@ -291,7 +300,7 @@ pub(super) fn expand_quads(
             rgba[3] *= frame_alpha;
             let center = match model_to_world {
                 Some(m) => m.transform_point3(p.pos),
-                None => p.pos,
+                None => p.pos - cam_origin,
             };
             let (r, u) = if spin != 0.0 {
                 let (sa, ca) = spin_angle(spin, p.age, p.phase).sin_cos();
@@ -360,7 +369,7 @@ pub(super) fn expand_quads(
         // the FFX chain's scene reads apply their 255 saturation (`ffx_glow.wgsl`), not this.
         let center = match model_to_world {
             Some(m) => m.transform_point3(p.pos),
-            None => frame.ride.to_world(p.pos),
+            None => frame.ride.to_world(p.pos) - cam_origin,
         };
         // `size` is the half-extent (corners ±1.0, `0x7b2d0c`), times the gated twinkle and the
         // flagged instance scale; a twinkle range with min == max burns steady.
@@ -459,7 +468,8 @@ pub(super) fn expand_quads(
     };
     if def.sorted() {
         // `0x7b3a5b`: `((m22·z + m12·y) + m02·x) + m32` over the stored position, in that order.
-        let [m02, m12, m22, m32] = depth_column(frame, model_to_world.as_ref(), cam);
+        let [m02, m12, m22, m32] =
+            depth_column(frame, model_to_world.as_ref(), cam, cam_relative);
         depth_order_into(
             particles
                 .iter()
@@ -543,6 +553,7 @@ mod tests {
                 &bevy::math::Affine3A::IDENTITY,
                 &Transform::IDENTITY,
                 &cam,
+                false,
                 &mut scratch,
                 &mut out,
             );
@@ -588,6 +599,7 @@ mod tests {
             &bevy::math::Affine3A::IDENTITY,
             &Transform::IDENTITY,
             &cam,
+            false,
             &mut scratch,
             &mut out,
         );
@@ -630,6 +642,7 @@ mod tests {
                 &bevy::math::Affine3A::IDENTITY,
                 &Transform::IDENTITY,
                 &cam,
+                false,
                 &mut scratch,
                 &mut out,
             );

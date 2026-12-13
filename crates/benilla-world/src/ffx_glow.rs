@@ -561,9 +561,73 @@ struct FfxGlowTextures {
     /// texture, which `post_process_write` flips per call on a `Write` view, so bind per frame.
     gauss_h_bind: BindGroup,
     gauss_v_bind: BindGroup,
+    /// Per-`TextureViewId` bind-group caches for the downsample and combine passes (a `Write` view
+    /// ping-pongs between just two main texture views, so caching avoids recreating 2-3 GPU bind
+    /// groups every frame). Bounded to 4 entries and dropped automatically on resize.
+    down_binds: std::sync::Mutex<Vec<(bevy::render::render_resource::TextureViewId, BindGroup)>>,
+    combine_binds: std::sync::Mutex<Vec<(bevy::render::render_resource::TextureViewId, BindGroup)>>,
     /// This view's combine pair, keyed on its camera's output (`FinalPassTarget::format`), or
     /// `None` while an [`FfxBackdrop`] claims the view.
     combine: Option<FfxCombinePair>,
+}
+
+impl FfxGlowTextures {
+    fn down_bind_for(
+        &self,
+        source: &TextureView,
+        pipelines: &FfxGlowPipelines,
+        pipeline_cache: &PipelineCache,
+        render_device: &RenderDevice,
+    ) -> BindGroup {
+        let id = source.id();
+        let mut cache = self.down_binds.lock().unwrap();
+        if let Some((_, bg)) = cache.iter().find(|(k, _)| *k == id) {
+            return bg.clone();
+        }
+        let layout_filter = pipeline_cache.get_bind_group_layout(&pipelines.layout_filter);
+        let bg = render_device.create_bind_group(
+            "ffx_glow_down_quarter",
+            &layout_filter,
+            &BindGroupEntries::sequential((source, &pipelines.sampler)),
+        );
+        if cache.len() >= 4 {
+            cache.clear();
+        }
+        cache.push((id, bg.clone()));
+        bg
+    }
+
+    fn combine_bind_for(
+        &self,
+        source: &TextureView,
+        pipelines: &FfxGlowPipelines,
+        pipeline_cache: &PipelineCache,
+        render_device: &RenderDevice,
+    ) -> BindGroup {
+        let id = source.id();
+        let mut cache = self.combine_binds.lock().unwrap();
+        if let Some((_, bg)) = cache.iter().find(|(k, _)| *k == id) {
+            return bg.clone();
+        }
+        let layout_combine = pipeline_cache.get_bind_group_layout(&pipelines.layout_combine);
+        let bg = render_device.create_bind_group(
+            "ffx_glow_combine",
+            &layout_combine,
+            &BindGroupEntries::sequential((
+                source,
+                &pipelines.sampler,
+                &self.quarter_a.default_view,
+                self.gain_buf.as_entire_binding(),
+                &pipelines.wave_view,
+                &pipelines.wave_sampler,
+            )),
+        );
+        if cache.len() >= 4 {
+            cache.clear();
+        }
+        cache.push((id, bg.clone()));
+        bg
+    }
 }
 
 /// One view's dry and underwater combine pipelines, and the key they were specialised on.
@@ -714,6 +778,8 @@ fn prepare_textures(
             gain_buf,
             gauss_h_bind,
             gauss_v_bind,
+            down_binds: std::sync::Mutex::new(Vec::with_capacity(2)),
+            combine_binds: std::sync::Mutex::new(Vec::with_capacity(2)),
             combine,
         });
     }
@@ -857,13 +923,8 @@ impl ViewNode for FfxGlowNode {
         // With both zero the filter passes are skipped, and the stale, finite ¼-res target is
         // multiplied by zero.
         if blur_read(&uniform) {
-            let layout_filter = pipeline_cache.get_bind_group_layout(&pipelines.layout_filter);
-            // Per frame: a `Write` view flips its main texture per call ([`FfxGlowTextures`]).
-            let down_bind = render_device.create_bind_group(
-                "ffx_glow_down_quarter",
-                &layout_filter,
-                &BindGroupEntries::sequential((source, &pipelines.sampler)),
-            );
+            let down_bind =
+                textures.down_bind_for(source, pipelines, pipeline_cache, &render_device);
 
             // source → ¼a (one Box4), ¼a → ¼b (Gauss H), ¼b → ¼a (Gauss V), each in its own
             // diagnostic span; the journal's `gpu_glow` column is their sum.
@@ -920,20 +981,7 @@ impl ViewNode for FfxGlowNode {
             0,
             bytemuck::cast_slice(&uniform),
         );
-        // The combine into the view's output, bound per frame as the downsample is.
-        let layout_combine = pipeline_cache.get_bind_group_layout(&pipelines.layout_combine);
-        let bind = render_device.create_bind_group(
-            "ffx_glow_combine",
-            &layout_combine,
-            &BindGroupEntries::sequential((
-                out.source,
-                &pipelines.sampler,
-                &textures.quarter_a.default_view,
-                textures.gain_buf.as_entire_binding(),
-                &pipelines.wave_view,
-                &pipelines.wave_sampler,
-            )),
-        );
+        let bind = textures.combine_bind_for(out.source, pipelines, pipeline_cache, &render_device);
         let scissor = out.scissor_rect();
         let mut pass = render_context
             .command_encoder()
@@ -1091,19 +1139,11 @@ impl ViewNode for FfxTransparent2dNode {
                     0,
                     bytemuck::cast_slice(&uniform),
                 );
-                let layout = pipeline_cache.get_bind_group_layout(&pipelines.layout_combine);
-                // The world view's finished main texture and this frame's ¼-res blur, per frame.
-                let bind = render_context.render_device().create_bind_group(
-                    "ffx_glow_combine",
-                    &layout,
-                    &BindGroupEntries::sequential((
-                        world_target.main_texture_view(),
-                        &pipelines.sampler,
-                        &textures.quarter_a.default_view,
-                        textures.gain_buf.as_entire_binding(),
-                        &pipelines.wave_view,
-                        &pipelines.wave_sampler,
-                    )),
+                let bind = textures.combine_bind_for(
+                    world_target.main_texture_view(),
+                    pipelines,
+                    pipeline_cache,
+                    render_context.render_device(),
                 );
                 Some((combine, bind))
             });

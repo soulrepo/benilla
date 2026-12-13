@@ -170,7 +170,8 @@ pub struct EffectDraw {
     /// rebase for the world meshes' own `clip_from_world`, so the tie it settles is like for like.
     pub(crate) raster_bias: i32,
     pub(crate) raster_slope: f32,
-    pub(crate) cam_relative: bool,
+    /// True when the producer wrote camera-relative vertex positions (offset by `cam`'s origin).
+    pub cam_relative: bool,
     pub(crate) no_depth_test: bool,
     /// Vertex range in [`EffectQuads::verts`] (a multiple of 4 for quads, 3 for tris).
     pub range: Range<u32>,

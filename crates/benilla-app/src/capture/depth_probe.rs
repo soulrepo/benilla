@@ -190,14 +190,17 @@ fn collect_quads(
             continue;
         }
         // Every draw record this emitter committed this frame (its own pool + child pools).
-        let ranges = quads
+        let cam_pos = cam_tf.translation();
+        let pos: Vec<[f32; 3]> = quads
             .draws
             .iter()
             .filter(|d| d.main_entity == entity)
-            .map(|d| d.range.clone());
-        let pos: Vec<[f32; 3]> = ranges
-            .flat_map(|r| quads.verts[r.start as usize..r.end as usize].iter())
-            .map(|v| v.pos)
+            .flat_map(|d| {
+                let off = if d.cam_relative { cam_pos } else { Vec3::ZERO };
+                quads.verts[d.range.start as usize..d.range.end as usize]
+                    .iter()
+                    .map(move |v| (Vec3::from(v.pos) + off).to_array())
+            })
             .collect();
         for (index, quad) in pos.as_chunks::<4>().0.iter().enumerate() {
             let mut corners = [Vec2::ZERO; 4];

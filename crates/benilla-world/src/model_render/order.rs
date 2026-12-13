@@ -474,23 +474,38 @@ fn m2_keys(
     })
 }
 
-/// Merge the M2 list into the other items, each list keeping its own order: at each step the
+/// Merge `others` and `m2` directly into `out` (reusing `out`'s allocation): at each step the
 /// head nearer the back goes first, the other item on a tie.
-fn merge<T>(others: Vec<(f32, T)>, m2: Vec<(f32, T)>) -> Vec<T> {
-    let mut out = Vec::with_capacity(others.len() + m2.len());
-    let mut others = others.into_iter().peekable();
-    let mut m2 = m2.into_iter().peekable();
+fn merge_into<T>(
+    others: &mut Vec<(f32, T)>,
+    m2: &mut Vec<(M2Keys, T)>,
+    out: &mut Vec<T>,
+) {
+    out.clear();
+    out.reserve(others.len() + m2.len());
+    let mut oi = others.drain(..).peekable();
+    let mut mi = m2.drain(..).peekable();
     loop {
-        let take_m2 = match (others.peek(), m2.peek()) {
-            (Some(o), Some(m)) => m.0 < o.0,
+        let take_m2 = match (oi.peek(), mi.peek()) {
+            (Some(o), Some(m)) => m.0.merge_depth < o.0,
             (None, Some(_)) => true,
             (Some(_), None) => false,
             (None, None) => break,
         };
-        let next = if take_m2 { m2.next() } else { others.next() };
-        out.extend(next.map(|(_, item)| item));
+        if take_m2 {
+            if let Some((_, item)) = mi.next() {
+                out.push(item);
+            }
+        } else if let Some((_, item)) = oi.next() {
+            out.push(item);
+        }
     }
-    out
+}
+
+#[derive(Default)]
+struct OrderScratch {
+    others: Vec<(f32, Transparent3d)>,
+    m2: Vec<(M2Keys, Transparent3d)>,
 }
 
 /// Re-sort each view's transparent list with the M2 batches in the reference's order.
@@ -500,16 +515,24 @@ fn order_m2_transparents(
     materials: Res<RenderMaterialInstances>,
     sorts: Res<MaterialSorts>,
     links: Res<RenderSortLinks>,
+    mut scratch: Local<OrderScratch>,
 ) {
+    if links.0.is_empty() {
+        return;
+    }
+    let OrderScratch { others, m2 } = &mut *scratch;
     for view in &views {
         let Some(phase) = phases.get_mut(&view.retained_view_entity) else {
             continue;
         };
+        if phase.items.is_empty() {
+            continue;
+        }
         let rangefinder = view.rangefinder3d();
         let eye = view.world_from_view.translation();
-        let mut others = Vec::with_capacity(phase.items.len());
-        let mut m2 = Vec::new();
-        for mut item in std::mem::take(&mut phase.items) {
+        others.clear();
+        m2.clear();
+        for mut item in phase.items.drain(..) {
             let keys = links.0.get(&item.entity.1).and_then(|link| {
                 let sort = materials
                     .instances
@@ -526,15 +549,11 @@ fn order_m2_transparents(
             }
         }
         if m2.is_empty() {
-            phase.items = others.into_iter().map(|(_, item)| item).collect();
+            phase.items.extend(others.drain(..).map(|(_, item)| item));
             continue;
         }
         m2.sort_by(|a, b| m2_cmp(&a.0, &b.0));
-        let m2 = m2
-            .into_iter()
-            .map(|(keys, item)| (keys.merge_depth, item))
-            .collect();
-        phase.items = merge(others, m2);
+        merge_into(others, m2, &mut phase.items);
     }
 }
 
@@ -688,10 +707,28 @@ mod tests {
     /// The M2 list goes back among the other items by view depth, each list in its own order.
     #[test]
     fn the_m2_list_merges_among_the_other_items() {
-        let others = vec![(-30.0, "far glass"), (-5.0, "near glass")];
-        let m2 = vec![(-10.0, "m2 a"), (-20.0, "m2 b"), (-1.0, "m2 c")];
+        let mut others = vec![(-30.0, "far glass"), (-5.0, "near glass")];
+        let mut m2: Vec<(M2Keys, &str)> = [(-10.0, "m2 a"), (-20.0, "m2 b"), (-1.0, "m2 c")]
+            .into_iter()
+            .map(|(d, s)| {
+                (
+                    M2Keys {
+                        band: 0.0,
+                        merge_depth: d,
+                        order: BatchOrder::default(),
+                        key_depth: d,
+                        batch_depth: d,
+                        fill_copy: false,
+                        instance: 0,
+                    },
+                    s,
+                )
+            })
+            .collect();
+        let mut out = Vec::new();
+        merge_into(&mut others, &mut m2, &mut out);
         assert_eq!(
-            merge(others, m2),
+            out,
             vec!["far glass", "m2 a", "m2 b", "near glass", "m2 c"]
         );
     }
