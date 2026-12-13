@@ -215,36 +215,44 @@ pub(super) fn emit(
     // The font object's `<Shadow>` (`MasterFont`'s `(1, -1)` black, `Fonts.xml:55`, which most
     // GameFonts inherit): the fill's layout and cells again at the offset in the shadow colour,
     // pushed first so the stable sort draws it behind. WoW's `y="-1"` is down: screen `dy = −y`.
-    if let (Some(sh), Some((dx, dy))) = (style.shadow, shadow_delta) {
-        let srect = Rect::new(
-            draw_rect.min.x + dx,
-            draw_rect.min.y + dy,
-            draw_rect.max.x + dx,
-            draw_rect.max.y + dy,
-        );
-        let shadow_spec = crate::ui_text::FontSpec { ..spec };
-        let shadow_color = sh.color.to_f32();
-        let mut sq = layout_text_quads(
-            &mut atlas.lock(),
-            draw_text,
-            srect,
-            shadow_color,
-            draw_justify,
-            host.z,
-            shadow_spec,
-            seat,
-        );
-        for q in &mut sq {
-            // Markup tints ride the fill only; the alpha is [`shadow_alpha`].
-            q.color = [
-                shadow_color[0],
-                shadow_color[1],
-                shadow_color[2],
-                shadow_alpha(q.color[3], base_color[3], host.alpha),
-            ];
-            q.clip = text_clip;
+    // Because `shadow_offset_px` rounds `(dx, dy)` to whole pixels, vertical snapping commutes
+    // identically with translating the fill's quads — so when there is no per-glyph alpha gradient,
+    // lay out the fill once and emit translated shadow copies directly before the fill quads.
+    let shadow_single_pass = style.shadow.is_some()
+        && shadow_delta.is_some()
+        && spec.alpha_gradient.is_none();
+    if !shadow_single_pass {
+        if let (Some(sh), Some((dx, dy))) = (style.shadow, shadow_delta) {
+            let srect = Rect::new(
+                draw_rect.min.x + dx,
+                draw_rect.min.y + dy,
+                draw_rect.max.x + dx,
+                draw_rect.max.y + dy,
+            );
+            let shadow_spec = crate::ui_text::FontSpec { ..spec };
+            let shadow_color = sh.color.to_f32();
+            let mut sq = layout_text_quads(
+                &mut atlas.lock(),
+                draw_text,
+                srect,
+                shadow_color,
+                draw_justify,
+                host.z,
+                shadow_spec,
+                seat,
+            );
+            for q in &mut sq {
+                // Markup tints ride the fill only; the alpha is [`shadow_alpha`].
+                q.color = [
+                    shadow_color[0],
+                    shadow_color[1],
+                    shadow_color[2],
+                    shadow_alpha(q.color[3], base_color[3], host.alpha),
+                ];
+                q.clip = text_clip;
+            }
+            out.extend(sq);
         }
-        out.extend(sq);
     }
     let mut glyphs = if let Some(fh) = style.link_owner {
         // A text whose links take buttons: collect them for the click hit-test.
@@ -287,6 +295,28 @@ pub(super) fn emit(
             seat,
         )
     };
+    if shadow_single_pass {
+        if let (Some(sh), Some((dx, dy))) = (style.shadow, shadow_delta) {
+            let shadow_color = sh.color.to_f32();
+            let col = [
+                shadow_color[0],
+                shadow_color[1],
+                shadow_color[2],
+                shadow_alpha(shadow_color[3], base_color[3], host.alpha),
+            ];
+            out.reserve(glyphs.len() * 2);
+            for g in &glyphs {
+                let mut sq = g.clone();
+                sq.rect.min.x += dx;
+                sq.rect.min.y += dy;
+                sq.rect.max.x += dx;
+                sq.rect.max.y += dy;
+                sq.color = col;
+                sq.clip = text_clip;
+                out.push(sq);
+            }
+        }
+    }
     for q in &mut glyphs {
         q.color[3] *= host.alpha;
         q.clip = text_clip;

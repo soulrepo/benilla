@@ -1300,8 +1300,8 @@ fn rebuild_ui_mesh(
     let n_sorted = q.quads.len() + q.overlays.len();
 
     // Sort only the small overlay slice when base is already sorted.
+    pools.overlay_order.clear();
     if base_sorted && !q.overlays.is_empty() {
-        pools.overlay_order.clear();
         pools.overlay_order.extend(0..q.overlays.len());
         if !q.overlays.windows(2).all(|w| w[0].z_key <= w[1].z_key) {
             pools

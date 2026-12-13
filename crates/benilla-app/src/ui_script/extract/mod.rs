@@ -369,9 +369,12 @@ fn splice_simple(eq: &benilla_ui::script::ExtractedQuad) -> bool {
         | QuadContent::Movie { .. }
         | QuadContent::ColorWheel
         | QuadContent::ColorValue { .. } => true,
-        // Region text only: a message line's link spans replace the whole set, and a line losing
-        // its link would leave a stale rect while the tripwire's scratch stays empty.
-        QuadContent::Text { .. } => matches!(eq.target, benilla_ui::order::ZTarget::Region(_)),
+        // Region text and linkless frame lines (`MessageFrame`, `UIErrorsFrame`, plain chat lines
+        // without `|H` links): a scrolling message line with a `link_owner` may emit or drop link
+        // hit-test spans, so keep `link_owner: Some(_)` on the full path.
+        QuadContent::Text { link_owner, .. } => {
+            matches!(eq.target, benilla_ui::order::ZTarget::Region(_)) || link_owner.is_none()
+        }
         QuadContent::Texture {
             portrait_unit: None,
             ..
@@ -827,7 +830,7 @@ pub(super) fn paint_script(
     // The glyph sheet's repack counter: a repack moves every cached cell's UV.
     let generation = font_atlas.as_deref().map(|a| a.generation);
     let extract_span = bevy::log::info_span!("ui_script: extract").entered();
-    let mut out = Vec::new();
+    let mut out;
     let mut assets = world_assets;
     let mut minimap_slot = None;
     // The link spans of text with a link owner, scrolling message lines and SimpleHTML blocks,
@@ -870,12 +873,16 @@ pub(super) fn paint_script(
                 n_spliced: usize,
                 n_dropped: usize,
             },
-            Fallback,
+            Fallback {
+                checked_splice: bool,
+            },
         }
         let cache_step = if ui_pick_point().is_some() {
             prev.cache_synced = false;
             script.extract_into(&mut extracted);
-            CacheStep::Fallback
+            CacheStep::Fallback {
+                checked_splice: false,
+            }
         } else {
             script.with_paint_cache(|entries, dirty| {
                 if prev.cache_synced
@@ -886,7 +893,7 @@ pub(super) fn paint_script(
                     return CacheStep::Settled(entries.len());
                 }
                 if let Some(dirty) = dirty {
-                    const SPLICE_MAX: usize = 64;
+                    const SPLICE_MAX: usize = 256;
                     if prev.cache_synced
                         && meta_eq
                         && !ui_diff_enabled()
@@ -1002,7 +1009,7 @@ pub(super) fn paint_script(
                         prev.cache_synced = true;
                         return CacheStep::Settled(entries.len());
                     }
-                    const SPLICE_MAX: usize = 64;
+                    const SPLICE_MAX: usize = 256;
                     if !ui_diff_enabled()
                         && !gate_log_enabled()
                         && prev.spans.len() == prev.extracted.len()
@@ -1164,7 +1171,9 @@ pub(super) fn paint_script(
                 } else {
                     extracted.truncate(entries.len());
                 }
-                CacheStep::Fallback
+                CacheStep::Fallback {
+                    checked_splice: meta_eq && !ui_diff_enabled() && !gate_log_enabled(),
+                }
             })
         };
         let us_exm = lap();
@@ -1266,15 +1275,21 @@ pub(super) fn paint_script(
                 }
                 return;
             }
-            CacheStep::Fallback => {}
+            CacheStep::Fallback { .. } => {}
         }
+        let checked_splice = matches!(
+            cache_step,
+            CacheStep::Fallback {
+                checked_splice: true
+            }
+        );
         let n_extracted = extracted.len();
         // ── The extract gate ──────────────────────────────────────────────────────
         // Equal inputs skip the conversion; the quads, minimap slot and link spans stay as they
         // are.
         // Single-pass common prefix scan: reused directly by the splice alignment below so dirty
         // frames never compare the unchanged prefix twice.
-        let common_prefix = if meta_eq {
+        let common_prefix = if meta_eq && !checked_splice {
             let min_len = prev.extracted.len().min(extracted.len());
             prev.extracted[..min_len]
                 .iter()
@@ -1285,6 +1300,7 @@ pub(super) fn paint_script(
             0
         };
         let settled = meta_eq
+            && !checked_splice
             && prev.extracted.len() == extracted.len()
             && common_prefix == extracted.len();
         if settled {
@@ -1344,6 +1360,9 @@ pub(super) fn paint_script(
                     break 'splice;
                 }};
             }
+            if checked_splice {
+                break 'splice;
+            }
             if capture.is_some() {
                 no_splice!("capture mode");
             }
@@ -1379,7 +1398,7 @@ pub(super) fn paint_script(
                 &mut prev.align_changed,
             );
             // A window opening moves many entries, which the full conversion serves.
-            const SPLICE_MAX: usize = 64;
+            const SPLICE_MAX: usize = 256;
             if prev.align_changed.len() + prev.align_dropped.len() > SPLICE_MAX {
                 no_splice!(
                     "{} entries changed and {} dropped, over the {SPLICE_MAX} bound",
@@ -1564,8 +1583,18 @@ pub(super) fn paint_script(
         prev.text_ui = text_ui.clone();
         prev.portraits = booths.images.0.clone();
         prev.portraits_synced = true;
-        prev.extracted.clear();
-        prev.extracted.extend(extracted.iter().cloned());
+        let common = prev.extracted.len().min(extracted.len());
+        for (dst, src) in prev.extracted[..common].iter_mut().zip(&extracted[..common]) {
+            dst.clone_from(src);
+        }
+        if extracted.len() > common {
+            prev.extracted.extend(extracted[common..].iter().cloned());
+        } else {
+            prev.extracted.truncate(extracted.len());
+        }
+        // Reuse the previous full-conversion quad buffer capacity.
+        out = std::mem::take(&mut prev.held);
+        out.clear();
         // Cleared only on the full-conversion path: a settled frame's maps are still true, and
         // clearing them would put the character panes' cameras to sleep.
         booths.panes.0.clear();
@@ -1657,9 +1686,10 @@ pub(super) fn paint_script(
                     ),
                 }
             }
-            quads.quads = out;
+            std::mem::swap(&mut quads.quads, &mut out);
             quads.dirty = true;
         }
+        prev.held = out;
         if cost_on {
             let us_diff = lap();
             let solves = script.layout_solves() - solves_before.unwrap_or(0);

@@ -23,7 +23,6 @@ fn extract_verify_enabled() -> bool {
 struct PaintStructuralKey {
     paint_order_mutations: u64,
     texels_clock: u64,
-    mouseover: Option<FrameHandle>,
     minimap_zoom: u32,
     minimap_inside_zoom: u32,
     has_movies: bool,
@@ -38,7 +37,6 @@ impl PaintStructuralKey {
         Self {
             paint_order_mutations: model.arena.paint_order_mutations(),
             texels_clock: model.texels.clock(),
-            mouseover: model.mouseover,
             minimap_zoom: model.minimap.zoom,
             minimap_inside_zoom: model.minimap.inside_zoom,
             has_movies: model.has_movies(),
@@ -69,6 +67,7 @@ struct CachedTarget {
 pub(crate) struct PaintCache {
     valid: bool,
     key: Option<PaintStructuralKey>,
+    last_mouseover: Option<FrameHandle>,
     pub(crate) entries: Vec<ExtractedQuad>,
     target_meta: FastHashMap<ZTarget, CachedTarget>,
     pub(crate) dirty_indices: Vec<usize>,
@@ -143,12 +142,8 @@ fn eval_paint_target(
             let alpha = frame.map_or(1.0, |f| crate::color::alpha_f32(f.alpha));
             let scale = frame.map(|f| f.effective_scale).unwrap_or(1.0);
             let rect = model.frame_rect(fh);
-            let z = match &content {
-                QuadContent::ModelPane { .. } | QuadContent::Movie { .. } => {
-                    zkey.callback(order::DrawLayer::Artwork).raw()
-                }
-                _ => zkey.raw(),
-            };
+            // `paint_traversal_with_scopes` already placed ModelPane/Movie callbacks at ARTWORK.
+            let z = zkey.raw();
             SingleTarget::One {
                 quad: ExtractedQuad {
                     target,
@@ -808,6 +803,20 @@ impl UiScript {
             .dirty_regions_scratch
             .append(&mut model.paint_dirty_regions);
         let model_full = std::mem::take(&mut model.paint_full_dirty);
+        if cache.last_mouseover != model.mouseover {
+            // Only `Button` highlight regions read `model.mouseover`; dirty just the old and new
+            // hovered buttons instead of invalidating the entire ~4,000-entry `PaintCache`.
+            for fh in [cache.last_mouseover, model.mouseover].into_iter().flatten() {
+                if model
+                    .arena
+                    .frame(fh)
+                    .is_some_and(|f| matches!(f.kind_state, crate::widget::KindState::Button(_)))
+                {
+                    cache.dirty_frames_scratch.push(fh);
+                }
+            }
+            cache.last_mouseover = model.mouseover;
+        }
 
         if cache.dirty_frames_scratch.len() > 1 {
             cache
@@ -828,7 +837,7 @@ impl UiScript {
             && !region_full
             && !model_full
             && !key.has_movies
-            && cache.dirty_frames_scratch.len() + cache.dirty_regions_scratch.len() <= 128;
+            && cache.dirty_frames_scratch.len() + cache.dirty_regions_scratch.len() <= 256;
 
         if can_incremental {
             if cache.dirty_frames_scratch.is_empty() && cache.dirty_regions_scratch.is_empty() {
@@ -884,7 +893,7 @@ impl UiScript {
                     }
                 }
             }
-            if !need_full && cache.dirty_targets_scratch.len() <= 128 {
+            if !need_full && cache.dirty_targets_scratch.len() <= 256 {
                 let default_data = RegionData::default();
                 let no_simple_html = model.simple_html.is_empty();
                 let has_movies = key.has_movies;
@@ -1099,7 +1108,7 @@ impl UiScript {
                                         &model,
                                         fh,
                                         fr,
-                                        zkey.content(order::DrawLayer::Artwork).raw(),
+                                        zkey.raw(),
                                         paint,
                                         clip,
                                         &mut sink,
@@ -1115,12 +1124,17 @@ impl UiScript {
                         // `0x76fb00` drains quads, text, then render callbacks, and `0x76d160`
                         // registers the model's callback for layer 2 only (`0x76d17f cmp ebx,2`).
                         // A movie's picture likewise: `0x78d650` registers its callback for layer
-                        // 2 alone.
-                        let z = match &content {
-                            QuadContent::ModelPane { .. } | QuadContent::Movie { .. } => {
-                                zkey.callback(order::DrawLayer::Artwork).raw()
+                        // 2 alone. `paint_traversal_with_scopes` already shifted `zkey` in
+                        // `paint_only` mode so the traversal is monotonically sorted.
+                        let z = if paint_only {
+                            zkey.raw()
+                        } else {
+                            match &content {
+                                QuadContent::ModelPane { .. } | QuadContent::Movie { .. } => {
+                                    zkey.callback(order::DrawLayer::Artwork).raw()
+                                }
+                                _ => zkey.raw(),
                             }
-                            _ => zkey.raw(),
                         };
                         if !has_message_lines {
                             if let Some(meta) = target_meta.as_deref_mut() {

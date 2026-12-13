@@ -723,7 +723,9 @@ pub(crate) fn traversal_with_scopes(arena: &WidgetArena) -> (DrawList, ScopeMap)
 }
 
 /// Cached filtered [`traversal_with_scopes`] for paint-only extraction: omits plain `Frame` shells
-/// that never emit quads and `RegionKind::Title` hit-only regions.
+/// that never emit quads and `RegionKind::Title` hit-only regions, and places `MessageFrame` /
+/// `ScrollingMessageFrame` lines and `Model` / `MovieFrame` callbacks at their actual ARTWORK
+/// paint keys so the resulting list is monotonically sorted by `ZKey`.
 pub(crate) fn paint_traversal_with_scopes(arena: &WidgetArena) -> (DrawList, ScopeMap) {
     let cache = &arena.order_cache;
     let at = arena.draw_order_mutations();
@@ -736,17 +738,40 @@ pub(crate) fn paint_traversal_with_scopes(arena: &WidgetArena) -> (DrawList, Sco
     if let Some(paint) = cache.paint_draw.borrow().as_ref() {
         return (paint.clone(), scopes);
     }
-    let paint: DrawList = list
+    let mut moved_any = false;
+    let mut paint_vec: Vec<DrawEntry> = list
         .iter()
         .copied()
-        .filter(|e| match e.target {
-            ZTarget::Frame(fh) => arena.frame(fh).is_some_and(|f| frame_can_paint(f.kind)),
+        .filter_map(|mut e| match e.target {
+            ZTarget::Frame(fh) => {
+                let kind = arena.frame(fh)?.kind;
+                if !frame_can_paint(kind) {
+                    return None;
+                }
+                match kind {
+                    crate::widget::FrameKind::MessageFrame
+                    | crate::widget::FrameKind::ScrollingMessageFrame => {
+                        e.key = e.key.content(DrawLayer::Artwork);
+                        moved_any = true;
+                    }
+                    k if k.is_model() || k == crate::widget::FrameKind::MovieFrame => {
+                        e.key = e.key.callback(DrawLayer::Artwork);
+                        moved_any = true;
+                    }
+                    _ => {}
+                }
+                Some(e)
+            }
             ZTarget::Region(rh) => arena
                 .region(rh)
-                .is_some_and(|r| r.kind != RegionKind::Title),
+                .is_some_and(|r| r.kind != RegionKind::Title)
+                .then_some(e),
         })
-        .collect::<Vec<_>>()
-        .into();
+        .collect();
+    if moved_any {
+        paint_vec.sort_by_key(|e| e.key);
+    }
+    let paint: DrawList = paint_vec.into();
     *cache.paint_draw.borrow_mut() = Some(paint.clone());
     (paint, scopes)
 }
