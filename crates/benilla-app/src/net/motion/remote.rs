@@ -745,6 +745,35 @@ fn apply_remote_step(
     }
 }
 
+type RemoteQuery<'w> = (
+    Entity,
+    &'w mut Transform,
+    &'w mut RemoteMotion,
+    Option<&'w UnitSpeeds>,
+    Option<&'w mut crate::creature_anim::BodyTwist>,
+    Has<super::FacingStep>,
+    Has<crate::transport::TransportRider>,
+    Has<benilla_world::rig_anim::AnimParked>,
+    // Trace-only: joins a `rem` line to its `rly` lines.
+    Option<&'w crate::net::Guid>,
+    // Modes from `SMSG_SPLINE_MOVE_*`, which vmangos sends only for a unit it drives; a
+    // player's ride the pose, so the union is the reference's one `CMovement+0x40` word.
+    Option<&'w crate::net::UnitMoveModes>,
+    // Whose standing facing the display smoother turns ([`super::facing::smoothed`]).
+    Option<&'w crate::net::NetEntity>,
+    Option<Ref<'w, crate::net::ObjectStore>>,
+);
+
+#[derive(Default)]
+pub(in crate::net) struct RemoteScratch {
+    initialized: bool,
+    jobs: Vec<ReckonJob>,
+    active: bevy::ecs::entity::EntityHashSet,
+    seen: bevy::ecs::entity::EntityHashSet,
+    extra: Vec<Entity>,
+}
+
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
 pub(in crate::net) fn extrapolate_remote_units(
     time: Res<Time<Real>>,
     mut commands: Commands,
@@ -753,28 +782,27 @@ pub(in crate::net) fn extrapolate_remote_units(
     mut warned: Local<bevy::platform::collections::HashMap<Entity, u32>>,
     // When each mover last wrote a `rem` line.
     mut sampled: Local<bevy::platform::collections::HashMap<Entity, f64>>,
-    mut jobs: Local<Vec<ReckonJob>>,
-    mut q: Query<
-        (
-            Entity,
-            &mut Transform,
-            &mut RemoteMotion,
-            Option<&UnitSpeeds>,
-            Option<&mut crate::creature_anim::BodyTwist>,
-            Has<super::FacingStep>,
-            Has<crate::transport::TransportRider>,
-            Has<benilla_world::rig_anim::AnimParked>,
-            // Trace-only: joins a `rem` line to its `rly` lines.
-            Option<&crate::net::Guid>,
-            // Modes from `SMSG_SPLINE_MOVE_*`, which vmangos sends only for a unit it drives; a
-            // player's ride the pose, so the union is the reference's one `CMovement+0x40` word.
-            Option<&crate::net::UnitMoveModes>,
-            // Whose standing facing the display smoother turns ([`super::facing::smoothed`]).
-            Option<&crate::net::NetEntity>,
-            Option<Ref<crate::net::ObjectStore>>,
-        ),
-        (Without<Spline>, Without<ActiveMover>),
-    >,
+    mut scratch: Local<RemoteScratch>,
+    mut q: ParamSet<(
+        Query<RemoteQuery<'static>, (Without<Spline>, Without<ActiveMover>)>,
+        Query<
+            RemoteQuery<'static>,
+            (
+                Without<Spline>,
+                Without<ActiveMover>,
+                Or<(
+                    Added<RemoteMotion>,
+                    Changed<RemoteMotion>,
+                    Changed<Transform>,
+                    Changed<crate::net::ObjectStore>,
+                    With<super::FacingStep>,
+                )>,
+            ),
+        >,
+    )>,
+    mut removed_splines: RemovedComponents<Spline>,
+    mut removed_active: RemovedComponents<ActiveMover>,
+    mut removed_parked: RemovedComponents<benilla_world::rig_anim::AnimParked>,
 ) {
     let frame_dt = time.delta_secs();
     let frame_delta = time.delta();
@@ -793,14 +821,47 @@ pub(in crate::net) fn extrapolate_remote_units(
         sampled: &mut sampled,
     };
 
-    // Pass 1: single scan over all remote movers — settled stationary units skip completely,
-    // visible translating/airborne movers queue for Pass 2 world collision sweeps, and all other
-    // active units (turning in place, swimmers, riders, `AnimParked` offscreen movers) apply
-    // kinematically inline without a second lookup.
+    let RemoteScratch {
+        initialized,
+        jobs,
+        active,
+        seen,
+        extra,
+    } = &mut *scratch;
     jobs.clear();
-    for (e, t, rm, speeds, twist, latched, riding, parked, guid, granted, net, store) in
-        q.iter_mut()
-    {
+    let full_scan = !*initialized || idle_off || trace_enabled;
+    *initialized = true;
+
+    let visit_remote = |jobs: &mut Vec<ReckonJob>,
+                            active: &mut bevy::ecs::entity::EntityHashSet,
+                            ctx: &mut ApplyContext<'_, '_, '_>,
+                            (
+                                e,
+                                t,
+                                rm,
+                                speeds,
+                                twist,
+                                latched,
+                                riding,
+                                parked,
+                                guid,
+                                granted,
+                                net,
+                                store,
+                            ): (
+                                Entity,
+                                Mut<'_, Transform>,
+                                Mut<'_, RemoteMotion>,
+                                Option<&UnitSpeeds>,
+                                Option<Mut<'_, crate::creature_anim::BodyTwist>>,
+                                bool,
+                                bool,
+                                bool,
+                                Option<&crate::net::Guid>,
+                                Option<&crate::net::UnitMoveModes>,
+                                Option<&crate::net::NetEntity>,
+                                Option<Ref<'_, crate::net::ObjectStore>>,
+                            )| {
         let afloat = rm.flags & move_flags::SWIMMING != 0;
         let integrating = rm.flags & move_flags::INTEGRATED != 0 || idle_off;
         // Offscreen/PVS-parked movers step kinematically inline (heartbeats snap Z every <=500 ms;
@@ -823,6 +884,7 @@ pub(in crate::net) fn extrapolate_remote_units(
                     rm.advance(s, step.as_secs_f32());
                 // Pure turning-in-place with no translation or fall needs no world collision sweep.
                 if idle_off || airborne || pos != rm.wow_pos {
+                    active.insert(e);
                     jobs.push(ReckonJob {
                         entity: e,
                         from_wow: rm.wow_pos,
@@ -835,7 +897,7 @@ pub(in crate::net) fn extrapolate_remote_units(
                         modes,
                         step,
                     });
-                    continue;
+                    return;
                 }
             }
         }
@@ -867,15 +929,59 @@ pub(in crate::net) fn extrapolate_remote_units(
             && store_calm
             && twist.as_deref().is_none_or(|tw| tw.yaw_gap == 0.0)
         {
-            continue;
+            active.remove(&e);
+            return;
         }
+        active.insert(e);
         apply_remote_step(
-            e, t, rm, speeds, twist, latched, riding, guid, granted, net, store, None, &mut ctx,
+            e, t, rm, speeds, twist, latched, riding, guid, granted, net, store, None, ctx,
         );
+    };
+
+    // Pass 1: reactive scan over changed/active remote movers (skipping settled stationary units
+    // in Stormwind), queuing visible translating/airborne movers for Pass 2 sweeps.
+    if full_scan {
+        let _ = removed_splines.read().last();
+        let _ = removed_active.read().last();
+        let _ = removed_parked.read().last();
+        for item in q.p0().iter_mut() {
+            visit_remote(jobs, active, &mut ctx, item);
+        }
+    } else {
+        seen.clear();
+        for item in q.p1().iter_mut() {
+            seen.insert(item.0);
+            visit_remote(jobs, active, &mut ctx, item);
+        }
+        extra.clear();
+        for &e in active.iter() {
+            if !seen.contains(&e) {
+                extra.push(e);
+            }
+        }
+        for e in removed_splines
+            .read()
+            .chain(removed_active.read())
+            .chain(removed_parked.read())
+        {
+            if seen.insert(e) && !active.contains(&e) {
+                extra.push(e);
+            }
+        }
+        if !extra.is_empty() {
+            let mut all = q.p0();
+            for &e in extra.iter() {
+                if let Ok(item) = all.get_mut(e) {
+                    visit_remote(jobs, active, &mut ctx, item);
+                } else {
+                    active.remove(&e);
+                }
+            }
+        }
     }
 
-    // Pass 2: resolve world sweeps in parallel when four or more visible movers are active.
-    if jobs.len() >= 4 {
+    // Pass 2: resolve world sweeps in parallel when two or more visible movers are active.
+    if jobs.len() >= 2 {
         let pool = bevy::tasks::ComputeTaskPool::get();
         let threads = pool.thread_num().max(1);
         let chunk_size = jobs.len().div_ceil(threads).max(1);
@@ -912,27 +1018,30 @@ pub(in crate::net) fn extrapolate_remote_units(
     }
 
     // Pass 3: apply swept movers from Pass 2.
-    for job in jobs.iter() {
-        let Ok((e, t, rm, speeds, twist, latched, riding, _, guid, granted, net, store)) =
-            q.get_mut(job.entity)
-        else {
-            continue;
-        };
-        apply_remote_step(
-            e,
-            t,
-            rm,
-            speeds,
-            twist,
-            latched,
-            riding,
-            guid,
-            granted,
-            net,
-            store,
-            Some(job),
-            &mut ctx,
-        );
+    if !jobs.is_empty() {
+        let mut all = q.p0();
+        for job in jobs.iter() {
+            let Ok((e, t, rm, speeds, twist, latched, riding, _, guid, granted, net, store)) =
+                all.get_mut(job.entity)
+            else {
+                continue;
+            };
+            apply_remote_step(
+                e,
+                t,
+                rm,
+                speeds,
+                twist,
+                latched,
+                riding,
+                guid,
+                granted,
+                net,
+                store,
+                Some(job),
+                &mut ctx,
+            );
+        }
     }
 }
 

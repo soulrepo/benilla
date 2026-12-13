@@ -92,7 +92,10 @@ pub(crate) fn cast_move(
         max: a0.max.max(a1.max) + Vec3::splat(skin_width),
     };
 
-    let band = Band::new(shape, from, dir, len);
+    // Construct `Band` lazily: only needed if a triangle hits with
+    // `PenetratingOrWithinTargetDist` (<5% of sweeps), avoiding 9 planes + 36 cross products on
+    // every clear or non-penetrating sweep.
+    let mut band: Option<Band> = None;
     let center_w = (a0.min + a0.max) * 0.5;
     let half_w = (a0.max - a0.min) * 0.5;
     // Conservative half-extent of the starting shape along `dir` (+1e-3 pad for float rounding).
@@ -110,9 +113,28 @@ pub(crate) fn cast_move(
 
             if let Some(trimesh) = collider.shape_scaled().as_trimesh() {
                 // In the trimesh's local frame; a rotation keeps the sign of every `n·dir`.
-                let inv_rot = rot.0.inverse();
-                let local_from = inv_rot * (from - pos.0);
-                let local_dir = inv_rot * *dir;
+                // Terrain chunk trimeshes have `Quat::IDENTITY` rotation: skip inverse/8-corner
+                // AABB transforms and quaternion vector multiplies.
+                let is_identity_rot = rot.0 == Quat::IDENTITY;
+                let (inv_rot, local_from, local_dir, local_center, local_aabb) = if is_identity_rot
+                {
+                    (
+                        Quat::IDENTITY,
+                        from - pos.0,
+                        *dir,
+                        center_w - pos.0,
+                        ParryAabb::new(swept.min - pos.0, swept.max - pos.0),
+                    )
+                } else {
+                    let inv_rot = rot.0.inverse();
+                    (
+                        inv_rot,
+                        inv_rot * (from - pos.0),
+                        inv_rot * *dir,
+                        inv_rot * (center_w - pos.0),
+                        aabb_to_local(swept, pos.0, inv_rot),
+                    )
+                };
                 let local_pose = Pose3::from_parts(local_from, inv_rot);
                 let shape_origin_proj = (center_w - pos.0).dot(*dir);
                 let shape_min_proj = shape_origin_proj - proj_half;
@@ -120,21 +142,20 @@ pub(crate) fn cast_move(
                 // Perpendicular axes to `local_dir`: the swept cross-section never grows laterally
                 // with `len`, tightening diagonal sweeps from an axis-aligned cube to an OBB.
                 let (u, v) = local_dir.any_orthonormal_pair();
-                let local_center = inv_rot * (center_w - pos.0);
                 let cu = local_center.dot(u);
                 let cv = local_center.dot(v);
-                let u_w = rot.0 * u;
-                let v_w = rot.0 * v;
+                let (u_w, v_w) = if is_identity_rot {
+                    (u, v)
+                } else {
+                    (rot.0 * u, rot.0 * v)
+                };
                 let half_u =
                     half_w.x * u_w.x.abs() + half_w.y * u_w.y.abs() + half_w.z * u_w.z.abs() + 1e-3;
                 let half_v =
                     half_w.x * v_w.x.abs() + half_w.y * v_w.y.abs() + half_w.z * v_w.z.abs() + 1e-3;
                 let (u_min, u_max) = (cu - half_u, cu + half_u);
                 let (v_min, v_max) = (cv - half_v, cv + half_v);
-                for tri_id in trimesh
-                    .bvh()
-                    .intersect_aabb(&aabb_to_local(swept, pos.0, inv_rot))
-                {
+                for tri_id in trimesh.bvh().intersect_aabb(&local_aabb) {
                     let tri = trimesh.triangle(tri_id);
                     // Reject degenerate and back-facing faces before `tri.normal()` (`sqrt`) and
                     // Parry GJK/EPA: `FACING_EPS < 0`, so `raw_n·d >= 0` is always rejected.
@@ -187,10 +208,11 @@ pub(crate) fn cast_move(
                         continue;
                     };
                     // An overlap at `t = 0` is a hit only inside the band.
-                    if hit.status == ShapeCastStatus::PenetratingOrWithinTargetDist
-                        && !band.keeps_local(&tri, pos.0, rot.0)
-                    {
-                        continue;
+                    if hit.status == ShapeCastStatus::PenetratingOrWithinTargetDist {
+                        let b = band.get_or_insert_with(|| Band::new(shape, from, dir, len));
+                        if !b.keeps_local(&tri, pos.0, rot.0) {
+                            continue;
+                        }
                     }
                     let face_normal = rot.0 * n;
                     let tie = best.as_ref().is_some_and(|b| {
@@ -580,7 +602,7 @@ fn for_each_contact(
     let Ok(motion_dir) = Dir3::new(motion) else {
         return; // a zero velocity has nothing to clip
     };
-    let band = Band::new(shape, position, motion_dir, sweep_len);
+    let mut band: Option<Band> = None;
     let a = shape.aabb(position, Quat::IDENTITY);
     let grown = ColliderAabb {
         min: a.min - Vec3::splat(prediction),
@@ -596,13 +618,25 @@ fn for_each_contact(
             }
 
             if let Some(trimesh) = collider.shape_scaled().as_trimesh() {
-                let inv_rot = rot.0.inverse();
-                let local_pose = Pose3::from_parts(inv_rot * (position - pos.0), inv_rot);
-                let local_dir = inv_rot * *motion_dir;
-                for tri_id in trimesh
-                    .bvh()
-                    .intersect_aabb(&aabb_to_local(grown, pos.0, inv_rot))
-                {
+                let is_identity_rot = rot.0 == Quat::IDENTITY;
+                let (inv_rot, local_pos, local_dir, local_aabb) = if is_identity_rot {
+                    (
+                        Quat::IDENTITY,
+                        position - pos.0,
+                        *motion_dir,
+                        ParryAabb::new(grown.min - pos.0, grown.max - pos.0),
+                    )
+                } else {
+                    let inv_rot = rot.0.inverse();
+                    (
+                        inv_rot,
+                        inv_rot * (position - pos.0),
+                        inv_rot * *motion_dir,
+                        aabb_to_local(grown, pos.0, inv_rot),
+                    )
+                };
+                let local_pose = Pose3::from_parts(local_pos, inv_rot);
+                for tri_id in trimesh.bvh().intersect_aabb(&local_aabb) {
                     let tri = trimesh.triangle(tri_id);
                     if (tri.b - tri.a).cross(tri.c - tri.a).dot(local_dir) >= 0.0 {
                         continue;
@@ -627,8 +661,12 @@ fn for_each_contact(
                         continue;
                     }
                     // A face passed beyond the band is no slide plane, as the sweep never reports it.
-                    if c.dist < 0.0 && !band.keeps_local(&tri, pos.0, rot.0) {
-                        continue;
+                    if c.dist < 0.0 {
+                        let b = band
+                            .get_or_insert_with(|| Band::new(shape, position, motion_dir, sweep_len));
+                        if !b.keeps_local(&tri, pos.0, rot.0) {
+                            continue;
+                        }
                     }
                     if !callback(entity, pos.0 + rot.0 * c.point1, rot.0 * c.normal1, c.dist) {
                         return false;

@@ -324,17 +324,32 @@ pub(super) fn run(
                 // The looping state-emote idle (`UNIT_NPC_EMOTESTATE`: `/dance`, NPC work loops, and
                 // `/stand`'s state 26) is the resolver `0x5fd770`: it claims the base ahead of the
                 // idle fallbacks (swim, prowl, Stand) and behind everything else in the chain.
-                let state_anim = store.and_then(|s| {
-                    let state = s.0.unit_emote_state();
-                    emote_sounds.and_then(|e| {
-                        select::state_emote_anim(
-                            state,
-                            e.state_anim(state),
-                            e.emote_flags(state),
-                            interacting,
-                        )
+                // Skip the `ObjectFields` + `emote_sounds` lookup whenever a higher-priority branch
+                // (moving, mounted, looting, ready, ranged_load, or stationary cast_hold) overrides it.
+                let state_anim = if !moving
+                    && !mounted
+                    && !looting
+                    && ready.is_none()
+                    && ranged_load.is_none()
+                    && !cast_hold.is_some_and(|_| mv.flags & move_flags::CAST_PIN_MOVE == 0)
+                {
+                    store.and_then(|s| {
+                        let state = s.0.unit_emote_state();
+                        if state == 0 {
+                            return None;
+                        }
+                        emote_sounds.and_then(|e| {
+                            select::state_emote_anim(
+                                state,
+                                e.state_anim(state),
+                                e.emote_flags(state),
+                                interacting,
+                            )
+                        })
                     })
-                });
+                } else {
+                    None
+                };
                 let base = base_candidates(&mv, walk, ready, ranged_load, state_anim);
                 let cands = base.as_slice();
                 // The stationary cast/channel pin (`[CGUnit+0xb4]`), full-body over the Ready and

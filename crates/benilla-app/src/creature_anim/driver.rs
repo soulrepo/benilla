@@ -292,11 +292,11 @@ pub(super) fn drive_animations(
             // `OBJECT_FIELD_SCALE_X` on the transform; the locomotion rate divides by it.
             Ref<Transform>,
             // Server-granted movement modes, folded by `unify` into the selector's flags word.
-            Option<&crate::net::UnitMoveModes>,
+            Option<Ref<crate::net::UnitMoveModes>>,
             // A proc-11 rate node here (the freeze auras', `0x6201d0`) refuses the wound flinch.
             Option<Ref<crate::aura_visual::AuraNodes>>,
             // The live state kits whose anim takes a stationary unit's plays (`0x5fde80`).
-            Option<&StateKitPins>,
+            Option<Ref<StateKitPins>>,
             // The unit's `[+0xd40]`, which outlives this driver.
             &mut CommittedSheath,
             // An idle unit's fall, which the ground clamp plays and the selector reads as FALLING.
@@ -537,8 +537,12 @@ pub(super) fn drive_animations(
             && !auto_repeat
             && !creature_swimming
             && !nock_latched
-            && move_modes.is_none()
-            && state_pins.is_none()
+            && move_modes
+                .as_ref()
+                .is_none_or(|m| !m.is_changed() && m.0 == 0)
+            && state_pins
+                .as_ref()
+                .is_none_or(|p| !p.is_changed() && p.head().is_none())
             && !transform.is_changed()
             && store.as_ref().is_none_or(|s| !s.is_changed())
             && wielded.as_ref().is_none_or(|w| !w.is_changed())
@@ -576,9 +580,17 @@ pub(super) fn drive_animations(
                         .animation(node)
                         .is_some_and(|a| a.completions() >= budget)
             });
-            if drv_ref.mode == Mode::Gait
-                && drv_ref.gait.is_some_and(|g| g != DEATH)
-                && !drv_ref.started_anim
+            let steady_mode = match drv_ref.mode {
+                Mode::Gait => {
+                    drv_ref
+                        .gait
+                        .is_some_and(|g| g != DEATH || drv_ref.death_end.is_none())
+                        && drv_ref.last_special.is_none()
+                }
+                Mode::Looping(sp @ select::Special::Pose(_)) => drv_ref.last_special == Some(sp),
+                _ => false,
+            };
+            if steady_mode
                 && drv_ref.overlay.is_none()
                 && drv_ref.overlay_fade.is_none()
                 && drv_ref.wound.is_none()
@@ -586,15 +598,16 @@ pub(super) fn drive_animations(
                 && drv_ref.deferred.is_none()
                 && !drv_ref.was_falling
                 && drv_ref.last_vertical_speed == 0.0
-                && drv_ref.last_special.is_none()
                 && !drv_ref.interacting
                 && !drv_ref.interact_hold
-                && drv_ref.mount_display == 0
                 && drv_ref.gait_rate == 1.0
                 && !drv_ref.base_lock.refuses()
                 && comm_ref.driven == comm_ref.cur
                 && !window_done
             {
+                if drv_ref.started_anim {
+                    drv.started_anim = false;
+                }
                 if anim_cost {
                     cost_rows += 1;
                     cost_resting += 1;
@@ -608,6 +621,8 @@ pub(super) fn drive_animations(
         let wielded = wielded.as_deref();
         let aura_nodes = aura_nodes.as_deref();
         let clamped = clamped.as_deref();
+        let move_modes = move_modes.as_deref();
+        let state_pins = state_pins.as_deref();
         // A mount child drives from its host's movement view, so it plays the locomotion the
         // rider suppresses; a vanished host reads as stationary. `ridden_by_self` feeds only the
         // trace, never `is_self`: the sheath reconcile and wire echoes mean the player's own unit.
@@ -1516,7 +1531,10 @@ pub(super) fn drive_animations(
             base_played || ((drv.mode, drv.gait) != pre_state && !drv.base_lock.refuses());
         // The weapon-trail latch's edge: `0x5fe2f0` is the single animation entry point, so any
         // start counts. Written every pass, so it is this frame's alone.
-        drv.started_anim = masked_played || base_played;
+        let started = masked_played || base_played;
+        if drv.as_ref().started_anim != started {
+            drv.started_anim = started;
+        }
         wound_evict(entity, &mut drv, &mut player, masked_played, base_played);
 
         if has_pending_wound {

@@ -915,6 +915,12 @@ pub(crate) struct ClampScratch {
     extra: Vec<Entity>,
 }
 
+/// Marks entities that do not derive Z from ground clamping while spline-less (GameObjects,
+/// DynamicObjects, Corpses, and non-spline Players), preventing `Without<GroundClamped>` from
+/// matching hundreds of non-unit entities every frame in `ground_clamp_creatures`.
+#[derive(Component)]
+pub(crate) struct ClampExempt;
+
 type ClampQuery<'w> = (
     Entity,
     &'w NetEntity,
@@ -935,6 +941,7 @@ type ClampQuery<'w> = (
     Has<FromBlock>,
     // Outside the padded frustum or in a PVS-culled WMO room for >=0.5 s.
     Has<benilla_world::rig_anim::AnimParked>,
+    Has<ClampExempt>,
 );
 
 /// The server-authored path's ground clamp.
@@ -966,9 +973,10 @@ pub(in crate::net) fn ground_clamp_creatures(
             (
                 Without<crate::entities::mount::MountBody>,
                 Or<(
-                    With<Spline>,
+                    (With<Spline>, Without<benilla_world::rig_anim::AnimParked>),
+                    (With<Spline>, Added<benilla_world::rig_anim::AnimParked>),
                     With<FromBlock>,
-                    Without<GroundClamped>,
+                    (Without<GroundClamped>, Without<ClampExempt>),
                     Changed<Transform>,
                     Changed<crate::net::UnitMoveModes>,
                     Added<CreatureSwimming>,
@@ -1018,7 +1026,8 @@ pub(in crate::net) fn ground_clamp_creatures(
                           mut motion: Option<Mut<'_, crate::net::RemoteMotion>>,
                           rider: bool,
                           from_block: bool,
-                          parked: bool| {
+                          parked: bool,
+                          clamp_exempt: bool| {
         visited += 1;
         // The block's fall start is the status's, taken at this visit or not at all: a mover the
         // block left moving, swimming or on a path starts none (`0x61943c`).
@@ -1033,9 +1042,15 @@ pub(in crate::net) fn ground_clamp_creatures(
             embodied,
             self_moving,
         ) {
+            if !clamp_exempt && clamped.is_none() && spline.is_none() {
+                commands.entity(entity).insert(ClampExempt);
+            }
             active.remove(&entity);
             skipped += 1;
             return; // somebody else owns this body's Z
+        }
+        if clamp_exempt {
+            commands.entity(entity).remove::<ClampExempt>();
         }
         if spline.is_some_and(|s| !s.grounded) {
             // A flying path is authoritative on Z; its end starts a fall (`0x7c6c00`).
@@ -1368,11 +1383,25 @@ pub(in crate::net) fn ground_clamp_creatures(
             rider,
             from_block,
             parked,
+            clamp_exempt,
         ) in q.p0().iter_mut()
         {
             visit_unit(
-                jobs, active, entity, net, spline, t, clamped, swimming, modes, embodied, motion,
-                rider, from_block, parked,
+                jobs,
+                active,
+                entity,
+                net,
+                spline,
+                t,
+                clamped,
+                swimming,
+                modes,
+                embodied,
+                motion,
+                rider,
+                from_block,
+                parked,
+                clamp_exempt,
             );
         }
     } else {
@@ -1390,12 +1419,26 @@ pub(in crate::net) fn ground_clamp_creatures(
             rider,
             from_block,
             parked,
+            clamp_exempt,
         ) in q.p1().iter_mut()
         {
             seen.insert(entity);
             visit_unit(
-                jobs, active, entity, net, spline, t, clamped, swimming, modes, embodied, motion,
-                rider, from_block, parked,
+                jobs,
+                active,
+                entity,
+                net,
+                spline,
+                t,
+                clamped,
+                swimming,
+                modes,
+                embodied,
+                motion,
+                rider,
+                from_block,
+                parked,
+                clamp_exempt,
             );
         }
         extra.clear();
@@ -1429,11 +1472,25 @@ pub(in crate::net) fn ground_clamp_creatures(
                     rider,
                     from_block,
                     parked,
+                    clamp_exempt,
                 )) = all.get_mut(e)
                 {
                     visit_unit(
-                        jobs, active, entity, net, spline, t, clamped, swimming, modes, embodied,
-                        motion, rider, from_block, parked,
+                        jobs,
+                        active,
+                        entity,
+                        net,
+                        spline,
+                        t,
+                        clamped,
+                        swimming,
+                        modes,
+                        embodied,
+                        motion,
+                        rider,
+                        from_block,
+                        parked,
+                        clamp_exempt,
                     );
                 } else {
                     active.remove(&e);
@@ -1470,7 +1527,7 @@ pub(in crate::net) fn ground_clamp_creatures(
     if !jobs.is_empty() {
         let mut all = q.p0();
         for job in jobs.iter() {
-            let Ok((_, _, _, mut t, mut clamped, _, _, _, mut motion, _, _, _)) =
+            let Ok((_, _, _, mut t, mut clamped, _, _, _, mut motion, _, _, _, _)) =
                 all.get_mut(job.entity)
             else {
                 continue;

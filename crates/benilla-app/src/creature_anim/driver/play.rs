@@ -244,13 +244,22 @@ pub(super) fn sync_base_rate(
         if let Some(ms) = move_speed {
             let divisor = ms * model_scale.abs();
             if divisor > 0.0 {
-                if let Some(active) = player.animation_mut(node) {
-                    active.set_speed(speed / divisor);
+                let want = speed / divisor;
+                if player
+                    .animation(node)
+                    .is_some_and(|active| active.speed() != want)
+                {
+                    if let Some(active) = player.animation_mut(node) {
+                        active.set_speed(want);
+                    }
                 }
             }
         }
     }
-    drv.gait_rate = player.animation(node).map_or(1.0, |a| a.speed());
+    let cur_rate = player.animation(node).map_or(1.0, |a| a.speed());
+    if drv.gait_rate != cur_rate {
+        drv.gait_rate = cur_rate;
+    }
 }
 
 /// Whether one-shot `id`, resolved as [`play`] resolved it, has finished in every variation (the
