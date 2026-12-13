@@ -253,6 +253,9 @@ pub(super) struct GateInputs {
     /// True once `extracted`, `spans`, and `quads.quads` are synced with `UiScript`'s incremental
     /// `PaintCache`, enabling the zero-copy dirty-index splice fast path.
     cache_synced: bool,
+    /// True once `portraits` has been synced for this VM, allowing `!booths.images.is_changed()`
+    /// to skip full `HashMap` equality on frames where no portrait source changed.
+    portraits_synced: bool,
 }
 
 /// How this frame's entry list lines up with last frame's.
@@ -752,90 +755,112 @@ pub(super) fn paint_script(
     pass: Res<super::UiPassState>,
     movies: Option<Res<super::movie::MovieScreen>>,
 ) {
+    let (capture, ui_cost_wanted) = run;
+    // Stand down with the tick half, which already cleared the booth panes.
+    if !pass.live {
+        return;
+    }
+    let Ok(window) = window.single() else {
+        return;
+    };
     let no_movies = super::movie::MovieScreen::default();
     let movies = movies.as_deref().unwrap_or(&no_movies);
     let widescreen = vm.own().as_deref().copied();
-    vm.run(|script| {
-        let (capture, ui_cost_wanted) = run;
-        // Stand down with the tick half, which already cleared the booth panes.
-        if !pass.live {
-            return;
+    if vm.parts().0.is_none() {
+        return;
+    }
+    let screen = super::UiScreen::of_window(window, widescreen.as_ref());
+    let Vec2 { x: w, y: h } = screen.size;
+    let (s, dpi) = (pass.seam, pass.dpi);
+    let (us_tick, us_resolve) = (pass.us_tick, pass.us_resolve);
+    let (solves_before, derives_before) = (Some(pass.solves_before), Some(pass.derives_before));
+    let printing = ui_cost_enabled();
+    let cost_on = printing || ui_cost_wanted.0;
+    let mut t_mark = cost_on.then(std::time::Instant::now);
+    let mut lap = move || -> u128 {
+        if !cost_on {
+            return 0;
         }
-        let Some(script) = script else {
-            return;
-        };
-        let prev = prev.get(script);
-        let Ok(window) = window.single() else {
-            return;
-        };
-        let screen = super::UiScreen::of_window(window, widescreen.as_ref());
-        let Vec2 { x: w, y: h } = screen.size;
-        let (s, dpi) = (pass.seam, pass.dpi);
-        let (us_tick, us_resolve) = (pass.us_tick, pass.us_resolve);
-        let (solves_before, derives_before) = (Some(pass.solves_before), Some(pass.derives_before));
-        let printing = ui_cost_enabled();
-        let cost_on = printing || ui_cost_wanted.0;
-        let mut t_mark = cost_on.then(std::time::Instant::now);
-        let mut lap = move || -> u128 {
-            if !cost_on {
-                return 0;
+        t_mark
+            .replace(std::time::Instant::now())
+            .map_or(0, |t| t.elapsed().as_micros())
+    };
+    // ── The second measure and resolve ───────────────────────────────────────────────────────
+    // What was written since the tick half, above all the nameplate anchors from this frame's
+    // camera (`vplates::drive_vplates`); a renamed plate needs its measure too.
+    // Only lend `ScriptCallHost` via `vm.run` when `script.needs_resolve()` is actually true;
+    // measuring and extracting never run Lua.
+    let mut measured_any = false;
+    if let (Some(script), Some(atlas)) = (vm.parts().0, font_atlas.as_deref_mut()) {
+        measured_any = measure_fontstrings(script, atlas, s, &mut ui_cost, ui_cost_wanted.0);
+    }
+    if vm.parts().0.is_some_and(|script| script.needs_resolve()) {
+        vm.run(|script| {
+            if let Some(script) = script {
+                let _span = bevy::log::info_span!("ui_script: resolve").entered();
+                script.resolve();
             }
-            t_mark
-                .replace(std::time::Instant::now())
-                .map_or(0, |t| t.elapsed().as_micros())
-        };
-        // ── The second measure and resolve ───────────────────────────────────────────────────────
-        // What was written since the tick half, above all the nameplate anchors from this frame's
-        // camera (`vplates::drive_vplates`); a renamed plate needs its measure too.
-        let mut measured_any = false;
-        if let Some(atlas) = font_atlas.as_deref_mut() {
-            measured_any = measure_fontstrings(script, atlas, s, &mut ui_cost, ui_cost_wanted.0);
-        }
+        });
+    }
+    if measured_any {
+        let remeasured = if let (Some(script), Some(atlas)) =
+            (vm.parts().0, font_atlas.as_deref_mut())
         {
-            let _span = bevy::log::info_span!("ui_script: resolve").entered();
-            script.resolve();
-        }
-        if measured_any {
-            if let Some(atlas) = font_atlas.as_deref_mut() {
-                if measure_fontstrings(script, atlas, s, &mut ui_cost, ui_cost_wanted.0) {
+            measure_fontstrings(script, atlas, s, &mut ui_cost, ui_cost_wanted.0)
+        } else {
+            false
+        };
+        if remeasured && vm.parts().0.is_some_and(|script| script.needs_resolve()) {
+            vm.run(|script| {
+                if let Some(script) = script {
                     script.resolve();
                 }
-            }
+            });
         }
-        // Folded into the tick half's own measure figure: one frame, one row.
-        let us_measure = pass.us_measure + lap();
-        // The glyph sheet's repack counter: a repack moves every cached cell's UV.
-        let generation = font_atlas.as_deref().map(|a| a.generation);
-        let extract_span = bevy::log::info_span!("ui_script: extract").entered();
-        let mut out = Vec::new();
-        let mut assets = world_assets;
-        let mut minimap_slot = None;
-        // The link spans of text with a link owner, scrolling message lines and SimpleHTML blocks,
-        // for the click hit-test; other text's are not collected.
-        let mut link_spans: Vec<(
-            benilla_ui::widget::FrameHandle,
-            benilla_ui::layout::Rect,
-            String,
-            String,
-        )> = Vec::new();
-        // The focused editbox's per-byte advances, measured as it draws, for click and scroll.
-        if let Some(atlas) = font_atlas.as_deref_mut() {
-            if let Some(req) = script.editbox_advances_request() {
-                let (cum, rows, cell_h) =
-                    crate::ui_text::editbox_advances(&mut atlas.lock(), s, &req);
-                script.set_editbox_advances(req.id, req.key, cum, rows, cell_h);
-            }
+    }
+    let Some(script) = vm.parts().0 else {
+        return;
+    };
+    let prev = prev.get(script);
+    // Folded into the tick half's own measure figure: one frame, one row.
+    let us_measure = pass.us_measure + lap();
+    // The glyph sheet's repack counter: a repack moves every cached cell's UV.
+    let generation = font_atlas.as_deref().map(|a| a.generation);
+    let extract_span = bevy::log::info_span!("ui_script: extract").entered();
+    let mut out = Vec::new();
+    let mut assets = world_assets;
+    let mut minimap_slot = None;
+    // The link spans of text with a link owner, scrolling message lines and SimpleHTML blocks,
+    // for the click hit-test; other text's are not collected.
+    let mut link_spans: Vec<(
+        benilla_ui::widget::FrameHandle,
+        benilla_ui::layout::Rect,
+        String,
+        String,
+    )> = Vec::new();
+    // The focused editbox's per-byte advances, measured as it draws, for click and scroll.
+    if let Some(atlas) = font_atlas.as_deref_mut() {
+        if let Some(req) = script.editbox_advances_request() {
+            let (cum, rows, cell_h) =
+                crate::ui_text::editbox_advances(&mut atlas.lock(), s, &req);
+            script.set_editbox_advances(req.id, req.key, cum, rows, cell_h);
         }
-        // The focused editbox's text UI: its Text quad, scroll window, caret and selection spans,
-        // and the blink phase (0.5 s, `0x77a790`).
-        let text_ui = script.focused_editbox_text_ui();
-        let _ = lap(); // re-arm: the editbox seam above is not the walk's cost
-        let dims = (w.to_bits(), h.to_bits(), s.to_bits(), dpi.to_bits());
-        let meta_eq = capture.is_none()
-            && prev.dims == Some(dims)
-            && prev.generation == generation
-            && text_ui == prev.text_ui
-            && booths.images.0 == prev.portraits;
+    }
+    // The focused editbox's text UI: its Text quad, scroll window, caret and selection spans,
+    // and the blink phase (0.5 s, `0x77a790`).
+    let text_ui = script.focused_editbox_text_ui();
+    let _ = lap(); // re-arm: the editbox seam above is not the walk's cost
+    let dims = (w.to_bits(), h.to_bits(), s.to_bits(), dpi.to_bits());
+    let portraits_eq =
+        (!booths.images.is_changed() && prev.portraits_synced) || booths.images.0 == prev.portraits;
+    if portraits_eq {
+        prev.portraits_synced = true;
+    }
+    let meta_eq = capture.is_none()
+        && prev.dims == Some(dims)
+        && prev.generation == generation
+        && text_ui == prev.text_ui
+        && portraits_eq;
         let mut extracted = std::mem::take(&mut prev.extracted_scratch);
         enum CacheStep {
             Settled(usize),
@@ -1304,7 +1329,7 @@ pub(super) fn paint_script(
                 prev.dims == Some(dims),
                 prev.generation == generation,
                 text_ui == prev.text_ui,
-                booths.images.0 == prev.portraits,
+                portraits_eq,
             );
         }
         // ── The per-entry splice ─────────────────────────────────────────────────────────────────
@@ -1335,7 +1360,7 @@ pub(super) fn paint_script(
             if text_ui != prev.text_ui {
                 no_splice!("focused editbox text-ui moved");
             }
-            if booths.images.0 != prev.portraits {
+            if !portraits_eq {
                 no_splice!("portrait sources moved");
             }
             // The spans describe last conversion's list; if anything replaced it, convert in full.
@@ -1538,6 +1563,7 @@ pub(super) fn paint_script(
         prev.generation = generation;
         prev.text_ui = text_ui.clone();
         prev.portraits = booths.images.0.clone();
+        prev.portraits_synced = true;
         prev.extracted.clear();
         prev.extracted.extend(extracted.iter().cloned());
         // Cleared only on the full-conversion path: a settled frame's maps are still true, and
@@ -1653,16 +1679,15 @@ pub(super) fn paint_script(
                 spliced: 0,
                 dropped: 0,
             };
-            if printing {
-                eprintln!(
-                    "[ui-cost] tick={us_tick} resolve={us_resolve} measure={us_measure} \
-                     exm={us_exm} exa={us_exa} diff={us_diff} eq={n_extracted} quads={n_quads} \
-                     solves={solves} changed={} skip=0",
-                    u8::from(changed)
-                );
+                if printing {
+                    eprintln!(
+                        "[ui-cost] tick={us_tick} resolve={us_resolve} measure={us_measure} \
+                         exm={us_exm} exa={us_exa} diff={us_diff} eq={n_extracted} quads={n_quads} \
+                         solves={solves} changed={} skip=0",
+                        u8::from(changed)
+                    );
+                }
             }
-        }
-    })
 }
 
 /// One extracted entry to its screen quads, plus the side channels some arms write: link spans,

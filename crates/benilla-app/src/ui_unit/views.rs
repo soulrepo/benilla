@@ -466,12 +466,9 @@ fn same_reads(a: Option<&ObjectStore>, b: Option<&ObjectStore>) -> bool {
         return false;
     }
     let created = a.created_as().is_some();
-    let read = |f: &ObjectFields| -> HashMap<u16, u32> {
-        f.raw_fields()
-            .filter(|&(_, v)| !created || v != 0)
-            .collect()
-    };
-    read(a) == read(b)
+    a.raw_fields()
+        .filter(|&(_, v)| !created || v != 0)
+        .eq(b.raw_fields().filter(|&(_, v)| !created || v != 0))
 }
 
 /// The stores the getters read, through the views lane: a script call during a lane's firing reads

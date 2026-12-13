@@ -1077,7 +1077,7 @@ pub(in crate::net) fn ground_clamp_creatures(
                         || cur.epoch != state.epoch
                         || cur.modes != state.modes
                         || cur.path != state.path
-                        || cur.fall.is_some()
+                        || cur.fall.is_some() != state.fall.is_some()
                         || cur.swam != state.swam
                         || cur.flew != state.flew
                     {
@@ -1299,7 +1299,7 @@ pub(in crate::net) fn ground_clamp_creatures(
                         || cur.epoch != state.epoch
                         || cur.modes != state.modes
                         || cur.path != state.path
-                        || cur.fall.is_some()
+                        || cur.fall.is_some() != state.fall.is_some()
                         || cur.swam != state.swam
                         || cur.flew != state.flew
                     {

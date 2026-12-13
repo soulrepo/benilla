@@ -37,6 +37,19 @@ use crate::interact::PickBox;
 use crate::model_render::park::ParkedMesh;
 
 /// Installs Benilla's fast transform/visibility replacements and render-world housekeeping.
+/// Which Bevy built-in schedules to swap on the first `PreStartup` tick.
+///
+/// Deferring the schedule swaps from `Plugin::cleanup` to `PreStartup` avoids forcing
+/// `Schedule::initialize` before app startup (which would move systems out of `ScheduleGraph`
+/// prior to static schedule-inspection guards) while still running before `PostStartup`,
+/// `PreUpdate`, and `PostUpdate` ever execute.
+#[derive(Resource)]
+struct FastBevyTargets {
+    transform: bool,
+    visibility: bool,
+    pbr: bool,
+}
+
 pub(crate) struct FastBevyPlugin;
 
 impl Plugin for FastBevyPlugin {
@@ -44,6 +57,7 @@ impl Plugin for FastBevyPlugin {
         if std::env::var_os("WOW_STOCK_BEVY_CORE").is_some() {
             return;
         }
+        app.add_systems(PreStartup, install_fast_bevy_schedules);
         if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
             render_app
                 .add_systems(
@@ -64,9 +78,22 @@ impl Plugin for FastBevyPlugin {
         if std::env::var_os("WOW_STOCK_BEVY_CORE").is_some() {
             return;
         }
-        let world = app.world_mut();
-        // 1. Replace Bevy's TransformPlugin systems in PostStartup & PostUpdate when
-        //    TransformPlugin was registered.
+        let targets = FastBevyTargets {
+            transform: app.is_plugin_added::<bevy::transform::TransformPlugin>(),
+            visibility: app.is_plugin_added::<bevy::camera::visibility::VisibilityPlugin>(),
+            pbr: app.is_plugin_added::<bevy::pbr::PbrPlugin>(),
+        };
+        app.world_mut().insert_resource(targets);
+    }
+}
+
+fn install_fast_bevy_schedules(world: &mut World) {
+    let Some(targets) = world.remove_resource::<FastBevyTargets>() else {
+        return;
+    };
+    // 1. Replace Bevy's TransformPlugin systems in PostStartup & PostUpdate when
+    //    TransformPlugin was registered.
+    if targets.transform {
         for schedule_label in [PostStartup.intern(), PostUpdate.intern()] {
             let _ = world.try_schedule_scope(schedule_label, |world, schedule| {
                 let mut removed = 0usize;
@@ -104,8 +131,10 @@ impl Plugin for FastBevyPlugin {
                 }
             });
         }
+    }
 
-        // 2. Replace Bevy's check_visibility in PostUpdate when VisibilityPlugin ran.
+    // 2. Replace Bevy's check_visibility in PostUpdate when VisibilityPlugin ran.
+    if targets.visibility {
         let _ = world.try_schedule_scope(PostUpdate, |world, schedule| {
             let removed = schedule
                 .remove_systems_in_set(
@@ -122,8 +151,10 @@ impl Plugin for FastBevyPlugin {
                 );
             }
         });
+    }
 
-        // 3. Remove unused Prepass previous-transform sweep in PreUpdate.
+    // 3. Remove unused Prepass previous-transform sweep in PreUpdate when PbrPlugin ran.
+    if targets.pbr {
         let _ = world.try_schedule_scope(PreUpdate, |world, schedule| {
             let _ = schedule.remove_systems_in_set(
                 bevy::pbr::update_mesh_previous_global_transforms,

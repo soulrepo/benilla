@@ -56,6 +56,8 @@ macro_rules! disjoint_set {
         #[doc(hidden)]
         $vis struct $state {
             meta: Option<bevy::ecs::system::SystemMeta>,
+            ever_valid: bool,
+            any_lent: bool,
             $($(#[cfg($cfg)])? $field: crate::script_calls::disjoint::Lent<<$ty as bevy::ecs::system::SystemParam>::State>,)*
         }
 
@@ -70,11 +72,14 @@ macro_rules! disjoint_set {
             fn init_state(world: &mut bevy::ecs::world::World) -> Self::State {
                 Box::new($state {
                     meta: None,
+                    ever_valid: false,
+                    any_lent: false,
                     $(
                         $(#[cfg($cfg)])?
                         $field: crate::script_calls::disjoint::Lent {
                             state: <$ty as bevy::ecs::system::SystemParam>::init_state(world),
                             lent: false,
+                            validated_tick: None,
                         },
                     )*
                 })
@@ -106,6 +111,9 @@ macro_rules! disjoint_set {
                 meta: &bevy::ecs::system::SystemMeta,
                 world: &mut bevy::ecs::world::World,
             ) {
+                if !std::mem::take(&mut state.any_lent) {
+                    return;
+                }
                 $(
                     $(#[cfg($cfg)])?
                     if std::mem::take(&mut state.$field.lent) {
@@ -119,6 +127,9 @@ macro_rules! disjoint_set {
                 meta: &bevy::ecs::system::SystemMeta,
                 mut world: bevy::ecs::world::DeferredWorld,
             ) {
+                if !std::mem::take(&mut state.any_lent) {
+                    return;
+                }
                 $($(#[cfg($cfg)])? if std::mem::take(&mut state.$field.lent) {
                     <$ty as bevy::ecs::system::SystemParam>::queue(
                         &mut state.$field.state,
@@ -133,6 +144,12 @@ macro_rules! disjoint_set {
                 meta: &bevy::ecs::system::SystemMeta,
                 world: bevy::ecs::world::unsafe_world_cell::UnsafeWorldCell,
             ) -> Result<(), bevy::ecs::system::SystemParamValidationError> {
+                // Once every member validated in a live world, defer per-member validation to
+                // each member's first lend of the run; minimal test worlds still validate eagerly
+                // on run 1 and keep exact refusal / `keep_calls` semantics.
+                if state.ever_valid {
+                    return Ok(());
+                }
                 // SAFETY: upheld by the caller, for every member's access as for the set's.
                 unsafe {
                     $($(#[cfg($cfg)])? <$ty as bevy::ecs::system::SystemParam>::validate_param(
@@ -141,6 +158,7 @@ macro_rules! disjoint_set {
                         world,
                     )?;)*
                 }
+                state.ever_valid = true;
                 Ok(())
             }
 
@@ -202,7 +220,24 @@ macro_rules! disjoint_set {
                     #[cfg(not(debug_assertions))]
                     let change_tick = self.change_tick;
                     self.states.$field.lent = true;
+                    self.states.any_lent = true;
                     let meta = self.states.meta.as_ref().expect("set in get_param");
+                    if self.states.$field.validated_tick != Some(self.change_tick) {
+                        // SAFETY: the set registered this member's access and `&mut self` keeps
+                        // every other member unlent while this one validates and lends.
+                        unsafe {
+                            <$ty as bevy::ecs::system::SystemParam>::validate_param(
+                                &mut self.states.$field.state,
+                                meta,
+                                self.world,
+                            )
+                            .expect(concat!(
+                                "disjoint_set member became invalid after initial validation: ",
+                                stringify!($field),
+                            ));
+                        }
+                        self.states.$field.validated_tick = Some(self.change_tick);
+                    }
                     // SAFETY: the set registered this member's access, and `&mut self` keeps
                     // every other member of the set unlent while this one lives.
                     unsafe {
@@ -239,6 +274,7 @@ pub(crate) struct Pair<'w, 's, A: SystemParam, B: SystemParam> {
 pub(crate) struct Lent<S> {
     pub(crate) state: S,
     pub(crate) lent: bool,
+    pub(crate) validated_tick: Option<Tick>,
 }
 
 /// A [`Pair`]'s members' states, and whether the second was lent since its deferred work last went

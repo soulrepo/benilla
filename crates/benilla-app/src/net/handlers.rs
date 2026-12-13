@@ -215,17 +215,25 @@ pub(crate) fn dispatch(world: &mut World, events: Vec<SessionEvent>) {
         crate::lanes::span_starts(world);
     }
     crate::lanes::at_packets(|| {
+        let mut packet_at: Option<crate::lanes::Stamp> = None;
         for ev in events {
             let last = ends_its_packet(&ev);
-            let at = (!ends_slice.is_empty()).then(crate::lanes::stamp);
-            handlers.run(world, ev);
-            if let Some(at) = at {
-                for end in ends_slice {
-                    end(world, at);
-                }
+            if !ends_slice.is_empty() && packet_at.is_none() {
+                packet_at = Some(crate::lanes::stamp());
             }
+            handlers.run(world, ev);
             if last {
+                if let Some(at) = packet_at.take() {
+                    for end in ends_slice {
+                        end(world, at);
+                    }
+                }
                 crate::lanes::flush(world);
+            }
+        }
+        if let Some(at) = packet_at.take() {
+            for end in ends_slice {
+                end(world, at);
             }
         }
     });

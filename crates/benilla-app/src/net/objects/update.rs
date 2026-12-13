@@ -1129,25 +1129,34 @@ fn on_update_end(
     mut sc: Scene,
     script: Option<NonSend<UiScript>>,
     mut arrival: super::arrival::Arrival,
+    mut pass_scratch: Local<UpdatePass>,
+    mut away_scratch: Local<HashSet<u64>>,
 ) {
     let SessionEvent::ObjectUpdateEnd = ev else {
         return;
     };
-    // The packet's own pass, taken whole: nothing here publishes to the VM, which only names a
-    // party member's pet ([`compare_party_record`]).
+    // The packet's own pass, swapped into a reusable `Local<UpdatePass>` so Vec/HashMap/HashSet
+    // capacities survive across packets without heap reallocation.
+    pass_scratch.blocks.clear();
+    pass_scratch.copies.clear();
+    pass_scratch.unshown.clear();
+    pass_scratch.reactivated.clear();
+    std::mem::swap(&mut *sc.pass, &mut *pass_scratch);
     let UpdatePass {
         blocks,
         copies,
-        mut unshown,
+        unshown,
         reactivated,
-        ..
-    } = std::mem::take(&mut *sc.pass);
+    } = &mut *pass_scratch;
     // A unit's release drops its token flags and with them its field bridge (`0x5fbc44` →
     // `0x60c4f0(-1)` → `0x51bdb0`), which only its slot 3 adds back (`0x5fbe36` → `0x60c520`),
     // after this pass: an object this packet brought back notifies with no bridge.
-    let away: HashSet<u64> = reactivated.iter().copied().collect();
+    away_scratch.clear();
+    if !reactivated.is_empty() {
+        away_scratch.extend(reactivated.iter().copied());
+    }
     let none = Vec::new();
-    for block in blocks {
+    for block in blocks.drain(..) {
         match block {
             // Live objects only (`0x464890`, `0x465371`).
             //
@@ -1158,7 +1167,7 @@ fn on_update_end(
             Notify::Values { guid, sent } => {
                 let moved = copies.get(&guid).unwrap_or(&none);
                 let block = Notified::new(Sent::Fields(&sent), moved);
-                notify(&mut sc, guid, block, !away.contains(&guid));
+                notify(&mut sc, guid, block, !away_scratch.contains(&guid));
             }
             // An object not yet shown runs its type's create hook; one shown before runs every
             // field's watch instead (`0x465d79`, `0x465d8e`).
@@ -1175,14 +1184,16 @@ fn on_update_end(
                 } else {
                     let moved = copies.get(&guid).unwrap_or(&none);
                     let block = Notified::new(Sent::All, moved);
-                    notify(&mut sc, guid, block, !away.contains(&guid));
+                    notify(&mut sc, guid, block, !away_scratch.contains(&guid));
                 }
             }
         }
     }
-    for guid in reactivated {
+    for guid in reactivated.drain(..) {
         reactivated_end(&mut sc, guid, script.as_deref());
     }
+    copies.clear();
+    unshown.clear();
     mirror_guild(&mut sc);
     sc.view_log.close();
 }

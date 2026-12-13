@@ -354,6 +354,21 @@ type NoticeVm<'w, 's> = crate::script_calls::VmWith<
     ),
 >;
 
+/// Whether `notice` can be batched inside a single `vm.run` scope without needing `vm.own()`
+/// or an engine step outside Lua.
+#[inline]
+fn is_batchable_notice(notice: &FieldNotice) -> bool {
+    !matches!(
+        notice,
+        FieldNotice::AutorunClear
+            | FieldNotice::ZoneChannelWalk
+            | FieldNotice::UsableRefresh
+            | FieldNotice::SpellSlots { .. }
+            | FieldNotice::ActionSlotChanged { .. }
+            | FieldNotice::PetGuidSet { changed: true, .. }
+    )
+}
+
 /// The notices `until` admits, in stamp order, each one's signals with the host lent; the lane's
 /// firing stops after a notice whose firing stamped anything, so the drain takes what it pushed
 /// next, or left a world turn, which runs as the firing returns. With no VM there is nobody to
@@ -368,6 +383,25 @@ fn fire_lane(vm: &mut NoticeVm, lane: &mut NoticeLane, firing: &mut NoticeFiring
         if notice == FieldNotice::AutorunClear {
             vm.engine_autorun_clear();
             continue;
+        }
+        // Pure engine mark: never touches Lua or the host.
+        if let FieldNotice::PortraitMark { guid } = notice {
+            if let Some(marks) = firing.marks.as_mut() {
+                marks.mark(guid);
+            }
+            continue;
+        }
+        // Non-health field update on an unwatched unit: pure no-op, skip without entering `vm.run`.
+        if let FieldNotice::Unit { guid, id } = notice {
+            use crate::field_watch::id::{UNIT_HEALTH, UNIT_MAXHEALTH};
+            if !matches!(id, UNIT_HEALTH | UNIT_MAXHEALTH)
+                && !vm
+                    .parts()
+                    .0
+                    .is_some_and(|script| script.unit_has_field_watchers(guid))
+            {
+                continue;
+            }
         }
         if notice == FieldNotice::ZoneChannelWalk {
             // An engine turn on the slots beside the VM, then the walk's tail with the host lent.
@@ -438,11 +472,45 @@ fn fire_lane(vm: &mut NoticeVm, lane: &mut NoticeLane, firing: &mut NoticeFiring
             }
             _ => None,
         };
-        let (yielded, moved) = vm.run(|script| match script {
-            Some(script) => crate::lanes::firing(stamp, || firing.fire(script, notice, trainer)),
-            None => (false, false),
+        let mut cur = (stamp, notice, trainer);
+        let stop = vm.run(|script| {
+            let Some(script) = script else {
+                return false;
+            };
+            loop {
+                let (st, n, tr) = cur;
+                if let FieldNotice::PortraitMark { guid } = n {
+                    if let Some(marks) = firing.marks.as_mut() {
+                        marks.mark(guid);
+                    }
+                } else {
+                    let skip_unwatched = matches!(
+                        n,
+                        FieldNotice::Unit { guid, id }
+                            if !matches!(
+                                id,
+                                crate::field_watch::id::UNIT_HEALTH
+                                    | crate::field_watch::id::UNIT_MAXHEALTH
+                            ) && !script.unit_has_field_watchers(guid)
+                    );
+                    if !skip_unwatched {
+                        let (yielded, moved) =
+                            crate::lanes::firing(st, || firing.fire(script, n, tr));
+                        if moved || yielded {
+                            return true;
+                        }
+                    }
+                }
+                if !lane.peek_notice(until).is_some_and(is_batchable_notice) {
+                    return false;
+                }
+                let Some((next_st, next_n)) = lane.pop(until) else {
+                    return false;
+                };
+                cur = (next_st, next_n, None);
+            }
         });
-        if moved || yielded {
+        if stop {
             break;
         }
     }

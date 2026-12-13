@@ -109,7 +109,25 @@ pub struct ResolvedAnim {
 
 impl ModelAnimations {
     /// The id's head variation; a one-shot that alternates uses [`Self::pick_variation`].
+    #[inline]
     pub fn find(&self, anim_id: u16) -> Option<&AnimClip> {
+        if let Some(&slot) = self.animation_lookup.get(anim_id as usize) {
+            if slot != 0xffff {
+                let s = slot as usize;
+                // O(1) fast path: when no earlier sequences were skipped, `clips[s]` is exact.
+                if let Some(c) = self.clips.get(s) {
+                    if c.seq_index == s && c.anim_id == anim_id {
+                        return Some(c);
+                    }
+                }
+                // Secondary O(log N) path: `clips` is ordered by ascending `seq_index`.
+                if let Ok(idx) = self.clips.binary_search_by_key(&s, |c| c.seq_index) {
+                    if self.clips[idx].anim_id == anim_id {
+                        return Some(&self.clips[idx]);
+                    }
+                }
+            }
+        }
         self.clips.iter().find(|c| c.anim_id == anim_id)
     }
 

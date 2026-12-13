@@ -572,12 +572,12 @@ fn fire_through(world: &mut World, frame: bool, limit: Option<Stamp>) {
         }
     }
     let fence = CLOCK.load(Ordering::Relaxed);
+    let mut heads: Vec<Option<Stamp>> = Vec::with_capacity(lanes.0.len());
     loop {
-        let heads: Vec<Option<Stamp>> = lanes
-            .0
-            .iter()
-            .map(|l| (l.peek)(world).filter(|s| s.first() < fence && limit.is_none_or(|l| *s < l)))
-            .collect();
+        heads.clear();
+        heads.extend(lanes.0.iter().map(|l| {
+            (l.peek)(world).filter(|s| s.first() < fence && limit.is_none_or(|l| *s < l))
+        }));
         let Some((i, head)) = heads
             .iter()
             .enumerate()

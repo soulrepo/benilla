@@ -295,6 +295,14 @@ type MountBounds<'w, 's> = Query<
     With<crate::entities::mount::MountBody>,
 >;
 
+/// Reusable per-frame scratch buffers for [`UnitPicker::pick`] to avoid heap allocations.
+#[derive(Default)]
+struct HoverScratch {
+    candidates: Vec<Candidate>,
+    skinless: Vec<Entity>,
+    verts: Vec<Vec3>,
+}
+
 /// The unit pick's inputs, as one [`SystemParam`] the hover and the press share.
 #[derive(bevy::ecs::system::SystemParam)]
 pub(super) struct UnitPicker<'w, 's> {
@@ -321,6 +329,7 @@ pub(super) struct UnitPicker<'w, 's> {
     >,
     // The pick's guid and kind; the kind decides which slot of `Hovered` a hit lands in.
     units: Query<'w, 's, (&'static Guid, &'static NetEntity)>,
+    scratch: Local<'s, HoverScratch>,
 }
 
 /// A pick candidate: `(unit, pass-2 priority, approximate ray distance, part mesh ids, rig slot,
@@ -349,7 +358,7 @@ impl UnitPicker<'_, '_> {
     /// is its geometry ([`pick_model_roots`]); a unit with no skinned parts takes a box test at
     /// pass-1 level. A world hit nearer than `limit` drops the pick. `sticky` is the last pick, which
     /// outranks everything in pass 2 (the reference's anti-flicker cache).
-    pub(super) fn pick(&self, ray: Ray3d, limit: f32, sticky: &mut Option<Entity>) -> Hovered {
+    pub(super) fn pick(&mut self, ray: Ray3d, limit: f32, sticky: &mut Option<Entity>) -> Hovered {
         let mut hovered = Hovered {
             distance: f32::MAX,
             ..Hovered::default()
@@ -365,29 +374,36 @@ impl UnitPicker<'_, '_> {
             parts,
             meshes,
             units,
+            scratch: hover_scratch,
         } = self;
 
         // ── Broad phase, then pass 1 and pass 2 ──
-        let mut candidates: Vec<Candidate> = Vec::new();
-        // Candidate units with no skinned parts: tested by the AABB box fallback below without
-        // scanning every skinned unit's `CreaturePickPart` children.
-        let mut skinless: Vec<Entity> = Vec::new();
+        let HoverScratch {
+            candidates,
+            skinless,
+            verts: scratch,
+        } = &mut **hover_scratch;
+        candidates.clear();
+        skinless.clear();
         for (entity, is_self, gt, net, anims, drv, store, children, mount_child, drawn, held) in
             roots.iter()
         {
+            // Fast kind + visibility + children gates before broad phase or `is_candidate`.
+            if !matches!(
+                net.kind,
+                EntityKind::Unit | EntityKind::Player | EntityKind::Corpse
+            ) {
+                continue;
+            }
             // Not drawn, not clickable. Checked before `is_candidate` / `skinless` / broad phase
             // so an undrawn unit is excluded cheaply everywhere.
             if !drawn.is_none_or(|v| v.get()) {
                 continue;
             }
-            // Units, players and corpses: the reference picks every CGObject in one trace and
-            // switches on type at the end, below.
-            if !target_state.is_candidate(entity, net.kind, is_self, store) {
-                continue;
-            }
             let Some(children) = children else { continue };
             // Broad phase first when a sequence bounds sphere is authored: rejects ~95%+ of
-            // off-ray units before scanning `children` or looking up rig slots.
+            // off-ray units before calling `is_candidate`, scanning `children`, or looking up rig
+            // slots.
             let clip = match (anims, drv) {
                 (Some(a), Some(d)) => d.active_anim().and_then(|id| a.find(id)),
                 _ => None,
@@ -427,6 +443,11 @@ impl UnitPicker<'_, '_> {
                 }
                 approx_t = (along - radius).max(0.0);
             }
+            // Units, players and corpses: the reference picks every CGObject in one trace and
+            // switches on type at the end, below.
+            if !target_state.is_candidate(entity, net.kind, is_self, store) {
+                continue;
+            }
             let worn = held.map_or(&[][..], |h| h.spawned_slots().as_slice());
             if !children.iter().any(|c| parts.contains(c)) && worn.iter().all(Option::is_none) {
                 skinless.push(entity);
@@ -455,8 +476,13 @@ impl UnitPicker<'_, '_> {
             // One candidate per model instance, all resolving to this unit. A partless body is no
             // reason to stop: a trigger creature's whole visible self can be what it wears.
             for root in pick_model_roots(entity, worn, mount_child.map(|mc| mc.0)) {
-                let Ok(kids) = child_sets.get(root) else {
-                    continue;
+                let kids = if root == entity {
+                    children
+                } else {
+                    let Ok(kids) = child_sets.get(root) else {
+                        continue;
+                    };
+                    kids
                 };
                 let sk = posed_parts(kids, parts, is_self);
                 let Some((slot, bones)) = rig_of(&sk) else {
@@ -480,9 +506,8 @@ impl UnitPicker<'_, '_> {
 
         // Pass 1: the exact posed mesh, nearest wins, unbounded as in the reference; occlusion is
         // one compare on the result, below.
-        let mut scratch: Vec<Vec3> = Vec::new();
         let mut best: Option<(f32, Entity)> = None;
-        for (entity, _, approx_t, mesh_ids, slot, bones) in &candidates {
+        for (entity, _, approx_t, mesh_ids, slot, bones) in candidates.iter() {
             let max_t = best.map_or(f32::INFINITY, |(bt, _)| bt);
             if *approx_t >= max_t {
                 break;
@@ -499,7 +524,7 @@ impl UnitPicker<'_, '_> {
                     dir,
                     false,
                     cur_max,
-                    &mut scratch,
+                    scratch,
                 ) else {
                     continue;
                 };
@@ -513,7 +538,7 @@ impl UnitPicker<'_, '_> {
         // The nearest part per parent is the union's hit; `dir` is normalized, so `t` is a world
         // distance like the hits above. A bone pile lands here: its corpse model has no skeleton,
         // so only this box test can pick it.
-        for &parent in &skinless {
+        for &parent in skinless.iter() {
             let Ok(kids) = child_sets.get(parent) else {
                 continue;
             };
@@ -536,7 +561,7 @@ impl UnitPicker<'_, '_> {
         // Pass 2, when nothing hit exactly: the halo, won by the priority ladder, not distance.
         if best.is_none() {
             let mut best2: Option<(f32, u32, Entity)> = None;
-            for (entity, priority, _, mesh_ids, slot, bones) in &candidates {
+            for (entity, priority, _, mesh_ids, slot, bones) in candidates.iter() {
                 let prio = if *sticky == Some(*entity) {
                     u32::MAX // the sticky cache outranks everything
                 } else {
@@ -561,7 +586,7 @@ impl UnitPicker<'_, '_> {
                         dir,
                         true,
                         cand_max,
-                        &mut scratch,
+                        scratch,
                     ) {
                         cand_max = t;
                         hit = Some(t);
@@ -624,7 +649,7 @@ pub(super) fn update_hover(
     // The unit whose plate holds the hover after this frame's UI walk.
     plate_hover: Res<crate::vplates::PlateHover>,
     mut hovered: ResMut<Hovered>,
-    picker: UnitPicker,
+    mut picker: UnitPicker,
     mut sticky: ResMut<StickyPicks>,
 ) {
     let empty = Hovered {

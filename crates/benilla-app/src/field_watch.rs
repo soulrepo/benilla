@@ -264,6 +264,10 @@ impl NoticeLane {
     /// Queue `notice` behind everything stamped before it.
     pub(crate) fn write(&mut self, notice: FieldNotice) {
         let stamp = crate::lanes::stamp();
+        if self.0.back().is_none_or(|(s, _)| *s < stamp) {
+            self.0.push_back((stamp, notice));
+            return;
+        }
         let at = self.0.partition_point(|(s, _)| *s < stamp);
         self.0.insert(at, (stamp, notice));
     }
@@ -299,6 +303,12 @@ impl NoticeLane {
     /// The head's stamp.
     pub(crate) fn peek(&self) -> Option<crate::lanes::Stamp> {
         self.0.front().map(|(s, _)| *s)
+    }
+
+    /// Borrow the head notice if `until` admits its stamp.
+    pub(crate) fn peek_notice(&self, until: crate::lanes::Until) -> Option<&FieldNotice> {
+        let (stamp, notice) = self.0.front()?;
+        until.admits(*stamp).then_some(notice)
     }
 
     /// Take the head if `until` admits it.
