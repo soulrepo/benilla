@@ -149,6 +149,8 @@ pub struct ParticleEmitter {
     water_bound: (Vec3, f32),
     /// No quads until it is resident, or the engine fallback flashes through the additive blend.
     texture: Handle<Image>,
+    /// Latched once `Assets<Image>::contains(&texture)` succeeds; strong handles stay resident.
+    texture_ready: bool,
     /// True while the owner is out of the frame's draw set; a gated pool pushes no quads.
     gated: bool,
     /// The owner's freeze, for a scene its camera cannot report (all `<Model>` tile panes share one
@@ -185,6 +187,7 @@ pub struct ParticleEmitter {
 struct ChildEmitter {
     def: ParticleEmitterDef,
     texture: Handle<Image>,
+    texture_ready: bool,
     particles: Vec<Particle>,
     accumulator: f32,
     gate_prev: bool,
@@ -201,6 +204,7 @@ impl ChildEmitter {
         Self {
             def,
             texture: Handle::default(),
+            texture_ready: false,
             particles: Vec::new(),
             accumulator: 0.0,
             gate_prev: false,
@@ -582,6 +586,7 @@ pub fn spawn_emitter(
             owner_reach,
             water_bound: emitter.water_bound,
             texture,
+            texture_ready: false,
             gated: false,
             frozen: false,
             recursion: emitter.recursion.clone(),
@@ -659,6 +664,7 @@ pub(crate) fn wire_child_emitters(
                 Some(ChildEmitter {
                     def: em.def.clone(),
                     texture,
+                    texture_ready: false,
                     particles: Vec::new(),
                     accumulator: 0.0,
                     gate_prev: false,

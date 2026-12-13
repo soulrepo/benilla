@@ -74,6 +74,7 @@ pub struct KeyAnim<V> {
 impl<V> KeyAnim<V> {
     /// The sampling time: a gseq loop reads `gseq_now`, the instance's cursor, wrapped in f64 to
     /// keep millisecond precision; any other reads `band_t`, the clip or spawn-age seconds.
+    #[inline]
     pub fn clock(&self, band_t: f32, gseq_now: f64) -> f32 {
         if self.gseq && self.period > 0.0 {
             (gseq_now % f64::from(self.period)) as f32
@@ -86,6 +87,7 @@ impl<V> KeyAnim<V> {
 impl<V: Lerp> KeyAnim<V> {
     /// Sample at `elapsed` seconds; `empty` is the channel's identity for a keyless loop, which
     /// the bake never emits.
+    #[inline]
     pub(crate) fn sample_or(&self, elapsed: f32, empty: V) -> V {
         let wrap = self.wrap;
         let Some(&(t0, v0)) = self.keys.first() else {

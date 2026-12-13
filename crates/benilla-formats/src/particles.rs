@@ -69,6 +69,7 @@ impl CellRamp {
 
     /// The cell at segment fraction `t` (inset and repeat already applied, [`OverLife::sample`]):
     /// `floor(base + span·t) & 0xFF`, the reference's mod-256 wrap, not a clamp.
+    #[inline]
     pub fn sample(&self, t: f32) -> u16 {
         // Deviation: NaN floors to 0 where the reference reads the raw mantissa, because we do not
         // reproduce its divide by zero on a `mid` of 0 or 1; no shipped emitter authors one.

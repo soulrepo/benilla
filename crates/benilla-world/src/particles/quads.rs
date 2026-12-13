@@ -133,14 +133,9 @@ pub(super) fn particle_half(
 
 /// Reusable heap + output order buffers for sorted particle emitters (`expand_quads`).
 #[derive(Default)]
-struct DepthScratch {
+pub(super) struct DepthScratch {
     heap: Vec<(f32, usize)>,
     order: Vec<usize>,
-}
-
-thread_local! {
-    static DEPTH_SCRATCH: std::cell::RefCell<DepthScratch> =
-        std::cell::RefCell::new(DepthScratch::default());
 }
 
 /// The order `0x7b3a10` writes a sorted cloud in, given each particle's view depth in live-list
@@ -149,13 +144,19 @@ thread_local! {
 /// tie (`0x7b3b87`), while it is below that child (`0x7b3b9c`). So the farthest comes first. The
 /// x87 compares count an unordered pair as below (`test ah,1`).
 fn depth_order_into(
-    depths: impl Iterator<Item = f32>,
+    depths: impl ExactSizeIterator<Item = f32>,
     heap: &mut Vec<(f32, usize)>,
     order: &mut Vec<usize>,
 ) {
-    let below = |a: f32, b: f32| a.partial_cmp(&b).is_none_or(std::cmp::Ordering::is_lt);
+    // IEEE-754 identical to `a.partial_cmp(&b).is_none_or(Ordering::is_lt)`: true iff `a < b` or
+    // either operand is NaN.
+    #[inline(always)]
+    fn below(a: f32, b: f32) -> bool {
+        !(a >= b)
+    }
     // Slot 0 is the heap's unused root parent.
     heap.clear();
+    heap.reserve(depths.len() + 1);
     heap.push((0.0, usize::MAX));
     for (i, depth) in depths.enumerate() {
         heap.push((depth, i));
@@ -192,7 +193,7 @@ fn depth_order_into(
 }
 
 #[cfg(test)]
-fn depth_order(depths: impl Iterator<Item = f32>) -> Vec<usize> {
+fn depth_order(depths: impl ExactSizeIterator<Item = f32>) -> Vec<usize> {
     let mut heap = Vec::new();
     let mut order = Vec::new();
     depth_order_into(depths, &mut heap, &mut order);
@@ -201,6 +202,7 @@ fn depth_order(depths: impl Iterator<Item = f32>) -> Vec<usize> {
 
 /// Expand one pool into the shared stream: world-space quads, corners in perimeter order for the
 /// lane's `[0,1,2, 0,2,3]` indices.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn expand_quads(
     def: &ParticleEmitterDef,
     particles: &[Particle],
@@ -208,6 +210,7 @@ pub(super) fn expand_quads(
     placement_affine: &bevy::math::Affine3A,
     placement: &Transform,
     cam: &CamBasis,
+    depth_scratch: &mut DepthScratch,
     out: &mut Vec<EffectVertex>,
 ) {
     let anchored = frame.anchored;
@@ -249,10 +252,14 @@ pub(super) fn expand_quads(
     // log2(cols)`, cols a power of two. The row is never clamped: past the last cell V ≥ 1 and
     // the repeat sampler wraps to row 0, which 553 emitters reach at a flipbook's tail.
     let (cols, rows) = (def.tile_cols, def.tile_rows);
+    let single_cell = cols == 1 && rows == 1;
     let (inv_cols, inv_rows) = (1.0 / cols as f32, 1.0 / rows as f32);
     let col_mask = cols - 1;
     let col_shift = cols.trailing_zeros();
     let cell_uv = |idx: u16| {
+        if single_cell {
+            return ((0.0, 1.0), (0.0, 1.0));
+        }
         let cx = f32::from(idx & col_mask);
         let cy = f32::from(idx >> col_shift);
         (
@@ -263,11 +270,12 @@ pub(super) fn expand_quads(
     let needs_twinkle_gate = def.twinkle_percent < 1.0;
     let needs_twinkle_scale = (def.twinkle_max - def.twinkle_min).abs() >= 1e-6;
     let twinkle_lut = (needs_twinkle_gate || needs_twinkle_scale).then(|| &*TWINKLE_LUT);
-    let over_life = def.over_life.stepper(def.head_tail != 1, def.head_tail != 0);
-    // Fast path for the common case: unsorted, head-only, unspun, non-twinkling cloud with no
-    // ride-frame transform (campfires, torches, ambient smoke/fire/spell glows).
+    let over_life = def
+        .over_life
+        .stepper(!single_cell && def.head_tail != 1, !single_cell && def.head_tail != 0);
+    // Fast path for the common case: unsorted, head-only, non-twinkling cloud with no ride-frame
+    // transform (campfires, torches, ambient smoke/fire/spell glows), with or without spin.
     if def.head_tail == 0
-        && def.spin == 0.0
         && twinkle_lut.is_none()
         && !def.sorted()
         && (model_to_world.is_some() || frame.ride.matrix().is_none())
@@ -275,6 +283,7 @@ pub(super) fn expand_quads(
         let r_scaled = head_base_r * scale;
         let u_scaled = head_base_u * scale;
         let frame_alpha = frame.alpha;
+        let spin = def.spin;
         for p in particles {
             let u_age = (p.age / p.life).clamp(0.0, 1.0);
             let ol = over_life.sample(u_age);
@@ -284,8 +293,14 @@ pub(super) fn expand_quads(
                 Some(m) => m.transform_point3(p.pos),
                 None => p.pos,
             };
-            let r = r_scaled * ol.size;
-            let u = u_scaled * ol.size;
+            let (r, u) = if spin != 0.0 {
+                let (sa, ca) = spin_angle(spin, p.age, p.phase).sin_cos();
+                let rs = r_scaled * ol.size;
+                let us = u_scaled * ol.size;
+                (rs * ca + us * sa, us * ca - rs * sa)
+            } else {
+                (r_scaled * ol.size, u_scaled * ol.size)
+            };
             let ((u0, u1), (v0, v1)) = cell_uv(ol.head_cell);
             let c0 = center - r - u;
             let c1 = center + r - u;
@@ -445,24 +460,16 @@ pub(super) fn expand_quads(
     if def.sorted() {
         // `0x7b3a5b`: `((m22·z + m12·y) + m02·x) + m32` over the stored position, in that order.
         let [m02, m12, m22, m32] = depth_column(frame, model_to_world.as_ref(), cam);
-        DEPTH_SCRATCH.with(|cell| {
-            let mut fallback = None;
-            let mut guard = cell.try_borrow_mut().ok();
-            let sc = match guard.as_deref_mut() {
-                Some(sc) => sc,
-                None => fallback.get_or_insert_with(DepthScratch::default),
-            };
-            depth_order_into(
-                particles
-                    .iter()
-                    .map(|p| m22 * p.pos.z + m12 * p.pos.y + m02 * p.pos.x + m32),
-                &mut sc.heap,
-                &mut sc.order,
-            );
-            for &i in &sc.order {
-                emit_particle(&particles[i]);
-            }
-        });
+        depth_order_into(
+            particles
+                .iter()
+                .map(|p| m22 * p.pos.z + m12 * p.pos.y + m02 * p.pos.x + m32),
+            &mut depth_scratch.heap,
+            &mut depth_scratch.order,
+        );
+        for &i in &depth_scratch.order {
+            emit_particle(&particles[i]);
+        }
     } else {
         for p in particles {
             emit_particle(p);
@@ -528,6 +535,7 @@ mod tests {
             let mut def = crate::particles::tests::plain_def();
             def.flags = flags;
             let mut out = Vec::new();
+            let mut scratch = super::DepthScratch::default();
             expand_quads(
                 &def,
                 &pool,
@@ -535,6 +543,7 @@ mod tests {
                 &bevy::math::Affine3A::IDENTITY,
                 &Transform::IDENTITY,
                 &cam,
+                &mut scratch,
                 &mut out,
             );
             out.chunks(4).map(|q| q[0].pos[2]).collect::<Vec<_>>()
@@ -571,15 +580,17 @@ mod tests {
         let mut def = crate::particles::tests::plain_def();
         def.flags = 0x2;
         let mut out = Vec::new();
+        let mut scratch = super::DepthScratch::default();
         expand_quads(
-                &def,
-                &pool,
-                &frame,
-                &bevy::math::Affine3A::IDENTITY,
-                &Transform::IDENTITY,
-                &cam,
-                &mut out,
-            );
+            &def,
+            &pool,
+            &frame,
+            &bevy::math::Affine3A::IDENTITY,
+            &Transform::IDENTITY,
+            &cam,
+            &mut scratch,
+            &mut out,
+        );
         let z: Vec<f32> = out.chunks(4).map(|q| q[0].pos[2]).collect();
         assert_eq!(z, [0.500_000_06, 0.5]);
     }
@@ -611,6 +622,7 @@ mod tests {
                 size_scale: 1.0,
             };
             let mut out = Vec::new();
+            let mut scratch = super::DepthScratch::default();
             expand_quads(
                 &def,
                 &pool,
@@ -618,6 +630,7 @@ mod tests {
                 &bevy::math::Affine3A::IDENTITY,
                 &Transform::IDENTITY,
                 &cam,
+                &mut scratch,
                 &mut out,
             );
             out[0].color

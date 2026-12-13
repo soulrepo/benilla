@@ -10,7 +10,7 @@ use crate::view::WorldCamera;
 use super::buffer::{
     EffectDrawSpec, EffectFog, EffectLightOverride, EffectLighting, EffectQuads, EffectVertex,
 };
-use super::quads::{expand_quads, CamBasis, DrawFrame};
+use super::quads::{expand_quads, CamBasis, DepthScratch, DrawFrame};
 use super::{
     accumulate_emission, emit_local, next_u32, rand01, rand_s11, ChildDraw, ChildEmitter,
     EmitterFade, OwnerLoss, Particle, ParticleEmitter, ParticleTuning, MAX_PARTICLES,
@@ -61,6 +61,18 @@ impl StepEnv {
             has_follow: follow != Vec3::ZERO,
         }
     }
+}
+
+#[inline(always)]
+fn integrate_particle_simple(p: &mut Particle, dt: f32, grav_pos: Vec3, grav_vel: Vec3) -> bool {
+    p.age += dt;
+    if p.age >= p.life {
+        return false;
+    }
+    p.fresh = false;
+    p.pos += p.vel * dt + grav_pos;
+    p.vel += grav_vel;
+    true
 }
 
 /// One step of the reference integrator (`0x7b2680`): age and kill; the follow-delta add, skipped
@@ -202,6 +214,9 @@ pub(crate) struct Owners<'w, 's> {
         (Without<ParticleEmitter>, Without<ChildDraw>),
     >,
     visibility: Query<'w, 's, Ref<'static, InheritedVisibility>>,
+    /// Parked rigs (`AnimParked`): entity-owned emitters whose model/host is PVS- or frustum-parked
+    /// freeze alongside the rig without waiting for `Visibility::Hidden`.
+    parked: Query<'w, 's, (), With<crate::rig_anim::AnimParked>>,
     /// The transport the owner's model rides, if any: world-mode particles' stored frame.
     rides: crate::ride_frame::RideFrames<'w, 's>,
     /// Quick emptiness check: skips the `ParentModel` chain walk when nobody rides a transport.
@@ -223,6 +238,11 @@ impl Owners<'_, '_> {
             Ok(v) => (!v.get(), v.is_changed()),
             Err(_) => (false, false),
         }
+    }
+
+    #[inline]
+    fn is_parked(&self, entity: Entity) -> bool {
+        self.parked.contains(entity)
     }
 }
 
@@ -418,6 +438,7 @@ pub(crate) struct ParticleWorker {
     hide_children: Vec<Entity>,
     water_cache: bevy::platform::collections::HashMap<(Entity, u32), bool>,
     host_cache: bevy::platform::collections::HashMap<Entity, Option<(usize, f32)>>,
+    depth_scratch: DepthScratch,
 }
 
 /// Shared read-only frame inputs for [`step_emitter`].
@@ -777,7 +798,23 @@ fn step_emitter(
             None => Some((emitter.anchor_pos, false)),
         };
         // And the owner's own draw verdict: an emitter is a world root, so a hide on its
-        // model's hierarchy never reaches it.
+        // model's hierarchy never reaches it. Also freeze when the owner/anchor/host rig is
+        // `AnimParked` (off-frustum or PVS-culled interior unit).
+        let owner_parked = emitter.anchor.is_some_and(|a| ctx.owners.is_parked(a))
+            || emitter.host.is_some_and(|h| ctx.owners.is_parked(h))
+            || emitter.owner.is_some_and(|o| ctx.owners.is_parked(o));
+        if owner_parked {
+            if !emitter.gated {
+                emitter.gated = true;
+                for slot in &emitter.model_instances {
+                    for &(e, _) in &slot.meshes {
+                        worker.hide_children.push(e);
+                    }
+                }
+            }
+            emitter.gate_evaluated = false;
+            return;
+        }
         let (owner_hidden, vis_changed) = emitter
             .owner
             .map_or((false, false), |o| ctx.owners.hidden_with_changed(o));
@@ -849,6 +886,7 @@ fn step_emitter(
         size_scale,
         water_bound,
         texture,
+        texture_ready,
         recursion: _,
         light_node: _,
         children,
@@ -1138,7 +1176,34 @@ fn step_emitter(
             follow,
         );
         if def.geometry_model.is_none() {
-            particles.retain_mut(|p| integrate_particle(p, &env));
+            let simple_env = !env.has_follow && env.drag_f == 0.0 && env.kill_origin.is_none();
+            if def.sorted() || def.blend == benilla_formats::ParticleBlend::Add {
+                // Depth-sorted or commutative additive clouds do not depend on FIFO order;
+                // `swap_remove` avoids O(N) memmove shifts on every head expiration.
+                let mut i = 0;
+                while i < particles.len() {
+                    let alive = if simple_env {
+                        integrate_particle_simple(
+                            &mut particles[i],
+                            env.dt,
+                            env.grav_pos,
+                            env.grav_vel,
+                        )
+                    } else {
+                        integrate_particle(&mut particles[i], &env)
+                    };
+                    if alive {
+                        i += 1;
+                    } else {
+                        particles.swap_remove(i);
+                    }
+                }
+            } else if simple_env {
+                let (dt, gp, gv) = (env.dt, env.grav_pos, env.grav_vel);
+                particles.retain_mut(|p| integrate_particle_simple(p, dt, gp, gv));
+            } else {
+                particles.retain_mut(|p| integrate_particle(p, &env));
+            }
         } else {
             let mut write = 0usize;
             for read in 0..particles.len() {
@@ -1338,11 +1403,21 @@ fn step_emitter(
         pos: e_cam_pos,
     };
     // A geometry emitter draws instances ([`super::model`]), never quads.
-    let want_quads = def.geometry_model.is_none() && ctx.images.contains(&*texture);
-    let any_quads = (want_quads && !particles.is_empty())
-        || children
-            .iter()
-            .any(|c| !c.particles.is_empty() && ctx.images.contains(&c.texture));
+    if !*texture_ready && ctx.images.contains(&*texture) {
+        *texture_ready = true;
+    }
+    let want_quads = def.geometry_model.is_none() && *texture_ready;
+    let mut any_quads = want_quads && !particles.is_empty();
+    for c in children.iter_mut() {
+        if !c.particles.is_empty() {
+            if !c.texture_ready && ctx.images.contains(&c.texture) {
+                c.texture_ready = true;
+            }
+            if c.texture_ready {
+                any_quads = true;
+            }
+        }
+    }
     // One rung for every effect of a model, plus the water interleave: a cloud on the eye's
     // far side sorts under the water pass, classified once per model (`0x7084a0`).
     let far = if !any_quads || is_booth {
@@ -1445,6 +1520,7 @@ fn step_emitter(
             placement_affine,
             placement,
             &cam,
+            &mut worker.depth_scratch,
             &mut worker.verts,
         );
     }
@@ -1521,7 +1597,7 @@ fn step_emitter(
     }
     // Child pools: their own texture, blend and fog, the parent's anchor and rung.
     for child in children.iter() {
-        if child.particles.is_empty() || !ctx.images.contains(&child.texture) {
+        if child.particles.is_empty() || !child.texture_ready {
             continue;
         }
         let cstart = worker.verts.len() as u32;
@@ -1532,6 +1608,7 @@ fn step_emitter(
             placement_affine,
             placement,
             &cam,
+            &mut worker.depth_scratch,
             &mut worker.verts,
         );
         let cend = worker.verts.len() as u32;

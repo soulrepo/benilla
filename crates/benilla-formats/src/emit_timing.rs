@@ -53,6 +53,7 @@ impl EmitTiming {
 
     /// Whether the gate is on `elapsed` seconds into slot `seq`; `shared_now`, the world clock in
     /// seconds, drives a gseq-tagged gate.
+    #[inline]
     pub fn emitting(&self, seq: Option<usize>, elapsed: f32, shared_now: f64) -> bool {
         self.enabled
             .get(self.idx(seq))
@@ -62,6 +63,7 @@ impl EmitTiming {
 
     /// Particles per second `elapsed` seconds into slot `seq`, floored at 0 as a track tail can go
     /// negative; `shared_now` drives a gseq-tagged rate.
+    #[inline]
     pub fn rate(&self, seq: Option<usize>, elapsed: f32, shared_now: f64) -> f32 {
         self.rate
             .get(self.idx(seq))
@@ -210,6 +212,7 @@ impl EmitParams {
     }
 
     /// Every channel `elapsed` seconds into slot `seq`, resolved as [`EmitTiming`] resolves it.
+    #[inline]
     pub fn sample(&self, seq: Option<usize>, elapsed: f32, shared_now: f64) -> ParamsNow {
         let d = ParamsNow::default();
         let at = |i: usize, default: f32| -> f32 {

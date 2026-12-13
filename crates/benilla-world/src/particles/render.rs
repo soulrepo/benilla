@@ -88,6 +88,12 @@ pub struct EffectMeta {
     params_offsets: [u32; 6],
     /// The params buffer last written; a new one invalidates the bind-group cache.
     params_buffer: Option<BufferId>,
+    /// True when the last `params` buffer upload included clipped UI-tile rows. When false and
+    /// this frame also has zero clipped draws, the 6 canonical unclipped fog rows are already live
+    /// on the GPU and `build_params` skips rebuilding/uploading.
+    params_had_clips: bool,
+    /// Reusable per-frame clip row lookup map (only populated when clipped draws exist).
+    clip_rows: HashMap<(u32, [u32; 4]), u32>,
 }
 
 /// One per-draw uniform row: the fog policy and the target-pixel clip (`clip.z <= clip.x`: none).
@@ -108,6 +114,8 @@ impl Default for EffectMeta {
             params: DynamicUniformBuffer::default(),
             params_offsets: [0; 6],
             params_buffer: None,
+            params_had_clips: false,
+            clip_rows: HashMap::default(),
         }
     }
 }
@@ -119,11 +127,11 @@ impl EffectMeta {
     /// Write this frame's uniform rows and return the clipped rows' offsets by (fog slot, clip
     /// bits). Rows 0..6 are the fog policies in [`EffectFog::slot`] order: `fog.x` the colour
     /// policy (`0x70baf0`), `fog.y` rain's forced fog with `zw` its start and end.
-    fn build_params(
-        &mut self,
-        device: &RenderDevice,
-        queue: &RenderQueue,
-    ) -> HashMap<(u32, [u32; 4]), u32> {
+    fn build_params(&mut self, device: &RenderDevice, queue: &RenderQueue) -> bool {
+        let any_clips = self.draws.iter().any(|d| d.clip.is_some());
+        if !any_clips && !self.params_had_clips && self.params_buffer.is_some() {
+            return false;
+        }
         const NO_CLIP: Vec4 = Vec4::ZERO;
         let fog_rows = [
             Vec4::new(0.0, 0.0, 0.0, 0.0),
@@ -147,24 +155,27 @@ impl EffectMeta {
             });
         }
         self.params_offsets = offsets;
-        let mut clip_rows: HashMap<(u32, [u32; 4]), u32> = HashMap::default();
-        for i in 0..self.draws.len() {
-            let (Some(clip), slot) = (self.draws[i].clip, self.draws[i].fog.slot()) else {
-                continue;
-            };
-            let key = (slot, clip.to_array().map(f32::to_bits));
-            if clip_rows.contains_key(&key) || clip_rows.len() >= MAX_CLIP_ROWS {
-                continue;
+        self.clip_rows.clear();
+        if any_clips {
+            for i in 0..self.draws.len() {
+                let (Some(clip), slot) = (self.draws[i].clip, self.draws[i].fog.slot()) else {
+                    continue;
+                };
+                let key = (slot, clip.to_array().map(f32::to_bits));
+                if self.clip_rows.contains_key(&key) || self.clip_rows.len() >= MAX_CLIP_ROWS {
+                    continue;
+                }
+                let off = self.params.push(&EffectParams {
+                    fog: fog_rows[slot as usize],
+                    clip,
+                });
+                self.clip_rows.insert(key, off);
             }
-            let off = self.params.push(&EffectParams {
-                fog: fog_rows[slot as usize],
-                clip,
-            });
-            clip_rows.insert(key, off);
         }
         self.params.write_buffer(device, queue);
         self.params_buffer = self.params.buffer().map(|b| b.id());
-        clip_rows
+        self.params_had_clips = any_clips;
+        any_clips
     }
 }
 
@@ -370,7 +381,7 @@ fn extract_effects(
         }
     }
     meta.vertices.clear();
-    meta.vertices.extend(quads.verts.iter().copied());
+    meta.vertices.values_mut().extend_from_slice(&quads.verts);
     meta.draws.clear();
     meta.draws.extend(quads.draws.iter().map(|d| ExtractedDraw {
         cam: d.cam,
@@ -482,32 +493,51 @@ fn prepare_effects(
     mut meta: ResMut<EffectMeta>,
     mut phases: ResMut<ViewSortedRenderPhases<Transparent3d>>,
     views: Query<&ExtractedView>,
+    mut cams_scratch: Local<Vec<(MainEntity, [f32; 3], bool)>>,
+    mut walked_scratch: Local<Vec<bevy::render::view::RetainedViewEntity>>,
 ) {
     let meta = &mut *meta;
-    // Subtract the exact value `ViewUniform.world_position` is built from, so the shader's
-    // reconstruction matches bitwise; only the upload copy moves.
-    let mut cams: HashMap<MainEntity, Vec3> = HashMap::default();
-    for view in &views {
-        cams.insert(
-            view.retained_view_entity.main_entity,
-            view.world_from_view.translation(),
-        );
+    if meta.draws.is_empty() {
+        meta.indices.clear();
+        meta.merged.clear();
+        EFFECT_DRAW_STATS[0].store(0, std::sync::atomic::Ordering::Relaxed);
+        EFFECT_DRAW_STATS[1].store(0, std::sync::atomic::Ordering::Relaxed);
+        return;
     }
+    // Subtract the exact value `ViewUniform.world_position` is built from, so the shader's
+    // reconstruction matches bitwise; only the upload copy moves. Typically 1-3 active views, so a
+    // flat linear scan beats allocating a HashMap every frame.
+    cams_scratch.clear();
+    for view in &views {
+        let me = view.retained_view_entity.main_entity;
+        if !cams_scratch.iter().any(|(e, _, _)| *e == me) {
+            cams_scratch.push((me, view.world_from_view.translation().to_array(), false));
+        }
+    }
+    let mut est_indices = 0usize;
+    let verts = meta.vertices.values_mut();
     for draw in &meta.draws {
+        let draw_cam = MainEntity::from(draw.cam);
+        let mut cam_offset = None;
+        for (me, off, has_draws) in cams_scratch.iter_mut() {
+            if *me == draw_cam {
+                *has_draws = true;
+                cam_offset = Some(*off);
+                break;
+            }
+        }
+        est_indices += match draw.topology {
+            EffectTopology::Quads => (draw.range.len() / 4) * 6,
+            EffectTopology::Tris => draw.range.len(),
+        };
         // Coplanar draws stay absolute: `DECAL_WORLD_CLIP` keys on the same `raster_bias != 0`.
-        if draw.raster_bias != 0 {
+        if draw.raster_bias != 0 || draw.cam_relative {
             continue;
         }
-        // So does a draw its producer already wrote camera-relative.
-        if draw.cam_relative {
-            continue;
-        }
-        let Some(cam) = cams.get(&MainEntity::from(draw.cam)) else {
+        let Some(offset) = cam_offset else {
             continue;
         };
-        let offset = cam.to_array();
-        for v in &mut meta.vertices.values_mut()[draw.range.start as usize..draw.range.end as usize]
-        {
+        for v in &mut verts[draw.range.start as usize..draw.range.end as usize] {
             v.pos[0] -= offset[0];
             v.pos[1] -= offset[1];
             v.pos[2] -= offset[2];
@@ -523,18 +553,26 @@ fn prepare_effects(
     // range, then the frame's totals.
     let trace = effect_trace();
     let mut trace_lines: Vec<String> = Vec::new();
-    // Rebuilt every frame: the clip set is per-frame, and the runs key on the row offsets.
-    let clip_rows = meta.build_params(&device, &queue);
+    let _has_clips = meta.build_params(&device, &queue);
     meta.indices.clear();
+    meta.indices.values_mut().reserve(est_indices);
     meta.merged.clear();
     let mut n_items = 0u32;
-    let mut walked: Vec<bevy::render::view::RetainedViewEntity> = Vec::new();
+    walked_scratch.clear();
     for view in &views {
-        // Prepass/shadow views share a camera; only the first walk of a phase counts.
-        if walked.contains(&view.retained_view_entity) {
+        // Skip views that have zero extracted effect draws this frame.
+        let view_cam = view.retained_view_entity.main_entity;
+        if !cams_scratch
+            .iter()
+            .any(|(me, _, has_draws)| *me == view_cam && *has_draws)
+        {
             continue;
         }
-        walked.push(view.retained_view_entity);
+        // Prepass/shadow views share a camera; only the first walk of a phase counts.
+        if walked_scratch.contains(&view.retained_view_entity) {
+            continue;
+        }
+        walked_scratch.push(view.retained_view_entity);
         let Some(phase) = phases.get_mut(&view.retained_view_entity) else {
             continue;
         };
@@ -547,6 +585,7 @@ fn prepare_effects(
                 items[item_idx].batch_range = m..m + run_len;
             }
         };
+        let indices = meta.indices.values_mut();
         for i in 0..phase.items.len() {
             let item = &phase.items[i];
             if item.draw_function != effect_fn {
@@ -562,24 +601,20 @@ fn prepare_effects(
                 continue;
             };
             n_items += 1;
-            let index_start = meta.indices.len() as u32;
+            let index_start = indices.len() as u32;
             match draw.topology {
                 EffectTopology::Quads => {
                     let mut b = draw.range.start;
                     while b < draw.range.end {
-                        for k in [b, b + 1, b + 2, b, b + 2, b + 3] {
-                            meta.indices.push(k);
-                        }
+                        indices.extend_from_slice(&[b, b + 1, b + 2, b, b + 2, b + 3]);
                         b += 4;
                     }
                 }
                 EffectTopology::Tris => {
-                    for k in draw.range.clone() {
-                        meta.indices.push(k);
-                    }
+                    indices.extend(draw.range.clone());
                 }
             }
-            let index_end = meta.indices.len() as u32;
+            let index_end = indices.len() as u32;
             if let (true, Some(lane)) = (trace, decal_lane(draw.bias)) {
                 trace_lines.push(format!(
                     "  item {i}: {lane} anchor {:.1?}, dist {:.1}, verts {}, indices \
@@ -593,7 +628,8 @@ fn prepare_effects(
             let params_offset = match draw.clip {
                 None => meta.params_offsets[draw.fog.slot() as usize],
                 // A clipped draw past the row budget degrades to its unclipped row.
-                Some(clip) => *clip_rows
+                Some(clip) => *meta
+                    .clip_rows
                     .get(&(draw.fog.slot(), clip.to_array().map(f32::to_bits)))
                     .unwrap_or(&meta.params_offsets[draw.fog.slot() as usize]),
             };
