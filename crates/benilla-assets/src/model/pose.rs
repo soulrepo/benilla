@@ -79,7 +79,15 @@ impl<T: Animatable + Clone + PartialEq> PoseTrack<T> {
             let s = (t - times[0]) / (times[1] - times[0]);
             return Some(T::interpolate(a, b, s));
         }
-        let i = times.partition_point(|&pt| pt < t);
+        let i = if len <= 8 {
+            let mut idx = 1;
+            while idx < len && times[idx] < t {
+                idx += 1;
+            }
+            idx
+        } else {
+            times.partition_point(|&pt| pt < t)
+        };
         if i == 0 {
             return Some(self.values[0].clone());
         }

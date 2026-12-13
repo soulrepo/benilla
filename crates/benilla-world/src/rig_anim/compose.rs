@@ -296,6 +296,7 @@ pub fn finalize_rig_worlds(
         let eval_one = |rig: &mut RigPose, skin: Option<&RigSkin>, rider: bool| {
             rig.needs_finalize = false;
             rig.palette_n = 0;
+            rig.origin_only = false;
             let was_pose_dirty = rig.pose_dirty;
             rig.pose_dirty = false;
             let billboard_dirty =
@@ -322,28 +323,62 @@ pub fn finalize_rig_worlds(
             let origin = crate::rig_palette::rebase_origin(root_g.translation());
             let root_rel = crate::rig_palette::rebase_global(*root_g, origin);
             rig.palette_origin = origin;
+            let root_rel_aff = root_rel.affine();
             if skin.is_none() && !rig.needs_world_walk {
+                rig.last_root_rel = Some(root_rel_aff);
                 return;
             }
+            // Pure-translation fast path: when pose, billboard orientation, and rig-relative
+            // matrix3/translation (`root_rel_aff`) are all unchanged (e.g. a walking unit on a
+            // `lod_skip` frame or translating static-pose rig), every palette row is bit-identical
+            // and only the 16-byte rig origin needs updating.
+            if !was_pose_dirty
+                && !billboard_dirty
+                && !rig.needs_world_walk
+                && rig.last_root_rel == Some(root_rel_aff)
+            {
+                rig.origin_only = true;
+                return;
+            }
+            rig.last_root_rel = Some(root_rel_aff);
             if !rig.needs_world_walk {
                 let Some(skin) = skin else { return };
                 let Some(ibp) = ibps_ref.get(&skin.ibp) else {
                     return;
                 };
-                let root_aff = root_rel.affine();
                 let n = (rig.model.len().min(ibp.len()) as u32).min(skin.bones()) as usize;
                 let row_count = 3 * n;
                 rig.palette_scratch.resize(row_count, [0.0; 4]);
-                for ((dst, &model_m), ibp_m) in rig.palette_scratch[..row_count]
-                    .chunks_exact_mut(3)
-                    .zip(&rig.model[..n])
-                    .zip(&ibp[..n])
-                {
-                    let m = mul_ibp(root_aff * model_m, ibp_m);
-                    let (m3, t) = (m.matrix3, m.translation);
-                    dst[0] = [m3.x_axis.x, m3.y_axis.x, m3.z_axis.x, t.x];
-                    dst[1] = [m3.x_axis.y, m3.y_axis.y, m3.z_axis.y, t.y];
-                    dst[2] = [m3.x_axis.z, m3.y_axis.z, m3.z_axis.z, t.z];
+                let all_pure_t = ibp[..n]
+                    .iter()
+                    .all(|m| m.x_axis == Vec4::X && m.y_axis == Vec4::Y && m.z_axis == Vec4::Z);
+                let zero_root_t = root_rel_aff.translation == bevy::math::Vec3A::ZERO;
+                if all_pure_t && zero_root_t {
+                    let root_m3 = root_rel_aff.matrix3;
+                    for ((dst, &model_m), ibp_m) in rig.palette_scratch[..row_count]
+                        .chunks_exact_mut(3)
+                        .zip(&rig.model[..n])
+                        .zip(&ibp[..n])
+                    {
+                        let m3 = root_m3 * model_m.matrix3;
+                        let t = root_m3 * model_m.translation
+                            + m3 * bevy::math::Vec3A::from(ibp_m.w_axis.truncate());
+                        dst[0] = [m3.x_axis.x, m3.y_axis.x, m3.z_axis.x, t.x];
+                        dst[1] = [m3.x_axis.y, m3.y_axis.y, m3.z_axis.y, t.y];
+                        dst[2] = [m3.x_axis.z, m3.y_axis.z, m3.z_axis.z, t.z];
+                    }
+                } else {
+                    for ((dst, &model_m), ibp_m) in rig.palette_scratch[..row_count]
+                        .chunks_exact_mut(3)
+                        .zip(&rig.model[..n])
+                        .zip(&ibp[..n])
+                    {
+                        let m = mul_ibp(root_rel_aff * model_m, ibp_m);
+                        let (m3, t) = (m.matrix3, m.translation);
+                        dst[0] = [m3.x_axis.x, m3.y_axis.x, m3.z_axis.x, t.x];
+                        dst[1] = [m3.x_axis.y, m3.y_axis.y, m3.z_axis.y, t.y];
+                        dst[2] = [m3.x_axis.z, m3.y_axis.z, m3.z_axis.z, t.z];
+                    }
                 }
                 rig.palette_n = n as u32;
             } else {
@@ -365,23 +400,42 @@ pub fn finalize_rig_worlds(
                             .min(skin.bones()) as usize;
                         let row_count = 3 * n;
                         rig.palette_scratch.resize(row_count, [0.0; 4]);
-                        for ((dst, world_g), ibp_m) in rig.palette_scratch[..row_count]
-                            .chunks_exact_mut(3)
-                            .zip(&rig.worlds_scratch[..n])
-                            .zip(&ibp[..n])
-                        {
-                            let m = mul_ibp(world_g.affine(), ibp_m);
-                            let (m3, t) = (m.matrix3, m.translation);
-                            dst[0] = [m3.x_axis.x, m3.y_axis.x, m3.z_axis.x, t.x];
-                            dst[1] = [m3.x_axis.y, m3.y_axis.y, m3.z_axis.y, t.y];
-                            dst[2] = [m3.x_axis.z, m3.y_axis.z, m3.z_axis.z, t.z];
+                        let all_pure_t = ibp[..n].iter().all(|m| {
+                            m.x_axis == Vec4::X && m.y_axis == Vec4::Y && m.z_axis == Vec4::Z
+                        });
+                        if all_pure_t {
+                            for ((dst, world_g), ibp_m) in rig.palette_scratch[..row_count]
+                                .chunks_exact_mut(3)
+                                .zip(&rig.worlds_scratch[..n])
+                                .zip(&ibp[..n])
+                            {
+                                let m = world_g.affine();
+                                let m3 = m.matrix3;
+                                let t = m.translation
+                                    + m3 * bevy::math::Vec3A::from(ibp_m.w_axis.truncate());
+                                dst[0] = [m3.x_axis.x, m3.y_axis.x, m3.z_axis.x, t.x];
+                                dst[1] = [m3.x_axis.y, m3.y_axis.y, m3.z_axis.y, t.y];
+                                dst[2] = [m3.x_axis.z, m3.y_axis.z, m3.z_axis.z, t.z];
+                            }
+                        } else {
+                            for ((dst, world_g), ibp_m) in rig.palette_scratch[..row_count]
+                                .chunks_exact_mut(3)
+                                .zip(&rig.worlds_scratch[..n])
+                                .zip(&ibp[..n])
+                            {
+                                let m = mul_ibp(world_g.affine(), ibp_m);
+                                let (m3, t) = (m.matrix3, m.translation);
+                                dst[0] = [m3.x_axis.x, m3.y_axis.x, m3.z_axis.x, t.x];
+                                dst[1] = [m3.x_axis.y, m3.y_axis.y, m3.z_axis.y, t.y];
+                                dst[2] = [m3.x_axis.z, m3.y_axis.z, m3.z_axis.z, t.z];
+                            }
                         }
                         rig.palette_n = n as u32;
                     }
                 }
             }
         };
-        if refresh.len() <= 8 {
+        if refresh.len() <= 2 {
             for &holder in refresh.iter() {
                 if let Ok((_, mut rig, skin, rider)) = rigs.get_mut(holder) {
                     if rig.needs_finalize {
@@ -391,7 +445,7 @@ pub fn finalize_rig_worlds(
             }
         } else {
             rigs.par_iter_mut()
-                .batching_strategy(bevy::ecs::batching::BatchingStrategy::fixed(16))
+                .batching_strategy(bevy::ecs::batching::BatchingStrategy::fixed(4))
                 .for_each(|(_, rig, skin, rider)| {
                     if !rig.needs_finalize {
                         return;
@@ -401,12 +455,14 @@ pub fn finalize_rig_worlds(
         }
     }
 
-    // Serial copy of precomputed rows into `RigPalettes`.
+    // Serial copy of precomputed rows (or origin-only update) into `RigPalettes`.
     for &holder in refresh.iter() {
         let Ok((_, rig, Some(skin), false)) = rigs.get(holder) else {
             continue;
         };
-        if rig.palette_n > 0 {
+        if rig.origin_only {
+            palettes.set_origin(skin.slot, rig.palette_origin);
+        } else if rig.palette_n > 0 {
             palettes.write_rig_rows(
                 skin,
                 &rig.palette_scratch,
