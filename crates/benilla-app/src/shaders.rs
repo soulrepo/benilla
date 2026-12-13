@@ -126,8 +126,14 @@ mod tests {
         let storage =
             bevy::render::settings::WgpuLimits::default().max_storage_buffers_per_shader_stage;
         for layout in [
-            ["VERTEX_POSITIONS", "VERTEX_UVS", "VERTEX_COLORS"],
-            ["VERTEX_POSITIONS", "VERTEX_NORMALS", "VERTEX_UVS"],
+            vec!["VERTEX_POSITIONS", "VERTEX_UVS", "VERTEX_COLORS"],
+            vec![
+                "VERTEX_POSITIONS",
+                "VERTEX_UVS",
+                "VERTEX_COLORS",
+                "VERTEX_UI_PACKED",
+            ],
+            vec!["VERTEX_POSITIONS", "VERTEX_NORMALS", "VERTEX_UVS"],
         ] {
             let mut defs: Vec<ShaderDefVal> = layout.iter().map(|&d| d.into()).collect();
             defs.push(ShaderDefVal::UInt("MATERIAL_BIND_GROUP".into(), 2));

@@ -20,11 +20,11 @@ use bevy::camera::visibility::RenderLayers;
 use bevy::camera::CameraOutputMode;
 use bevy::image::Image;
 use bevy::math::Rect;
-use bevy::mesh::{Indices, Mesh, MeshTag, PrimitiveTopology};
+use bevy::mesh::{Indices, Mesh, MeshTag, MeshVertexAttribute, PrimitiveTopology};
 use bevy::prelude::*;
 use bevy::render::render_resource::{
     AsBindGroup, BlendComponent, BlendFactor, BlendOperation, BlendState, Extent3d,
-    TextureDimension, TextureFormat,
+    TextureDimension, TextureFormat, VertexFormat,
 };
 use bevy::shader::ShaderRef;
 use bevy::sprite_render::{Material2d, Material2dKey, Material2dPlugin};
@@ -302,6 +302,88 @@ pub(crate) fn tile_quad_mesh() -> Mesh {
     Rectangle::new(1.0, 1.0).into()
 }
 
+/// Per-vertex `(u_min, v_min, u_max, v_max)` UV clamp window on batched UI meshes (`min > max`
+/// disables an axis).
+const ATTRIBUTE_UI_UV_CLAMP: MeshVertexAttribute =
+    MeshVertexAttribute::new("Ui_UvClamp", 988_201, VertexFormat::Float32x4);
+
+/// Per-vertex packed quad flags on batched UI meshes:
+/// - bits `0..3`: `blend` (`BlendMode as u32`, 0..=4)
+/// - bit `3`: `desaturated`
+/// - bit `4`: `circular`
+/// - bit `5`: `premultiplied`
+/// - bit `6`: `gamma_texel`
+/// - bit `7`: `solid` (`texture.is_none()` — bypasses `quad_texture`, evaluates as opaque white)
+/// - bit `8`: `has_alpha_test`
+/// - bits `16..32`: 16-bit normalized `alpha_ref`
+const ATTRIBUTE_UI_QUAD_FLAGS: MeshVertexAttribute =
+    MeshVertexAttribute::new("Ui_QuadFlags", 988_202, VertexFormat::Uint32);
+
+const FLAG_DESATURATED: u32 = 1 << 3;
+const FLAG_CIRCULAR: u32 = 1 << 4;
+const FLAG_PREMULTIPLIED: u32 = 1 << 5;
+const FLAG_GAMMA_TEXEL: u32 = 1 << 6;
+const FLAG_SOLID: u32 = 1 << 7;
+const FLAG_ALPHA_TEST: u32 = 1 << 8;
+
+/// Pack a [`UiQuad`]'s per-quad shader flags into [`ATTRIBUTE_UI_QUAD_FLAGS`].
+fn pack_quad_flags(q: &UiQuad) -> u32 {
+    let mut flags = (q.blend as u32) & 0x7;
+    if q.desaturated {
+        flags |= FLAG_DESATURATED;
+    }
+    if q.circular {
+        flags |= FLAG_CIRCULAR;
+    }
+    if q.premultiplied {
+        flags |= FLAG_PREMULTIPLIED;
+    }
+    if q.gamma_texel {
+        flags |= FLAG_GAMMA_TEXEL;
+    }
+    if q.texture.is_none() {
+        flags |= FLAG_SOLID;
+    }
+    if let Some(alpha_ref) = q.alpha_test.filter(|&v| v > 0.0) {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let q16 = (alpha_ref.clamp(0.0, 1.0) * 65535.0 + 0.5) as u32;
+        flags |= FLAG_ALPHA_TEST | (q16 << 16);
+    }
+    flags
+}
+
+/// Conservative 16×16 screen-grid occupancy bitmask (`[u64; 4]`, 4 rows of 16 bits per word) used to
+/// merge non-overlapping UI quads across interleaved textures without breaking painter's order.
+fn tile_mask_for_rect(bbox: Rect, inv_cell_x: f32, inv_cell_y: f32) -> [u64; 4] {
+    #[allow(clippy::cast_possible_truncation)]
+    let x0 = ((bbox.min.x * inv_cell_x).floor() as i32).clamp(0, 15) as u32;
+    #[allow(clippy::cast_possible_truncation)]
+    let x1 = ((bbox.max.x * inv_cell_x).floor() as i32).clamp(x0 as i32, 15) as u32;
+    #[allow(clippy::cast_possible_truncation)]
+    let y0 = ((bbox.min.y * inv_cell_y).floor() as i32).clamp(0, 15) as u32;
+    #[allow(clippy::cast_possible_truncation)]
+    let y1 = ((bbox.max.y * inv_cell_y).floor() as i32).clamp(y0 as i32, 15) as u32;
+    let row_bits = ((1u64 << (x1 - x0 + 1)) - 1) << x0;
+    let mut mask = [0u64; 4];
+    for y in y0..=y1 {
+        mask[(y >> 2) as usize] |= row_bits << ((y & 3) * 16);
+    }
+    mask
+}
+
+#[inline]
+fn tiles_overlap(a: [u64; 4], b: [u64; 4]) -> bool {
+    ((a[0] & b[0]) | (a[1] & b[1]) | (a[2] & b[2]) | (a[3] & b[3])) != 0
+}
+
+#[inline]
+fn tiles_union(a: &mut [u64; 4], b: [u64; 4]) {
+    a[0] |= b[0];
+    a[1] |= b[1];
+    a[2] |= b[2];
+    a[3] |= b[3];
+}
+
 impl Material2d for UiQuadMaterial {
     /// Our own vertex stage, which unpacks the run's tint from the instance tag ([`tint_tag`]).
     fn vertex_shader() -> ShaderRef {
@@ -319,9 +401,30 @@ impl Material2d for UiQuadMaterial {
 
     fn specialize(
         descriptor: &mut bevy::render::render_resource::RenderPipelineDescriptor,
-        _layout: &bevy::mesh::MeshVertexBufferLayoutRef,
+        layout: &bevy::mesh::MeshVertexBufferLayoutRef,
         key: Material2dKey<Self>,
     ) -> Result<(), bevy::render::render_resource::SpecializedMeshPipelineError> {
+        if layout.0.contains(ATTRIBUTE_UI_UV_CLAMP) && layout.0.contains(ATTRIBUTE_UI_QUAD_FLAGS) {
+            descriptor.vertex.shader_defs.push("VERTEX_UI_PACKED".into());
+            if let Some(fragment) = descriptor.fragment.as_mut() {
+                fragment.shader_defs.push("VERTEX_UI_PACKED".into());
+            }
+            let mut attrs = Vec::with_capacity(7);
+            for (attr, loc) in [
+                (Mesh::ATTRIBUTE_POSITION, 0),
+                (Mesh::ATTRIBUTE_NORMAL, 1),
+                (Mesh::ATTRIBUTE_UV_0, 2),
+                (Mesh::ATTRIBUTE_TANGENT, 3),
+                (Mesh::ATTRIBUTE_COLOR, 4),
+            ] {
+                if layout.0.contains(attr) {
+                    attrs.push(attr.at_shader_location(loc));
+                }
+            }
+            attrs.push(ATTRIBUTE_UI_UV_CLAMP.at_shader_location(5));
+            attrs.push(ATTRIBUTE_UI_QUAD_FLAGS.at_shader_location(6));
+            descriptor.vertex.buffers = vec![layout.0.get_layout(&attrs)?];
+        }
         if let Some(fragment) = descriptor.fragment.as_mut() {
             if let Some(target) = fragment.targets.first_mut().and_then(|t| t.as_mut()) {
                 let component = |src_factor, dst_factor| BlendComponent {
@@ -532,40 +635,43 @@ enum RunColors {
     Mixed,
 }
 
-/// One run: contiguous quads, in `z_key` order, sharing a texture and every material flag.
+/// One run: quads sharing a bound texture (or solid-only until adopting one), hardware blend
+/// pipeline (`MOD` vs premultiplied), and optional screen mask. Per-quad blend mode (0..=3),
+/// UV clamp, desaturation, circular, premultiplied, gamma, solid, and alpha-test flags travel in
+/// vertex attributes (`ATTRIBUTE_UI_UV_CLAMP`, `ATTRIBUTE_UI_QUAD_FLAGS`).
 struct Run {
     texture: Handle<Image>,
-    blend: BlendMode,
-    circular: bool,
-    desaturated: bool,
-    premultiplied: bool,
-    gamma_texel: bool,
-    alpha_test: Option<f32>,
+    /// True while every quad pushed so far had `texture.is_none()` (solid); a later textured quad
+    /// with matching `(modulate, mask)` adopts its texture into this run without breaking it.
+    texture_is_solid: bool,
+    /// `true` iff `BlendMode::Mod` (separate hardware blend pipeline).
+    modulate: bool,
     mask: Option<UiQuadMask>,
-    uv_clamp: Option<[f32; 4]>,
+    /// Conservative 16×16 screen-grid occupancy of all quads currently in this run.
+    tile_mask: [u64; 4],
     positions: Vec<[f32; 3]>,
     uvs: Vec<[f32; 2]>,
     colors: Vec<[f32; 4]>,
+    uv_clamps: Vec<[f32; 4]>,
+    quad_flags: Vec<u32>,
     color_mode: RunColors,
     indices: Vec<u32>,
 }
 
 impl Run {
-    /// A fresh run with `q`'s material flags under the resolved `texture` (its own, or the white).
-    fn new(texture: Handle<Image>, q: &UiQuad) -> Self {
+    /// A fresh run with `q`'s pipeline/mask state under the resolved `texture` (its own, or white).
+    fn new(texture: Handle<Image>, q: &UiQuad, tile_mask: [u64; 4]) -> Self {
         Self {
             texture,
-            blend: q.blend,
-            circular: q.circular,
-            desaturated: q.desaturated,
-            premultiplied: q.premultiplied,
-            gamma_texel: q.gamma_texel,
-            alpha_test: q.alpha_test,
+            texture_is_solid: q.texture.is_none(),
+            modulate: q.blend == BlendMode::Mod,
             mask: q.mask.clone(),
-            uv_clamp: q.uv_clamp,
+            tile_mask,
             positions: Vec::new(),
             uvs: Vec::new(),
             colors: Vec::new(),
+            uv_clamps: Vec::new(),
+            quad_flags: Vec::new(),
             color_mode: RunColors::Empty,
             indices: Vec::new(),
         }
@@ -573,23 +679,27 @@ impl Run {
 
     /// Re-initialize a pooled run for `q` without releasing its vertex/index buffer allocations
     /// and without re-cloning unchanged texture or mask handles.
-    fn reset_for(&mut self, q: &UiQuad, white: &Handle<Image>, tex_id: AssetId<Image>) {
+    fn reset_for(
+        &mut self,
+        q: &UiQuad,
+        white: &Handle<Image>,
+        tex_id: AssetId<Image>,
+        tile_mask: [u64; 4],
+    ) {
         if self.texture.id() != tex_id {
             self.texture = q.texture.clone().unwrap_or_else(|| white.clone());
         }
-        self.blend = q.blend;
-        self.circular = q.circular;
-        self.desaturated = q.desaturated;
-        self.premultiplied = q.premultiplied;
-        self.gamma_texel = q.gamma_texel;
-        self.alpha_test = q.alpha_test;
+        self.texture_is_solid = q.texture.is_none();
+        self.modulate = q.blend == BlendMode::Mod;
         if self.mask != q.mask {
             self.mask = q.mask.clone();
         }
-        self.uv_clamp = q.uv_clamp;
+        self.tile_mask = tile_mask;
         self.positions.clear();
         self.uvs.clear();
         self.colors.clear();
+        self.uv_clamps.clear();
+        self.quad_flags.clear();
         self.color_mode = RunColors::Empty;
         self.indices.clear();
     }
@@ -597,12 +707,15 @@ impl Run {
     /// Append one clipped quad as two triangles in the TL, TR, BR, BL winding; append order is
     /// paint order within the run. `rotation` spins the corners clockwise about the rect centre,
     /// UVs riding along; `to_world` maps y-down screen px into the camera's y-up, centred space.
+    #[allow(clippy::too_many_arguments)]
     fn push_quad(
         &mut self,
         rect: Rect,
         uv: UvRect,
         colors: [[f32; 4]; 4],
         rotation: f32,
+        uv_clamp: [f32; 4],
+        flags: u32,
         to_world: impl Fn(Vec2) -> Vec2,
     ) {
         let [tl, tr, br, bl] = uv.corners;
@@ -621,14 +734,17 @@ impl Run {
                 *p = center + Vec2::new(d.x * cos - d.y * sin, d.x * sin + d.y * cos);
             }
         }
-        self.push_corners(corners, colors, to_world);
+        self.push_corners(corners, colors, uv_clamp, flags, to_world);
     }
 
-    /// Append four screen corners with their UVs and colours as the fan `(0,1,2)(0,2,3)`.
+    /// Append four screen corners with their UVs, colours, and packed per-quad attributes as the
+    /// fan `(0,1,2)(0,2,3)`.
     fn push_corners(
         &mut self,
         corners: [(Vec2, Vec2); 4],
         colors: [[f32; 4]; 4],
+        uv_clamp: [f32; 4],
+        flags: u32,
         to_world: impl Fn(Vec2) -> Vec2,
     ) {
         let base = self.positions.len() as u32;
@@ -637,6 +753,8 @@ impl Run {
             self.positions.push([w.x, w.y, 0.0]);
             self.uvs.push([t.x, t.y]);
         }
+        self.uv_clamps.extend_from_slice(&[uv_clamp; 4]);
+        self.quad_flags.extend_from_slice(&[flags; 4]);
         let quad_uniform =
             colors[0] == colors[1] && colors[0] == colors[2] && colors[0] == colors[3];
         match self.color_mode {
@@ -782,19 +900,11 @@ impl BatchPool {
                     mask_id
                 );
             }
-            let alpha_ref = run.alpha_test.unwrap_or(0.0);
-            let uv_clamp = run.uv_clamp.map_or(UV_CLAMP_OFF, Vec4::from_array);
             let key: MatKey = (
                 run.texture.id(),
-                run.blend,
-                run.circular,
-                run.desaturated,
-                run.premultiplied,
-                run.gamma_texel,
-                alpha_ref.to_bits(),
+                run.modulate,
                 mask_id,
                 mask_rect.to_array().map(f32::to_bits),
-                uv_clamp.to_array().map(f32::to_bits),
                 mask_rgb,
             );
             // The per-slot skip gate: a rebuild covers the whole stream, but a slot whose run
@@ -815,17 +925,21 @@ impl BatchPool {
                 handle.id()
             } else {
                 let handle = materials.add(UiQuadMaterial {
-                    blend: run.blend as u32,
+                    blend: if run.modulate {
+                        BlendMode::Mod as u32
+                    } else {
+                        BlendMode::Blend as u32
+                    },
                     texture: Some(run.texture.clone()),
-                    circular: u32::from(run.circular),
-                    desaturate: u32::from(run.desaturated),
-                    premultiplied: u32::from(run.premultiplied),
-                    alpha_ref,
-                    gamma_texel: u32::from(run.gamma_texel),
+                    circular: 0,
+                    desaturate: 0,
+                    premultiplied: 0,
+                    alpha_ref: 0.0,
+                    gamma_texel: 0,
                     mask_rect,
                     mask: run.mask.as_ref().map(|m| m.texture.clone()),
                     mask_rgb: u32::from(mask_rgb),
-                    uv_clamp,
+                    uv_clamp: UV_CLAMP_OFF,
                 });
                 let id = handle.id();
                 pool_materials.insert(key, handle);
@@ -900,6 +1014,8 @@ impl BatchPool {
             mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, run.positions.clone());
             mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, run.uvs.clone());
             mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, run.colors.clone());
+            mesh.insert_attribute(ATTRIBUTE_UI_UV_CLAMP, run.uv_clamps.clone());
+            mesh.insert_attribute(ATTRIBUTE_UI_QUAD_FLAGS, run.quad_flags.clone());
             mesh.insert_indices(Indices::U32(run.indices.clone()));
             if self.stored.len() > used {
                 self.stored[used].copy_from_run(run, is_one_colour);
@@ -912,6 +1028,8 @@ impl BatchPool {
                     } else {
                         run.colors.clone()
                     },
+                    uv_clamps: run.uv_clamps.clone(),
+                    quad_flags: run.quad_flags.clone(),
                     one_colour: is_one_colour,
                 });
             }
@@ -1032,6 +1150,8 @@ struct StoredRun {
     positions: Vec<[f32; 3]>,
     uvs: Vec<[f32; 2]>,
     colors: Vec<[f32; 4]>,
+    uv_clamps: Vec<[f32; 4]>,
+    quad_flags: Vec<u32>,
     /// True when the stored mesh holds uniform `[1.0; 4]` vertex colours (the tint lives on
     /// `MeshTag`), letting steady one-colour runs skip colour-buffer fill and slice comparison.
     one_colour: bool,
@@ -1046,6 +1166,10 @@ impl StoredRun {
             "len"
         } else if self.uvs != run.uvs {
             "uvs"
+        } else if self.uv_clamps != run.uv_clamps {
+            "uv_clamps"
+        } else if self.quad_flags != run.quad_flags {
+            "quad_flags"
         } else if self.one_colour != run_one_colour
             || (!run_one_colour && self.colors != run.colors)
         {
@@ -1059,7 +1183,9 @@ impl StoredRun {
         if self.positions.len() != run.positions.len()
             || self.positions.is_empty()
             || self.one_colour != run_one_colour
+            || self.quad_flags != run.quad_flags
             || self.uvs != run.uvs
+            || self.uv_clamps != run.uv_clamps
             || (!run_one_colour && self.colors != run.colors)
         {
             return None;
@@ -1081,6 +1207,8 @@ impl StoredRun {
     fn copy_from_run(&mut self, run: &Run, one_colour: bool) {
         self.positions.clone_from(&run.positions);
         self.uvs.clone_from(&run.uvs);
+        self.uv_clamps.clone_from(&run.uv_clamps);
+        self.quad_flags.clone_from(&run.quad_flags);
         self.one_colour = one_colour;
         if one_colour {
             self.colors.clear();
@@ -1090,23 +1218,19 @@ impl StoredRun {
     }
 }
 
-/// A material's full identity, floats by their bits so byte-equal materials share one entry.
+/// A material's full identity: bound texture, `MOD` pipeline axis, and optional screen mask
+/// (floats by their bits so byte-equal materials share one entry).
 type MatKey = (
     AssetId<Image>,
-    BlendMode,
     bool,
-    bool,
-    bool,
-    bool,
-    u32,
     Option<AssetId<Image>>,
-    [u32; 4],
     [u32; 4],
     bool,
 );
 
 /// The [`UiQuadMaterial::uv_clamp`] that clamps neither axis: `min > max` turns an axis off.
 const UV_CLAMP_OFF: Vec4 = Vec4::new(1.0, 1.0, 0.0, 0.0);
+const UV_CLAMP_OFF_ARR: [f32; 4] = [1.0, 1.0, 0.0, 0.0];
 
 /// Despawn every pooled batch entity; mesh handles and the material cache stay, free to keep.
 fn retire_batches(pools: &mut BatchPools, commands: &mut Commands) {
@@ -1178,7 +1302,9 @@ fn rebuild_ui_mesh(
         }
     }
     if !retired.is_empty() {
-        pools.materials.retain(|key, _| !retired.contains(&key.0));
+        pools
+            .materials
+            .retain(|key, _| !retired.contains(&key.0) && !key.2.is_some_and(|m| retired.contains(&m)));
     }
     // A modified image is re-prepared into a new GPU texture, and a prepared material's bind group
     // keeps sampling the old one: mark each material over it modified, so it is re-prepared too.
@@ -1189,7 +1315,7 @@ fn rebuild_ui_mesh(
             .materials
             .iter()
             .filter(|(key, _)| {
-                replaced.contains(&key.0) || key.7.is_some_and(|m| replaced.contains(&m))
+                replaced.contains(&key.0) || key.2.is_some_and(|m| replaced.contains(&m))
             })
             .map(|(_, handle)| handle.id())
             .collect();
@@ -1278,6 +1404,8 @@ fn rebuild_ui_mesh(
         stretch.to_bits(),
     ];
     let (half_w, half_h) = (window.width() * 0.5, window.height() * 0.5);
+    let inv_cell_x = 16.0 * stretch / window.width().max(1.0);
+    let inv_cell_y = 16.0 / window.height().max(1.0);
     let to_world = move |p: Vec2| Vec2::new(p.x * stretch - half_w, half_h - p.y);
     let white_id = white.0.id();
     let one_tex = one_texture_probe();
@@ -1310,49 +1438,88 @@ fn rebuild_ui_mesh(
         }
     }
 
-    // Helper to append one clipped quad into a run buffer (breaking runs on material state change
-    // or when `force_new_run` is true). Returns `true` when the quad was not clipped away.
+    // Helper to append one clipped quad into a run buffer. Per-quad shader flags and UV clamp live
+    // on vertices, solid quads merge into any compatible open run (and solid-only runs adopt the
+    // first textured quad), and non-overlapping quads can merge into an earlier compatible run up
+    // to `barrier_run` (last 32 runs) without violating painter's order.
+    // Returns `Some(run_idx)` when the quad was not clipped away.
     let push_into_runs = |run_scratch: &mut Vec<Run>,
                           run_len: &mut usize,
+                          barrier_run: &mut usize,
                           q: &UiQuad,
                           force_new_run: bool|
-     -> bool {
+     -> Option<usize> {
         let plain = if q.corners.is_none() {
             match q.clip {
                 Some(clip) => match clip_quad(q.rect, q.uv, q.vertex_colors(), clip) {
                     Some(clipped) => Some(clipped),
-                    None => return false,
+                    None => return None,
                 },
                 None => Some((q.rect, q.uv, q.vertex_colors())),
             }
         } else {
             None
         };
+        let bbox = match (q.corners, &plain) {
+            (Some(c), _) => {
+                let min_x = c[0].x.min(c[1].x).min(c[2].x).min(c[3].x);
+                let min_y = c[0].y.min(c[1].y).min(c[2].y).min(c[3].y);
+                let max_x = c[0].x.max(c[1].x).max(c[2].x).max(c[3].x);
+                let max_y = c[0].y.max(c[1].y).max(c[2].y).max(c[3].y);
+                Rect::new(min_x, min_y, max_x, max_y)
+            }
+            (None, Some((rect, _, _))) if q.rotation == 0.0 => *rect,
+            (None, Some((rect, _, _))) => {
+                let center = (rect.min + rect.max) * 0.5;
+                let half_diag = ((rect.max - rect.min) * 0.5).length();
+                Rect::from_center_half_size(center, Vec2::splat(half_diag))
+            }
+            (None, None) => unreachable!("plain is Some when corners is None"),
+        };
+        let q_tiles = tile_mask_for_rect(bbox, inv_cell_x, inv_cell_y);
+        if force_new_run {
+            *barrier_run = *run_len;
+        }
+        let q_solid = q.texture.is_none();
         let tex_id = q.texture.as_ref().map_or(white_id, Handle::id);
-        let same_run = !force_new_run
-            && *run_len > 0
-            && {
-                let r = &run_scratch[*run_len - 1];
-                (r.texture.id() == tex_id || one_tex)
-                    && r.blend == q.blend
-                    && r.circular == q.circular
-                    && r.desaturated == q.desaturated
-                    && r.premultiplied == q.premultiplied
-                    && r.gamma_texel == q.gamma_texel
-                    && r.alpha_test == q.alpha_test
-                    && r.mask == q.mask
-                    && r.uv_clamp == q.uv_clamp
-            };
-        if !same_run {
-            if *run_len < run_scratch.len() {
-                run_scratch[*run_len].reset_for(q, &white.0, tex_id);
+        let q_modulate = q.blend == BlendMode::Mod;
+        let search_lo = (*barrier_run).max(run_len.saturating_sub(32));
+        let mut chosen: Option<usize> = None;
+        for k in (search_lo..*run_len).rev() {
+            let r = &run_scratch[k];
+            let compatible = r.modulate == q_modulate
+                && r.mask == q.mask
+                && (one_tex || q_solid || r.texture_is_solid || r.texture.id() == tex_id);
+            if compatible {
+                chosen = Some(k);
+                break;
+            }
+            if tiles_overlap(q_tiles, r.tile_mask) {
+                break;
+            }
+        }
+        let run_idx = if let Some(k) = chosen {
+            let r = &mut run_scratch[k];
+            if !q_solid && r.texture_is_solid && !one_tex {
+                r.texture = q.texture.clone().unwrap();
+                r.texture_is_solid = false;
+            }
+            tiles_union(&mut r.tile_mask, q_tiles);
+            k
+        } else {
+            let k = *run_len;
+            if k < run_scratch.len() {
+                run_scratch[k].reset_for(q, &white.0, tex_id, q_tiles);
             } else {
                 let texture = q.texture.clone().unwrap_or_else(|| white.0.clone());
-                run_scratch.push(Run::new(texture, q));
+                run_scratch.push(Run::new(texture, q, q_tiles));
             }
             *run_len += 1;
-        }
-        let run = &mut run_scratch[*run_len - 1];
+            k
+        };
+        let run = &mut run_scratch[run_idx];
+        let uv_clamp = q.uv_clamp.unwrap_or(UV_CLAMP_OFF_ARR);
+        let flags = pack_quad_flags(q);
         match (q.corners, plain) {
             (Some(c), _) => {
                 let [tl, tr, br, bl] = q.uv.corners;
@@ -1364,15 +1531,17 @@ fn rebuild_ui_mesh(
                         (c[3], Vec2::from(bl)),
                     ],
                     q.vertex_colors(),
+                    uv_clamp,
+                    flags,
                     to_world,
                 );
             }
             (None, Some((rect, uv, colors))) => {
-                run.push_quad(rect, uv, colors, q.rotation, to_world);
+                run.push_quad(rect, uv, colors, q.rotation, uv_clamp, flags, to_world);
             }
             (None, None) => unreachable!("plain is Some when corners is None"),
         }
-        true
+        Some(run_idx)
     };
 
     // Split-pool fast path: when `q.quads` is sorted, base and overlay lanes commit into disjoint
@@ -1398,6 +1567,7 @@ fn rebuild_ui_mesh(
         let mut base_run_len = pools.base_z_ranges.len();
         if need_base {
             base_run_len = 0;
+            let mut base_barrier = 0usize;
             pools.base_z_ranges.clear();
             let mut oi = 0usize;
             let o_len = pools.overlay_order.len();
@@ -1415,9 +1585,10 @@ fn rebuild_ui_mesh(
                     }
                 }
                 let before = base_run_len;
-                if push_into_runs(
+                if let Some(chosen) = push_into_runs(
                     &mut pools.base.run_scratch,
                     &mut base_run_len,
+                    &mut base_barrier,
                     quad,
                     force_new,
                 ) {
@@ -1428,8 +1599,10 @@ fn rebuild_ui_mesh(
                     }
                     if base_run_len > before {
                         pools.base_z_ranges.push((quad.z_key, quad.z_key));
-                    } else if let Some(range) = pools.base_z_ranges.last_mut() {
-                        range.1 = quad.z_key;
+                    } else {
+                        for range in &mut pools.base_z_ranges[chosen..base_run_len] {
+                            range.1 = range.1.max(quad.z_key);
+                        }
                     }
                 }
             }
@@ -1445,6 +1618,7 @@ fn rebuild_ui_mesh(
             "base runs must not be straddled by any overlay after overlay-boundary splitting"
         );
         let mut overlay_run_len = 0usize;
+        let mut overlay_barrier = 0usize;
         pools.overlay_run_slots.clear();
         let mut prev_slot = usize::MAX;
         for &idx in &pools.overlay_order {
@@ -1457,13 +1631,15 @@ fn rebuild_ui_mesh(
             if push_into_runs(
                 &mut pools.overlay.run_scratch,
                 &mut overlay_run_len,
+                &mut overlay_barrier,
                 quad,
                 force_new,
-            ) {
-                if overlay_run_len > before {
-                    pools.overlay_run_slots.push(slot);
-                    prev_slot = slot;
-                }
+            )
+            .is_some()
+                && overlay_run_len > before
+            {
+                pools.overlay_run_slots.push(slot);
+                prev_slot = slot;
             }
         }
         let us_split = lap();
@@ -1627,12 +1803,19 @@ fn rebuild_ui_mesh(
         }
     }
 
-    // Split into contiguous runs, clipping each quad on the way in; a quad clipped to nothing is
-    // never pushed and does not break a run.
+    // Split into runs, clipping each quad on the way in; a quad clipped to nothing is never pushed
+    // and does not break a run.
     let mut run_len = 0usize;
+    let mut barrier_run = 0usize;
     if base_sorted && q.overlays.is_empty() {
         for quad in &q.quads {
-            push_into_runs(&mut pools.base.run_scratch, &mut run_len, quad, false);
+            push_into_runs(
+                &mut pools.base.run_scratch,
+                &mut run_len,
+                &mut barrier_run,
+                quad,
+                false,
+            );
         }
     } else if base_sorted {
         let (mut bi, mut oi) = (0usize, 0usize);
@@ -1640,20 +1823,39 @@ fn rebuild_ui_mesh(
             let bq = &q.quads[bi];
             let oq = &q.overlays[pools.overlay_order[oi]];
             if bq.z_key <= oq.z_key {
-                push_into_runs(&mut pools.base.run_scratch, &mut run_len, bq, false);
+                push_into_runs(
+                    &mut pools.base.run_scratch,
+                    &mut run_len,
+                    &mut barrier_run,
+                    bq,
+                    false,
+                );
                 bi += 1;
             } else {
-                push_into_runs(&mut pools.base.run_scratch, &mut run_len, oq, false);
+                push_into_runs(
+                    &mut pools.base.run_scratch,
+                    &mut run_len,
+                    &mut barrier_run,
+                    oq,
+                    false,
+                );
                 oi += 1;
             }
         }
         for quad in &q.quads[bi..] {
-            push_into_runs(&mut pools.base.run_scratch, &mut run_len, quad, false);
+            push_into_runs(
+                &mut pools.base.run_scratch,
+                &mut run_len,
+                &mut barrier_run,
+                quad,
+                false,
+            );
         }
         for &idx in &pools.overlay_order[oi..] {
             push_into_runs(
                 &mut pools.base.run_scratch,
                 &mut run_len,
+                &mut barrier_run,
                 &q.overlays[idx],
                 false,
             );
@@ -1665,7 +1867,13 @@ fn rebuild_ui_mesh(
             } else {
                 &q.quads[tag as usize]
             };
-            push_into_runs(&mut pools.base.run_scratch, &mut run_len, quad, false);
+            push_into_runs(
+                &mut pools.base.run_scratch,
+                &mut run_len,
+                &mut barrier_run,
+                quad,
+                false,
+            );
         }
     }
 
@@ -1906,12 +2114,11 @@ mod tests {
             .any(|(_, m)| m.texture.as_ref().is_some_and(|t| t.id() == id))
     }
 
-    /// The greyscale is a per-material uniform: merged, the first quad would decide both (a talent
-    /// tree greying in blocks).
+    /// Desaturation is packed per vertex in [`ATTRIBUTE_UI_QUAD_FLAGS`]: adjacent desaturated and
+    /// full-colour quads share one run and material while carrying distinct vertex flags.
     #[test]
-    fn desaturation_splits_the_run_and_lands_on_the_material() {
+    fn desaturation_packs_per_vertex_in_one_run() {
         let mut app = rebuild_app();
-        // Same texture (the shared white), same blend, adjacent in z: only `desaturated` differs.
         let mut quads = app.world_mut().resource_mut::<UiQuads>();
         quads.quads.push(UiQuad {
             rect: Rect::new(64.0, 0.0, 128.0, 64.0),
@@ -1923,22 +2130,29 @@ mod tests {
         app.update();
         assert_eq!(
             batches(&mut app),
-            2,
-            "a desaturated quad cannot share a material with a full-colour one"
+            1,
+            "desaturated and full-colour quads share one premultiplied run"
         );
-
-        let mut flags: Vec<u32> = app
+        let mesh_handle = app
             .world_mut()
-            .resource::<Assets<UiQuadMaterial>>()
-            .iter()
-            .map(|(_, m)| m.desaturate)
-            .collect();
-        flags.sort_unstable();
-        assert_eq!(
-            flags,
-            vec![0, 1],
-            "one material greys and one does not — the uniform the shader branches on"
-        );
+            .query_filtered::<&Mesh2d, With<UiQuadBatch>>()
+            .single(app.world())
+            .expect("one batch")
+            .0
+            .clone();
+        let mesh = app
+            .world()
+            .resource::<Assets<Mesh>>()
+            .get(&mesh_handle)
+            .expect("the pooled mesh");
+        let Some(bevy::mesh::VertexAttributeValues::Uint32(flags)) =
+            mesh.attribute(ATTRIBUTE_UI_QUAD_FLAGS)
+        else {
+            panic!("the run carries packed Uint32 quad flags");
+        };
+        assert_eq!(flags.len(), 8);
+        assert!(flags[..4].iter().all(|f| f & FLAG_DESATURATED == 0));
+        assert!(flags[4..].iter().all(|f| f & FLAG_DESATURATED != 0));
     }
 
     /// A minimap tile's mask modulates colour as well as alpha (stage 1 at combine preset 1,
@@ -1984,12 +2198,11 @@ mod tests {
         );
     }
 
-    /// Each texture mode reaches the pass as the reference sets it: `DISABLE`, `ALPHAKEY`,
-    /// `BLEND` and `ADD` share the premultiplied pipeline and differ by the mode uniform the shader
-    /// branches on, and `MOD` keys its own `DestColor/Zero` pipeline (`0x80a1fc[4] = 9`,
-    /// `0x80a228[4] = 1`).
+    /// `DISABLE`, `ALPHAKEY`, `BLEND` and `ADD` share the premultiplied pipeline and pack their
+    /// EGxBlend mode per vertex in [`ATTRIBUTE_UI_QUAD_FLAGS`]; `MOD` splits into its own run and
+    /// keys the `DestColor/Zero` multiply pipeline (`0x80a1fc[4] = 9`, `0x80a228[4] = 1`).
     #[test]
-    fn each_blend_mode_splits_the_run_and_mod_keys_the_multiply_pipeline() {
+    fn premul_blends_pack_per_vertex_and_mod_keys_the_multiply_pipeline() {
         use bevy::render::render_resource::{
             ColorTargetState, ColorWrites, FragmentState, RenderPipelineDescriptor,
         };
@@ -2014,19 +2227,47 @@ mod tests {
         }
         quads.dirty = true;
         app.update();
-        assert_eq!(batches(&mut app), 5, "a run per mode");
-        let mut modes: Vec<(u32, bool)> = app
+        assert_eq!(
+            batches(&mut app),
+            2,
+            "one premultiplied run for DISABLE/ALPHAKEY/BLEND/ADD, one multiply run for MOD"
+        );
+        let mut mod_keys: Vec<bool> = app
             .world_mut()
             .resource::<Assets<UiQuadMaterial>>()
             .iter()
-            .map(|(_, m)| (m.blend, UiQuadKey::from(m).modulate))
+            .map(|(_, m)| UiQuadKey::from(m).modulate)
             .collect();
-        modes.sort_unstable();
+        mod_keys.sort_unstable();
         assert_eq!(
-            modes,
-            vec![(0, false), (1, false), (2, false), (3, false), (4, true)],
-            "the EGxBlend as the uniform, and MOD alone on the multiply key"
+            mod_keys,
+            vec![false, true],
+            "premultiplied and MOD alone key the two pipelines"
         );
+        let mut seen_blends = Vec::new();
+        for mesh_handle in app
+            .world_mut()
+            .query_filtered::<&Mesh2d, With<UiQuadBatch>>()
+            .iter(app.world())
+            .map(|m| m.0.clone())
+            .collect::<Vec<_>>()
+        {
+            let mesh = app
+                .world()
+                .resource::<Assets<Mesh>>()
+                .get(&mesh_handle)
+                .unwrap();
+            let Some(bevy::mesh::VertexAttributeValues::Uint32(flags)) =
+                mesh.attribute(ATTRIBUTE_UI_QUAD_FLAGS)
+            else {
+                panic!("missing quad flags");
+            };
+            for chunk in flags.chunks_exact(4) {
+                seen_blends.push(chunk[0] & 0x7);
+            }
+        }
+        seen_blends.sort_unstable();
+        assert_eq!(seen_blends, vec![0, 1, 2, 3, 4]);
 
         let blend_of = |modulate: bool| {
             let mut descriptor = RenderPipelineDescriptor {
@@ -2343,13 +2584,13 @@ mod tests {
         app.update();
         assert_eq!(app.world().resource::<UiMeshCost>().rewrites, 1);
 
-        // Append a second run with a different blend mode at higher z_key.
+        // Append a second run with MOD blend mode at higher z_key.
         {
             let mut q = app.world_mut().resource_mut::<UiQuads>();
             q.quads.push(UiQuad {
                 rect: Rect::new(64.0, 0.0, 128.0, 64.0),
                 z_key: 10,
-                blend: BlendMode::Add,
+                blend: BlendMode::Mod,
                 ..default()
             });
             q.dirty = true;
@@ -2366,23 +2607,155 @@ mod tests {
     #[test]
     fn material_only_change_skips_mesh_rewrite() {
         let mut app = rebuild_app();
+        let tex_a: Handle<Image> =
+            bevy::asset::uuid_handle!("d0000000-0000-4000-8000-0000000000a1");
+        let tex_b: Handle<Image> =
+            bevy::asset::uuid_handle!("d0000000-0000-4000-8000-0000000000b2");
         app.world_mut()
             .resource_mut::<crate::ui_script::UiCostWanted>()
             .0 = true;
+        {
+            let mut q = app.world_mut().resource_mut::<UiQuads>();
+            q.quads[0].texture = Some(tex_a);
+            q.dirty = true;
+        }
         app.update();
         assert_eq!(app.world().resource::<UiMeshCost>().rewrites, 1);
 
-        // Same geometry, different material flag (desaturated).
+        // Same geometry and flags, different bound texture.
         {
             let mut q = app.world_mut().resource_mut::<UiQuads>();
-            q.quads[0].desaturated = true;
+            q.quads[0].texture = Some(tex_b);
             q.dirty = true;
         }
         app.update();
         let cost = app.world().resource::<UiMeshCost>();
         assert_eq!(
             cost.rewrites, 0,
-            "material-only swap on matching geometry must reuse the pooled mesh"
+            "material-only texture swap on matching geometry must reuse the pooled mesh"
+        );
+    }
+
+    #[test]
+    fn solid_quads_merge_into_textured_runs_and_adopt_texture() {
+        let mut app = rebuild_app();
+        let tex: Handle<Image> =
+            bevy::asset::uuid_handle!("d0000000-0000-4000-8000-0000000000d1");
+        {
+            let mut q = app.world_mut().resource_mut::<UiQuads>();
+            // Start with solid (z=0 from rebuild_app), then textured (z=1), then solid (z=2)
+            // all overlapping at (0..64): solid-only run adopts `tex`, and trailing solid merges.
+            q.quads.push(UiQuad {
+                rect: Rect::new(0.0, 0.0, 64.0, 64.0),
+                z_key: 1,
+                texture: Some(tex.clone()),
+                uv_clamp: Some([0.1, 0.1, 0.9, 0.9]),
+                ..default()
+            });
+            q.quads.push(UiQuad {
+                rect: Rect::new(0.0, 0.0, 64.0, 64.0),
+                z_key: 2,
+                texture: None,
+                ..default()
+            });
+            q.dirty = true;
+        }
+        app.update();
+        assert_eq!(batches(&mut app), 1, "all three quads collapse to one run");
+        assert!(names_image(&app, tex.id()), "the run adopted the texture");
+        let mesh_handle = app
+            .world_mut()
+            .query_filtered::<&Mesh2d, With<UiQuadBatch>>()
+            .single(app.world())
+            .unwrap()
+            .0
+            .clone();
+        let mesh = app.world().resource::<Assets<Mesh>>().get(&mesh_handle).unwrap();
+        let Some(bevy::mesh::VertexAttributeValues::Uint32(flags)) =
+            mesh.attribute(ATTRIBUTE_UI_QUAD_FLAGS)
+        else {
+            panic!("missing flags");
+        };
+        assert!(flags[0..4].iter().all(|f| f & FLAG_SOLID != 0));
+        assert!(flags[4..8].iter().all(|f| f & FLAG_SOLID == 0));
+        assert!(flags[8..12].iter().all(|f| f & FLAG_SOLID != 0));
+    }
+
+    #[test]
+    fn non_overlapping_interleaved_textures_merge_while_overlapping_ones_preserve_order() {
+        let mut app = rebuild_app();
+        let tex_a: Handle<Image> =
+            bevy::asset::uuid_handle!("d0000000-0000-4000-8000-0000000000e1");
+        let tex_b: Handle<Image> =
+            bevy::asset::uuid_handle!("d0000000-0000-4000-8000-0000000000e2");
+        {
+            let mut q = app.world_mut().resource_mut::<UiQuads>();
+            // Four quads alternating A, B, A, B in disjoint screen regions: collapse to 2 runs!
+            q.quads = vec![
+                UiQuad {
+                    rect: Rect::new(0.0, 0.0, 40.0, 40.0),
+                    z_key: 1,
+                    texture: Some(tex_a.clone()),
+                    ..default()
+                },
+                UiQuad {
+                    rect: Rect::new(200.0, 0.0, 240.0, 40.0),
+                    z_key: 2,
+                    texture: Some(tex_b.clone()),
+                    ..default()
+                },
+                UiQuad {
+                    rect: Rect::new(400.0, 0.0, 440.0, 40.0),
+                    z_key: 3,
+                    texture: Some(tex_a.clone()),
+                    ..default()
+                },
+                UiQuad {
+                    rect: Rect::new(600.0, 0.0, 640.0, 40.0),
+                    z_key: 4,
+                    texture: Some(tex_b.clone()),
+                    ..default()
+                },
+            ];
+            q.dirty = true;
+        }
+        app.update();
+        assert_eq!(
+            batches(&mut app),
+            2,
+            "disjoint interleaved A/B/A/B quads collapse into 2 runs"
+        );
+
+        // Now place all three A/B/A quads at the same overlapping rect: painter's order MUST keep 3 runs!
+        {
+            let mut q = app.world_mut().resource_mut::<UiQuads>();
+            q.quads = vec![
+                UiQuad {
+                    rect: Rect::new(10.0, 10.0, 50.0, 50.0),
+                    z_key: 1,
+                    texture: Some(tex_a.clone()),
+                    ..default()
+                },
+                UiQuad {
+                    rect: Rect::new(10.0, 10.0, 50.0, 50.0),
+                    z_key: 2,
+                    texture: Some(tex_b.clone()),
+                    ..default()
+                },
+                UiQuad {
+                    rect: Rect::new(10.0, 10.0, 50.0, 50.0),
+                    z_key: 3,
+                    texture: Some(tex_a.clone()),
+                    ..default()
+                },
+            ];
+            q.dirty = true;
+        }
+        app.update();
+        assert_eq!(
+            batches(&mut app),
+            3,
+            "overlapping A/B/A quads must not reorder behind B"
         );
     }
 

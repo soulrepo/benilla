@@ -16,7 +16,9 @@
 #import bevy_sprite::mesh2d_functions as mesh_functions
 
 // The mesh vertex at bevy's fixed Mesh2d locations (`Mesh2dPipeline::specialize`: POSITION 0, UV_0
-// 2, COLOR 4); `VERTEX_UVS`/`VERTEX_COLORS` are defined only for attributes the mesh carries.
+// 2, COLOR 4), plus optional per-quad packed attributes (5: uv_clamp, 6: quad_flags) on batched
+// meshes (`VERTEX_UI_PACKED`). `VERTEX_UVS`/`VERTEX_COLORS` are defined only for attributes the
+// mesh carries.
 struct Vertex {
     @builtin(instance_index) instance_index: u32,
     @location(0) position: vec3<f32>,
@@ -25,6 +27,10 @@ struct Vertex {
 #endif
 #ifdef VERTEX_COLORS
     @location(4) color: vec4<f32>,
+#endif
+#ifdef VERTEX_UI_PACKED
+    @location(5) uv_clamp: vec4<f32>,
+    @location(6) quad_flags: u32,
 #endif
 }
 
@@ -38,6 +44,10 @@ struct VertexOutput {
     // The run's colour from the per-instance `MeshTag`, a byte per channel as the reference's
     // `CImVector`. Stored complemented, so no `MeshTag` (0) is opaque white.
     @location(2) @interpolate(flat) tint: vec4<f32>,
+#ifdef VERTEX_UI_PACKED
+    @location(3) @interpolate(flat) uv_clamp: vec4<f32>,
+    @location(4) @interpolate(flat) quad_flags: u32,
+#endif
 }
 
 @vertex
@@ -59,6 +69,10 @@ fn vertex(vertex: Vertex) -> VertexOutput {
 #endif
     // `unpack4x8unorm` reads byte 0 into `.x`: r, g, b, a from the low byte up.
     out.tint = unpack4x8unorm(~mesh_functions::get_tag(vertex.instance_index));
+#ifdef VERTEX_UI_PACKED
+    out.uv_clamp = vertex.uv_clamp;
+    out.quad_flags = vertex.quad_flags;
+#endif
     return out;
 }
 
@@ -123,28 +137,53 @@ fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
 
 @fragment
 fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
+#ifdef VERTEX_UI_PACKED
+    let q_uv_clamp = in.uv_clamp;
+    let q_flags = in.quad_flags;
+    let q_blend_mode = q_flags & 7u;
+    let q_desaturate = (q_flags >> 3u) & 1u;
+    let q_circular = (q_flags >> 4u) & 1u;
+    let q_premultiplied = (q_flags >> 5u) & 1u;
+    let q_gamma_texel = (q_flags >> 6u) & 1u;
+    let q_solid = (q_flags & 128u) != 0u;
+    let q_alpha_ref = select(
+        0.0,
+        f32((q_flags >> 16u) & 65535u) / 65535.0,
+        (q_flags & 256u) != 0u,
+    );
+#else
+    let q_uv_clamp = uv_clamp;
+    let q_blend_mode = blend_mode;
+    let q_desaturate = desaturate;
+    let q_circular = circular;
+    let q_premultiplied = premultiplied;
+    let q_gamma_texel = gamma_texel;
+    let q_solid = false;
+    let q_alpha_ref = alpha_ref;
+#endif
     // Branchless, for implicit derivatives. Sorted because `select` evaluates both arms and a
     // disabled axis must still hand `clamp` an ordered range.
-    let lo = min(uv_clamp.xy, uv_clamp.zw);
-    let hi = max(uv_clamp.xy, uv_clamp.zw);
-    let uv = select(in.uv, clamp(in.uv, lo, hi), uv_clamp.xy <= uv_clamp.zw);
-    let t = textureSample(quad_texture, quad_sampler, uv);
+    let lo = min(q_uv_clamp.xy, q_uv_clamp.zw);
+    let hi = max(q_uv_clamp.xy, q_uv_clamp.zw);
+    let uv = select(in.uv, clamp(in.uv, lo, hi), q_uv_clamp.xy <= q_uv_clamp.zw);
+    let sampled = textureSample(quad_texture, quad_sampler, uv);
+    let t = select(sampled, vec4<f32>(1.0), q_solid);
 #ifdef VERTEX_COLORS
     let c = in.color * in.tint;
 #else
     let c = in.tint;
 #endif
     // The tint is a client-space byte value (`<Color>`, `|cff…`), so `tint × texel` runs on bytes.
-    let texel = select(linear_to_srgb(t.rgb), t.rgb, gamma_texel != 0u);
+    let texel = select(linear_to_srgb(t.rgb), t.rgb, q_gamma_texel != 0u);
     var rgb = texel * c.rgb;
-    if desaturate != 0u {
+    if q_desaturate != 0u {
         rgb = vec3<f32>(dot(texel, LUMA));
     }
     // `m`, the masks' coverage, and `k`, the UI's (frame alpha and masks), stay apart from `t.a`:
     // `k` scales a premultiplied source's colour and alpha alike, while `t.a` weights only a
     // straight source.
     var m = 1.0;
-    if circular != 0u {
+    if q_circular != 0u {
         // A soft edge 2% of the width, like the reference's stencil at portrait size.
         m *= 1.0 - smoothstep(0.48, 0.5, distance(in.uv, vec2<f32>(0.5)));
     }
@@ -160,13 +199,13 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     let k = c.a * m;
     // Alpha test: returns the linear texel, not `rgb`, because it draws only into the minimap's
     // linear 256² composite, whose blit encodes.
-    if alpha_ref > 0.0 {
-        if t.a * c.a < alpha_ref {
+    if q_alpha_ref > 0.0 {
+        if t.a * c.a < q_alpha_ref {
             discard;
         }
         return vec4<f32>(srgb_to_linear(t.rgb) * c.rgb, 1.0);
     }
-    switch blend_mode {
+    switch q_blend_mode {
         // DISABLE and ALPHAKEY write the texel over the target; the masks still cut it.
         case 0u: {
             return vec4<f32>(rgb * m, m);
@@ -192,8 +231,8 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     let a = t.a * k;
     // Premultiply in gamma, not by the hardware `SrcAlpha`. A booth bake takes `k` alone: `t.a`
     // again would zero its additive light over empty space.
-    let weight = select(a, k, premultiplied != 0u);
-    if blend_mode == 3u {
+    let weight = select(a, k, q_premultiplied != 0u);
+    if q_blend_mode == 3u {
         return vec4<f32>(rgb * weight, 0.0);
     }
     return vec4<f32>(rgb * weight, a);
