@@ -80,6 +80,9 @@ pub struct RigPose {
     pub(crate) model_version: u32,
     /// Bumped each time `finalize_rig_worlds` refreshes this rig's world pose or `last_root_affine`.
     pub(crate) world_version: u32,
+    /// Cached `(ibp_asset_id, all_pure_translation)` so `finalize_rig_worlds` avoids scanning all
+    /// ~150 inverse-bind-pose matrices every frame.
+    pub(crate) ibp_pure_t_cache: Option<(AssetId<bevy::mesh::skinning::SkinnedMeshInverseBindposes>, bool)>,
 }
 
 impl RigPose {
@@ -129,6 +132,7 @@ impl RigPose {
             needs_finalize: false,
             model_version: 0,
             world_version: 0,
+            ibp_pure_t_cache: None,
         };
         rig.compose();
         rig

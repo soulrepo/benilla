@@ -48,6 +48,7 @@ struct FastBevyTargets {
     transform: bool,
     visibility: bool,
     pbr: bool,
+    animation: bool,
 }
 
 pub(crate) struct FastBevyPlugin;
@@ -82,6 +83,7 @@ impl Plugin for FastBevyPlugin {
             transform: app.is_plugin_added::<bevy::transform::TransformPlugin>(),
             visibility: app.is_plugin_added::<bevy::camera::visibility::VisibilityPlugin>(),
             pbr: app.is_plugin_added::<bevy::pbr::PbrPlugin>(),
+            animation: app.is_plugin_added::<bevy::animation::AnimationPlugin>(),
         };
         app.world_mut().insert_resource(targets);
     }
@@ -163,6 +165,136 @@ fn install_fast_bevy_schedules(world: &mut World) {
             );
         });
     }
+
+    // 4. Replace Bevy's O(graph_nodes) `advance_animations` with O(active_animations) fast
+    //    advancement in PostUpdate when AnimationPlugin ran. On character M2s (~480 graph nodes
+    //    with 1-2 active clips), this avoids ~100k+ HashMap probes/frame.
+    if targets.animation {
+        let _ = world.try_schedule_scope(PostUpdate, |world, schedule| {
+            let removed = schedule
+                .remove_systems_in_set(
+                    bevy::animation::advance_animations,
+                    world,
+                    ScheduleCleanupPolicy::RemoveSystemsOnly,
+                )
+                .unwrap_or(0);
+            if removed > 0 {
+                schedule.add_systems(
+                    advance_animations_fast
+                        .in_set(bevy::app::AnimationSystems)
+                        .after(bevy::animation::transition::advance_transitions)
+                        .before(bevy::animation::animate_targets),
+                );
+            }
+        });
+    }
+}
+
+/// Exact reflected wrap/completion update matching Bevy 0.18's private `ActiveAnimation::update`,
+/// executed only on the ~1-2% of active animations that cross `0` or `clip_duration` this frame.
+#[cold]
+fn advance_wrapping_active_animation(
+    active: &mut bevy::animation::ActiveAnimation,
+    delta: f32,
+    clip_duration: f32,
+) {
+    use bevy::reflect::Struct;
+    let old_seek = active.seek_time();
+    let mut seek_time = old_seek + delta * active.speed();
+    let new_completions = active.completions() + 1;
+    let finished = match active.repeat_mode() {
+        bevy::animation::RepeatAnimation::Forever => false,
+        bevy::animation::RepeatAnimation::Never => new_completions >= 1,
+        bevy::animation::RepeatAnimation::Count(n) => new_completions >= n,
+    };
+    if !finished {
+        if seek_time >= clip_duration {
+            if clip_duration > 0.0 {
+                seek_time %= clip_duration;
+            } else {
+                seek_time = 0.0;
+            }
+        }
+        if seek_time < 0.0 {
+            seek_time += clip_duration;
+        }
+    }
+    if let Some(f) = active
+        .field_mut("last_seek_time")
+        .and_then(|f| f.try_downcast_mut::<Option<f32>>())
+    {
+        *f = Some(old_seek);
+    }
+    if let Some(f) = active
+        .field_mut("elapsed")
+        .and_then(|f| f.try_downcast_mut::<f32>())
+    {
+        *f += delta;
+    }
+    if let Some(f) = active
+        .field_mut("seek_time")
+        .and_then(|f| f.try_downcast_mut::<f32>())
+    {
+        *f = seek_time;
+    }
+    if let Some(f) = active
+        .field_mut("completions")
+        .and_then(|f| f.try_downcast_mut::<u32>())
+    {
+        *f = new_completions;
+    }
+    if let Some(f) = active
+        .field_mut("just_completed")
+        .and_then(|f| f.try_downcast_mut::<bool>())
+    {
+        *f = true;
+    }
+}
+
+/// O(active_animations) replacement for `bevy::animation::advance_animations`: iterates only
+/// `player.playing_animations_mut()` (typically 1-2 clips) instead of scanning all ~480 nodes of
+/// every M2 `AnimationGraph`.
+fn advance_animations_fast(
+    time: Res<Time>,
+    animation_clips: Res<Assets<AnimationClip>>,
+    animation_graphs: Res<Assets<AnimationGraph>>,
+    mut players: Query<(&mut AnimationPlayer, &AnimationGraphHandle)>,
+) {
+    let delta_seconds = time.delta_secs();
+    let advance_one = |(mut player, graph_handle): (Mut<AnimationPlayer>, &AnimationGraphHandle)| {
+        let Some(animation_graph) = animation_graphs.get(graph_handle) else {
+            return;
+        };
+        for (&node_index, active) in player.playing_animations_mut() {
+            if active.is_paused() || active.is_finished() {
+                continue;
+            }
+            let Some(node) = animation_graph.get(node_index) else {
+                continue;
+            };
+            let bevy::animation::graph::AnimationNodeType::Clip(ref clip_handle) = node.node_type
+            else {
+                continue;
+            };
+            let Some(clip) = animation_clips.get(clip_handle) else {
+                continue;
+            };
+            let dur = clip.duration();
+            let speed = active.speed();
+            let next = active.seek_time() + delta_seconds * speed;
+            let over_time = speed > 0.0 && next >= dur;
+            let under_time = speed < 0.0 && next < 0.0;
+            if !over_time && !under_time {
+                active.seek_to(next);
+            } else {
+                advance_wrapping_active_animation(active, delta_seconds, dur);
+            }
+        }
+    };
+    players
+        .par_iter_mut()
+        .batching_strategy(BatchingStrategy::fixed(16))
+        .for_each(advance_one);
 }
 
 /// Hierarchy-filtered dirty-tree marker: skips standalone root entities (`Without<ChildOf>,
@@ -880,5 +1012,84 @@ mod tests {
         let ui_vis = app.world().get::<VisibleEntities>(ui_cam).unwrap();
         assert!(ui_vis.entities.values().any(|v| v.contains(&ui_quad)));
         assert!(!ui_vis.entities.values().any(|v| v.contains(&world_mesh)));
+    }
+
+    #[test]
+    fn advance_animations_fast_matches_bevy_wrap_and_completion_semantics() {
+        use bevy::animation::graph::{AnimationGraph, AnimationGraphHandle};
+        use bevy::animation::{AnimationClip, RepeatAnimation};
+        use bevy::time::TimeUpdateStrategy;
+        use std::time::Duration;
+
+        let mut fast_app = App::new();
+        fast_app
+            .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(
+                100,
+            )))
+            .add_plugins((
+                MinimalPlugins,
+                bevy::asset::AssetPlugin::default(),
+                bevy::animation::AnimationPlugin,
+                FastBevyPlugin,
+            ));
+        let mut stock_app = App::new();
+        stock_app
+            .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(
+                100,
+            )))
+            .add_plugins((
+                MinimalPlugins,
+                bevy::asset::AssetPlugin::default(),
+                bevy::animation::AnimationPlugin,
+            ));
+
+        let spawn_cases = |app: &mut App| {
+            let mut clip = AnimationClip::default();
+            clip.set_duration(0.3);
+            let ch = app.world_mut().resource_mut::<Assets<AnimationClip>>().add(clip);
+            let mut graph = AnimationGraph::new();
+            let n_never = graph.add_clip(ch.clone(), 1.0, graph.root);
+            let n_forever = graph.add_clip(ch.clone(), 1.0, graph.root);
+            let n_count = graph.add_clip(ch.clone(), 1.0, graph.root);
+            let n_rev = graph.add_clip(ch.clone(), 1.0, graph.root);
+            let n_paused = graph.add_clip(ch, 1.0, graph.root);
+            let gh = app
+                .world_mut()
+                .resource_mut::<Assets<AnimationGraph>>()
+                .add(graph);
+            let mut player = AnimationPlayer::default();
+            player.play(n_never);
+            player.play(n_forever).repeat();
+            player.play(n_count).set_repeat(RepeatAnimation::Count(2));
+            player.play(n_rev).repeat().set_speed(-1.0).set_seek_time(0.2);
+            player.play(n_paused).repeat().pause();
+            let e = app
+                .world_mut()
+                .spawn((player, AnimationGraphHandle(gh)))
+                .id();
+            (e, [n_never, n_forever, n_count, n_rev, n_paused])
+        };
+
+        let (ef, nf) = spawn_cases(&mut fast_app);
+        let (es, ns) = spawn_cases(&mut stock_app);
+        // Step 8 fixed 0.1s ticks across multiple wraps and completions.
+        for _ in 0..8 {
+            fast_app.update();
+            stock_app.update();
+            let pf = fast_app.world().get::<AnimationPlayer>(ef).unwrap();
+            let ps = stock_app.world().get::<AnimationPlayer>(es).unwrap();
+            for (a, b) in nf.iter().zip(&ns) {
+                let af = pf.animation(*a).unwrap();
+                let as_ = ps.animation(*b).unwrap();
+                assert!(
+                    (af.seek_time() - as_.seek_time()).abs() < 1e-5,
+                    "seek_time mismatch: fast={} stock={}",
+                    af.seek_time(),
+                    as_.seek_time()
+                );
+                assert_eq!(af.completions(), as_.completions());
+                assert_eq!(af.is_finished(), as_.is_finished());
+            }
+        }
     }
 }

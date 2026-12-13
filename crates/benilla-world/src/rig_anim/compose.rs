@@ -349,9 +349,17 @@ pub fn finalize_rig_worlds(
                 let n = (rig.model.len().min(ibp.len()) as u32).min(skin.bones()) as usize;
                 let row_count = 3 * n;
                 rig.palette_scratch.resize(row_count, [0.0; 4]);
-                let all_pure_t = ibp[..n]
-                    .iter()
-                    .all(|m| m.x_axis == Vec4::X && m.y_axis == Vec4::Y && m.z_axis == Vec4::Z);
+                let ibp_id = skin.ibp.id();
+                let all_pure_t = match rig.ibp_pure_t_cache {
+                    Some((id, cached)) if id == ibp_id => cached,
+                    _ => {
+                        let v = ibp[..n].iter().all(|m| {
+                            m.x_axis == Vec4::X && m.y_axis == Vec4::Y && m.z_axis == Vec4::Z
+                        });
+                        rig.ibp_pure_t_cache = Some((ibp_id, v));
+                        v
+                    }
+                };
                 let zero_root_t = root_rel_aff.translation == bevy::math::Vec3A::ZERO;
                 if all_pure_t && zero_root_t {
                     let root_m3 = root_rel_aff.matrix3;
@@ -400,9 +408,19 @@ pub fn finalize_rig_worlds(
                             .min(skin.bones()) as usize;
                         let row_count = 3 * n;
                         rig.palette_scratch.resize(row_count, [0.0; 4]);
-                        let all_pure_t = ibp[..n].iter().all(|m| {
-                            m.x_axis == Vec4::X && m.y_axis == Vec4::Y && m.z_axis == Vec4::Z
-                        });
+                        let ibp_id = skin.ibp.id();
+                        let all_pure_t = match rig.ibp_pure_t_cache {
+                            Some((id, cached)) if id == ibp_id => cached,
+                            _ => {
+                                let v = ibp[..n].iter().all(|m| {
+                                    m.x_axis == Vec4::X
+                                        && m.y_axis == Vec4::Y
+                                        && m.z_axis == Vec4::Z
+                                });
+                                rig.ibp_pure_t_cache = Some((ibp_id, v));
+                                v
+                            }
+                        };
                         if all_pure_t {
                             for ((dst, world_g), ibp_m) in rig.palette_scratch[..row_count]
                                 .chunks_exact_mut(3)
@@ -435,7 +453,7 @@ pub fn finalize_rig_worlds(
                 }
             }
         };
-        if refresh.len() <= 2 {
+        if refresh.len() <= 8 {
             for &holder in refresh.iter() {
                 if let Ok((_, mut rig, skin, rider)) = rigs.get_mut(holder) {
                     if rig.needs_finalize {
@@ -445,7 +463,7 @@ pub fn finalize_rig_worlds(
             }
         } else {
             rigs.par_iter_mut()
-                .batching_strategy(bevy::ecs::batching::BatchingStrategy::fixed(4))
+                .batching_strategy(bevy::ecs::batching::BatchingStrategy::fixed(8))
                 .for_each(|(_, rig, skin, rider)| {
                     if !rig.needs_finalize {
                         return;

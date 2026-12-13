@@ -1057,9 +1057,9 @@ fn upload_rig_palettes(
     }
 }
 
-/// The widest gap, in bones, two dirty runs may leave and still upload as one `write_buffer`: a
-/// call's fixed cost (a staging buffer each) is about what re-sending this many live rows costs.
-const COALESCE_GAP_BONES: u32 = 256;
+/// The widest gap, in bones, two dirty runs may leave and still upload as one `write_buffer`:
+/// bridges tiny equipment riders without bridging across unchanged ~150-bone character rigs.
+const COALESCE_GAP_BONES: u32 = 32;
 
 /// Merge `(base, len)` bone ranges that overlap or lie within [`COALESCE_GAP_BONES`] into runs.
 fn coalesce_ranges(ranges: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
