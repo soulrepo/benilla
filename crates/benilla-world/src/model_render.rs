@@ -648,6 +648,7 @@ pub(crate) fn classify_water_side(
                 Changed<MeshMaterial3d<WowModelMaterial>>,
                 Without<crate::straddle::StraddleTwinOf>,
                 Without<NeverWaterBlend>,
+                Without<bevy::camera::visibility::RenderLayers>,
             ),
         >,
         Query<
@@ -696,6 +697,7 @@ pub(crate) fn classify_water_side(
             ),
             (
                 Without<crate::straddle::StraddleTwinOf>,
+                Without<StaticWorldVisPart>,
                 Or<(
                     Changed<GlobalTransform>,
                     Changed<bevy::camera::visibility::RenderLayers>,

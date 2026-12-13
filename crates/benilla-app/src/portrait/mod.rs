@@ -1813,11 +1813,13 @@ fn gate_booth_cameras(
             if active {
                 commands
                     .entity(booth.root)
-                    .remove::<benilla_world::rig_anim::AnimParked>();
+                    .remove::<benilla_world::rig_anim::AnimParked>()
+                    .queue(crate::creature_anim::lod::unpark_animation_graph);
             } else {
                 commands
                     .entity(booth.root)
-                    .insert(benilla_world::rig_anim::AnimParked);
+                    .insert(benilla_world::rig_anim::AnimParked)
+                    .queue(crate::creature_anim::lod::park_animation_graph);
             }
             booth.parked = !active;
         }

@@ -510,6 +510,7 @@ fn spawn_slot(
             player,
             AnimationGraphHandle(anims.graph.clone()),
             anims.clone(),
+            crate::creature_anim::lod::EquippedPropRig,
         ));
         if flexes && rider.is_some() {
             commands

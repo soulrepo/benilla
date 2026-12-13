@@ -1406,11 +1406,17 @@ fn sync_tiles(
                 if let Ok((_, mut vis, _, _)) = roots.get_mut(tile.root) {
                     *vis = Visibility::Hidden;
                 }
-                commands.entity(tile.root).insert(AnimParked);
+                commands
+                    .entity(tile.root)
+                    .insert(AnimParked)
+                    .queue(crate::creature_anim::lod::park_animation_graph);
             } else {
                 // Removed in `Update`, ahead of `AnimationSystems` in `PostUpdate`, so the first
                 // thawed frame evaluates the pose before anything reads it.
-                commands.entity(tile.root).remove::<AnimParked>();
+                commands
+                    .entity(tile.root)
+                    .remove::<AnimParked>()
+                    .queue(crate::creature_anim::lod::unpark_animation_graph);
             }
         }
         for (mut cam, _, _, _, marker) in &mut pane_cams {

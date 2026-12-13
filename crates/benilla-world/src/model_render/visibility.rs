@@ -55,7 +55,6 @@ type ReactivePartFilter = (
         Added<ModelPart>,
         Added<Aabb>,
         Changed<GlobalTransform>,
-        Changed<crate::doodad_anim::MatAnim>,
         Added<super::FarSideOfWater>,
         Changed<crate::billboard::BillboardCard>,
     )>,
@@ -103,7 +102,7 @@ struct EvalCtx<'a, 'w, 's> {
     own_instance: Option<Entity>,
     instances: &'a Query<'w, 's, &'static WmoPortalInstance>,
     far_twins: &'a super::FarSideTwins,
-    card_owners: &'a Query<'w, 's, &'static InheritedVisibility>,
+    card_owners: &'a Query<'w, 's, Ref<'static, InheritedVisibility>>,
 }
 
 #[inline]
@@ -270,12 +269,13 @@ pub(super) fn apply_model_visibility(
     far_twins: Res<super::FarSideTwins>,
     // Billboard card owners (a model root or a rig joint): a card is a world root, so nothing
     // else carries its owner's hide to it.
-    card_owners: Query<&'static InheritedVisibility>,
+    card_owners: Query<Ref<'static, InheritedVisibility>>,
     // - p0: full parallel walk when scene-wide inputs moved/changed, plus random-access fallback
     //   for `unmarked` parts under a still scene.
-    // - p1: reactive walk when `scene_still == true` (only touches changed/added parts instead of
-    //   all ~8k-100k resident submeshes).
+    // - p1: reactive walk when `scene_still == true` (only touches changed/added non-static parts).
     // - p2: non-exterior billboard cards whose owner's `InheritedVisibility` may have flipped.
+    // - p3: narrow `Changed<MatAnim>` query (archetype-excludes all non-MatAnim entities and also
+    //   covers static world doodads that carry `StaticWorldVisPart`).
     mut parts: ParamSet<(
         Query<PartRow>,
         Query<PartRow, ReactivePartFilter>,
@@ -286,20 +286,37 @@ pub(super) fn apply_model_visibility(
                 Without<crate::exterior_cull::ExteriorScene>,
             ),
         >,
+        Query<PartRow, Changed<crate::doodad_anim::MatAnim>>,
     )>,
     // A building's MLIQ surfaces: a `WmoGroupVis` but no `ModelPart`, so none of the submesh
-    // rules. A query here rather than a second writer, so a culled room's water goes with it.
-    mut group_only: Query<
-        (
-            Ref<WmoGroupVis>,
-            &mut Visibility,
-            Ref<GlobalTransform>,
-            Option<&Aabb>,
-            Has<crate::exterior_cull::ExteriorScene>,
-            Option<&mut MeshTag>,
-        ),
-        Without<ModelPart>,
-    >,
+    // rules. Split into unfiltered (`p0`, `!scene_still`) and reactive (`p1`, `scene_still`).
+    mut group_only: ParamSet<(
+        Query<
+            (
+                Ref<WmoGroupVis>,
+                &mut Visibility,
+                Ref<GlobalTransform>,
+                Option<&Aabb>,
+                Has<crate::exterior_cull::ExteriorScene>,
+                Option<&mut MeshTag>,
+            ),
+            Without<ModelPart>,
+        >,
+        Query<
+            (
+                Ref<WmoGroupVis>,
+                &mut Visibility,
+                Ref<GlobalTransform>,
+                Option<&Aabb>,
+                Has<crate::exterior_cull::ExteriorScene>,
+                Option<&mut MeshTag>,
+            ),
+            (
+                Without<ModelPart>,
+                Or<(Changed<WmoGroupVis>, Changed<GlobalTransform>)>,
+            ),
+        >,
+    )>,
     mut unmarked_scratch: Local<Vec<Entity>>,
     mut vis_dirty: Option<ResMut<VisDirtyParts>>,
 ) {
@@ -350,8 +367,17 @@ pub(super) fn apply_model_visibility(
         for item in parts.p1().iter_mut() {
             eval_part(&ctx, item);
         }
-        for item in parts.p2().iter_mut() {
+        for item in parts.p3().iter_mut() {
             eval_part(&ctx, item);
+        }
+        for item in parts.p2().iter_mut() {
+            let owner_changed = item
+                .11
+                .and_then(crate::billboard::BillboardCard::follows)
+                .is_some_and(|o| card_owners.get(o).is_ok_and(|v| v.is_changed()));
+            if owner_changed {
+                eval_part(&ctx, item);
+            }
         }
         if !unmarked_scratch.is_empty() {
             let mut all = parts.p0();
@@ -376,35 +402,49 @@ pub(super) fn apply_model_visibility(
     // A building's MLIQ surfaces, on this frame's PVS: the flood's visit callback links a visited
     // group into the liquid list `0xc7cafc` (`0x685f66`), and the liquid pass unlinks each one it
     // draws (`0x684e21`), so a pool draws only in a frame its group is visited.
-    for (gv, mut vis, xf, aabb, exterior, tag) in &mut group_only {
-        if scene_still && !gv.is_changed() && !xf.is_changed() {
-            continue;
-        }
-        let inst = instances.get(gv.instance).ok();
-        let portal_ok = !m.portal_cull || inst.is_none_or(|i| gv.drawn_by(i));
-        // The same exterior-window term as the submesh walk.
-        let exterior_ok =
-            !exterior || Some(gv.instance) == own_instance || gate.admits(&xf, aabb);
-        // A building's water rides the building's toggle: the reference's WMO liquid drain
-        // `0x684cd0` gates on the "Map objects" bit `[0xc7b2a4] & 0x100`, while the three ADT
-        // drains test the "Water" bit `0x1000000`. ADT liquid must not take this toggle.
-        let toggled_on = m.kind_visible[kind_index(ModelKind::Wmo)];
-        let want = if portal_ok && exterior_ok && toggled_on {
-            Visibility::Inherited
-        } else {
-            Visibility::Hidden
-        };
-        if *vis != want {
-            *vis = want;
-        }
-        // The reference's WMO liquid pass pushes interior fog under the same `[0xca7f00]` as the
-        // geometry. `liquid.wgsl` ANDs it with the surface's own class.
-        if let Some(mut tag) = tag {
-            let on = inst.is_some_and(|i| gv.interior_fogged_by(i));
-            let bits = crate::mesh_tag::with_interior_fog(tag.0, on);
-            if tag.0 != bits {
-                tag.0 = bits;
+    let eval_group =
+        |(gv, mut vis, xf, aabb, exterior, tag): (
+            Ref<WmoGroupVis>,
+            Mut<Visibility>,
+            Ref<GlobalTransform>,
+            Option<&Aabb>,
+            bool,
+            Option<Mut<MeshTag>>,
+        )| {
+            let inst = instances.get(gv.instance).ok();
+            let portal_ok = !m.portal_cull || inst.is_none_or(|i| gv.drawn_by(i));
+            // The same exterior-window term as the submesh walk.
+            let exterior_ok =
+                !exterior || Some(gv.instance) == own_instance || gate.admits(&xf, aabb);
+            // A building's water rides the building's toggle: the reference's WMO liquid drain
+            // `0x684cd0` gates on the "Map objects" bit `[0xc7b2a4] & 0x100`, while the three ADT
+            // drains test the "Water" bit `0x1000000`. ADT liquid must not take this toggle.
+            let toggled_on = m.kind_visible[kind_index(ModelKind::Wmo)];
+            let want = if portal_ok && exterior_ok && toggled_on {
+                Visibility::Inherited
+            } else {
+                Visibility::Hidden
+            };
+            if *vis != want {
+                *vis = want;
             }
+            // The reference's WMO liquid pass pushes interior fog under the same `[0xca7f00]` as
+            // the geometry. `liquid.wgsl` ANDs it with the surface's own class.
+            if let Some(mut tag) = tag {
+                let on = inst.is_some_and(|i| gv.interior_fogged_by(i));
+                let bits = crate::mesh_tag::with_interior_fog(tag.0, on);
+                if tag.0 != bits {
+                    tag.0 = bits;
+                }
+            }
+        };
+    if scene_still {
+        for item in group_only.p1().iter_mut() {
+            eval_group(item);
+        }
+    } else {
+        for item in group_only.p0().iter_mut() {
+            eval_group(item);
         }
     }
 }

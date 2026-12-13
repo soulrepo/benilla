@@ -209,6 +209,7 @@ pub(super) fn clear_booth_rig(commands: &mut Commands, root: Entity) {
     commands.entity(root).remove::<(
         AnimationPlayer,
         AnimationGraphHandle,
+        crate::creature_anim::lod::ParkedGraph,
         benilla_assets::ModelAnimations,
         benilla_world::rig_anim::GlobalSeqDrive,
         benilla_world::rig_anim::RigPose,

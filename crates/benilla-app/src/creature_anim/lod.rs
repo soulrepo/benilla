@@ -14,6 +14,7 @@
 use bevy::app::AnimationSystems;
 use bevy::camera::primitives::{Frustum, Sphere as CullSphere};
 use bevy::ecs::entity::EntityHashMap;
+use bevy::ecs::world::EntityWorldMut;
 use bevy::prelude::*;
 
 use benilla_assets::WmoModel;
@@ -27,6 +28,30 @@ use benilla_world::wmo_portal::{room_pvs_visible, UnitWmoRoom, WmoPortalInstance
 use benilla_world::rig_anim::{AnimParked, RigPose};
 
 use crate::portrait::StageRig;
+
+/// Holds an entity's [`AnimationGraphHandle`] while its animation is parked so Bevy's
+/// `advance_animations` (which walks every node of the graph every frame) skips it completely.
+#[derive(Component)]
+pub(crate) struct ParkedGraph(pub AnimationGraphHandle);
+
+/// Marks an equipped prop whose own [`RigPose`] loops its idle animation; its
+/// [`AnimationGraphHandle`] can park alongside [`AnimParked`] without affecting unit drivers.
+#[derive(Component)]
+pub(crate) struct EquippedPropRig;
+
+/// Moves [`AnimationGraphHandle`] into [`ParkedGraph`] if present.
+pub(crate) fn park_animation_graph(mut e: EntityWorldMut) {
+    if let Some(graph) = e.take::<AnimationGraphHandle>() {
+        e.insert(ParkedGraph(graph));
+    }
+}
+
+/// Restores [`AnimationGraphHandle`] from [`ParkedGraph`] if present.
+pub(crate) fn unpark_animation_graph(mut e: EntityWorldMut) {
+    if let Some(parked) = e.take::<ParkedGraph>() {
+        e.insert(parked.0);
+    }
+}
 
 /// Time out of view before a rig parks, so a camera swing does not churn; waking is instant.
 const PARK_AFTER_SECS: f32 = 0.5;
@@ -62,6 +87,7 @@ pub(super) fn gate_rig_animation(
             Has<Embodied>,
             Option<&MountBody>,
             Option<&UnitWmoRoom>,
+            Has<EquippedPropRig>,
         ),
         // Every rig, driver or not: a GameObject rig's looping player is its whole animation.
         // Doodads and booth stages are left out: their own gates own their `AnimParked`, and two
@@ -97,7 +123,7 @@ pub(super) fn gate_rig_animation(
     *frame_tick = frame_tick.wrapping_add(1);
     let tick = *frame_tick;
     let now = time.elapsed_secs();
-    for (entity, tf, mut rig, radius, parked, is_self, mount, room) in &mut rigs {
+    for (entity, tf, mut rig, radius, parked, is_self, mount, room, is_prop) in &mut rigs {
         let exempt =
             disabled || is_self || mount.is_some_and(|m| self_hosts.get(m.host).unwrap_or(false));
         let visible = exempt
@@ -128,7 +154,11 @@ pub(super) fn gate_rig_animation(
         if visible {
             out_since.remove(&entity);
             let skip = if parked {
-                commands.entity(entity).remove::<AnimParked>();
+                let mut ec = commands.entity(entity);
+                ec.remove::<AnimParked>();
+                if is_prop {
+                    ec.queue(unpark_animation_graph);
+                }
                 false
             } else if exempt || rig.pose_dirty {
                 false
@@ -156,7 +186,11 @@ pub(super) fn gate_rig_animation(
                 let since = *out_since.entry(entity).or_insert(now);
                 if now - since >= PARK_AFTER_SECS {
                     out_since.remove(&entity);
-                    commands.entity(entity).insert(AnimParked);
+                    let mut ec = commands.entity(entity);
+                    ec.insert(AnimParked);
+                    if is_prop {
+                        ec.queue(park_animation_graph);
+                    }
                 }
             }
         }

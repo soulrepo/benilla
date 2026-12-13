@@ -603,10 +603,11 @@ pub fn spawn_model_entities(
                 blend,
             });
         }
-        // Static world parts that never move, billboard, or animate alpha skip per-frame
-        // `apply_model_visibility` reactive scans; non-fading opaque/cutout parts also never enter
-        // water-side blend classification.
-        if !entity_hosted && sub.billboard.is_none() && sub.alpha_anim.is_none() {
+        // Static world parts that never translate (including static-pivot billboards and static
+        // `MatAnim` doodads — `MatAnim` changes are handled by their own narrow query in
+        // `apply_model_visibility`) skip per-frame reactive scans; non-fading opaque/cutout parts
+        // also never enter water-side blend classification.
+        if !entity_hosted && (sub.billboard.is_none() || card_owner.is_none()) {
             commands
                 .entity(entity)
                 .insert(crate::model_render::StaticWorldVisPart);

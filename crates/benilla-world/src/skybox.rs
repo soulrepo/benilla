@@ -271,6 +271,7 @@ fn build_skybox(
                 Visibility::Hidden, // `apply_skybox_visibility` turns on exactly the wanted one
                 // The crossfade's alpha (bits 0..=5), written only by `apply_skybox_visibility`.
                 MeshTag(crate::mesh_tag::spawn_tag(0, 1.0)),
+                crate::model_render::NeverWaterBlend,
                 SkyboxPart {
                     path: path.to_string(),
                     steady: pair.steady,

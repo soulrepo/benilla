@@ -504,6 +504,7 @@ fn hold_scene(
     if held {
         model
             .insert((Visibility::Hidden, benilla_world::rig_anim::AnimParked))
+            .queue(crate::creature_anim::lod::park_animation_graph)
             .entry::<AnimationPlayer>()
             .and_modify(|mut player| {
                 for (_, active) in player.playing_animations_mut() {
@@ -513,7 +514,8 @@ fn hold_scene(
     } else {
         model
             .insert(Visibility::Visible)
-            .remove::<benilla_world::rig_anim::AnimParked>();
+            .remove::<benilla_world::rig_anim::AnimParked>()
+            .queue(crate::creature_anim::lod::unpark_animation_graph);
     }
     for child in children(root) {
         commands
@@ -1947,17 +1949,30 @@ pub(super) fn pace_glue_clock(
     time: Res<Time>,
     booths: Res<Booths>,
     scene: Option<ResMut<CreateScene>>,
+    mut last_hidden: Local<Option<(Entity, Entity, Option<Entity>)>>,
 ) {
     let Some(mut scene) = scene else {
+        *last_hidden = None;
         return;
     };
+    let character = booths.0.get(GLUE_SLOT).map(|b| b.root);
+    if preview.hidden
+        && !preview.is_changed()
+        && !scene.is_changed()
+        && !booths.is_changed()
+        && *last_hidden == Some((scene.root, scene.pet_root, character))
+    {
+        return;
+    }
     let delta = time.delta_secs();
     let step_ms = if preview.hidden {
         0
     } else {
         benilla_ui::widget::pane_clock_step_ms(delta)
     };
-    scene.clock_ms += step_ms;
+    if step_ms != 0 {
+        scene.clock_ms += step_ms;
+    }
     let clock = benilla_world::rig_anim::SceneClock(scene.clock_ms as f64 / 1000.0);
     // A player advances by `delta · speed` (`advance_animations`), so this speed makes it step by
     // the clock's own whole milliseconds, and 0 holds it.
@@ -1972,14 +1987,15 @@ pub(super) fn pace_glue_clock(
         if preview.hidden {
             commands
                 .entity(root)
-                .insert(benilla_world::rig_anim::AnimParked);
+                .insert(benilla_world::rig_anim::AnimParked)
+                .queue(crate::creature_anim::lod::park_animation_graph);
         } else {
             commands
                 .entity(root)
-                .remove::<benilla_world::rig_anim::AnimParked>();
+                .remove::<benilla_world::rig_anim::AnimParked>()
+                .queue(crate::creature_anim::lod::unpark_animation_graph);
         }
     }
-    let character = booths.0.get(GLUE_SLOT).map(|b| b.root);
     // Through commands, not a query: the stage's three roots are all it touches, and a query of
     // every player would share its access with each world animation system. Each root carries the
     // stage's clock, which its global sequences and its materials read; a parked scene's root
@@ -1998,6 +2014,11 @@ pub(super) fn pace_glue_clock(
                 }
             });
     }
+    *last_hidden = if preview.hidden {
+        Some((scene.root, scene.pet_root, character))
+    } else {
+        None
+    };
 }
 
 /// Stand the select screen's pet on scene attachment 1 (the reference's secondary model,
