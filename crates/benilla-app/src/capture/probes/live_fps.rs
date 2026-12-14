@@ -119,8 +119,8 @@ type ScreenParams<'w, 's> = (
     Option<Res<'w, crate::perf::WgpuCensusShared>>,
     // Every camera, for `views=`: active views, each its own pass set.
     Query<'w, 's, &'static Camera>,
-    // The UI's live texture-identity runs (`ui_batches=`): one `Mesh2d` draw each in the 2D pass.
-    Query<'w, 's, (), With<crate::ui_pass::UiQuadBatch>>,
+    // The UI's live texture-identity runs (`ui_batches=`): direct stream runs in the 2D pass.
+    Option<Res<'w, crate::ui_stream::UiQuadStream>>,
     // Every view-visible `Mesh3d` by lane (`vis_terrain/model/liquid/other=`); `drawn=` counts
     // model submeshes only, and terrain is one entity per ADT chunk.
     Query<
@@ -600,7 +600,7 @@ fn drive_live_fps(
                 seen.uv_anims,
                 seen.tint_anims,
                 cameras.iter().filter(|c| c.is_active).count(),
-                ui_batches.iter().count(),
+                ui_batches.as_deref().map_or(0, crate::ui_stream::UiQuadStream::run_count),
                 vis = {
                     let mut n = [0usize; 4];
                     // Model parts in the transparent pass (M2 `Blend`), which never batch.

@@ -159,6 +159,7 @@ mod ui_net;
 mod ui_panes;
 mod ui_party;
 mod ui_pass;
+mod ui_stream;
 mod ui_pet;
 mod ui_pet_book;
 mod ui_pet_stats;

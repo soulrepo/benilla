@@ -4,10 +4,11 @@
 
 use bevy::prelude::*;
 
-/// Register the four shaders under `embedded://benilla_app/shaders/…`; added after `DefaultPlugins`
+/// Register the five shaders under `embedded://benilla_app/shaders/…`; added after `DefaultPlugins`
 /// creates the registry it fills.
 pub(crate) fn plugin(app: &mut App) {
     bevy::asset::embedded_asset!(app, "shaders/ui_quad.wgsl");
+    bevy::asset::embedded_asset!(app, "shaders/ui_stream.wgsl");
     bevy::asset::embedded_asset!(app, "shaders/ui_gamma.wgsl");
     bevy::asset::embedded_asset!(app, "shaders/ui_node_gamma.wgsl");
     bevy::asset::embedded_asset!(app, "shaders/ui_slice_gamma.wgsl");
@@ -45,7 +46,34 @@ mod tests {
                  `shaders::plugin`, or was registered from a file that is not directly under src/"
             );
         }
-        assert_eq!(found, 4, "the game's shader set changed size");
+        assert_eq!(found, 5, "the game's shader set changed size");
+    }
+
+    #[test]
+    fn the_ui_stream_shader_validates_and_translates() {
+        let src = include_str!("shaders/ui_stream.wgsl");
+        let module = naga::front::wgsl::parse_str(src)
+            .unwrap_or_else(|e| panic!("ui_stream.wgsl failed to parse: {}", e.emit_to_string(src)));
+        let info = naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::default(),
+        )
+        .validate(&module)
+        .unwrap_or_else(|e| panic!("ui_stream.wgsl failed to validate: {e:?}"));
+        #[cfg(target_os = "macos")]
+        naga::back::msl::write_string(
+            &module,
+            &info,
+            &naga::back::msl::Options {
+                lang_version: (2, 4),
+                ..Default::default()
+            },
+            &naga::back::msl::PipelineOptions::default(),
+        )
+        .unwrap_or_else(|e| panic!("ui_stream.wgsl failed to translate to MSL: {e:?}"));
+        #[cfg(not(target_os = "macos"))]
+        naga::back::spv::write_vec(&module, &info, &naga::back::spv::Options::default(), None)
+            .unwrap_or_else(|e| panic!("ui_stream.wgsl failed to translate to SPIR-V: {e:?}"));
     }
 
     /// Every `.wgsl` file under `dir` of the embedded source, as the asset server would serve it.
