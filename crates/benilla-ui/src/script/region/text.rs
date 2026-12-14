@@ -72,6 +72,13 @@ fn store_text(lua: &Lua, rh: crate::widget::RegionHandle, text: Option<String>) 
     // The grammar rewrite and the separator pass run before the same-text test (`0x771d98`,
     // `0x771d9f`, `0x771dea`).
     let text = text.map(|t| model.localized_text(t));
+    // Short-circuit identical text when no active alpha gradient needs clearing: avoids dirtying
+    // `region_data` (which wakes `PaintCache`) and skips redundant measure/layout touches.
+    match model.region_data.get(&rh) {
+        Some(existing) if existing.text == text && existing.alpha_gradient.is_none() => return,
+        None if text.is_none() => return,
+        _ => {}
+    }
     let data = model.region_data.entry(rh).or_default();
     let was_shown = data.text.as_deref().is_some_and(|t| !t.is_empty());
     let same = data.text == text;

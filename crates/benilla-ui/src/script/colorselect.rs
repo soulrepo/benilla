@@ -19,6 +19,24 @@ use crate::widget::{ColorSelectState, FrameHandle, KindState, RegionHandle};
 /// Registry key of the ColorSelect method table (the MAXCSTACK discipline: a Lua-side root).
 pub(super) const REG_COLORSELECT_METHODS: &str = "__benilla_colorselect_methods";
 
+/// Read-only access to a frame's ColorSelect state, leaving `PaintCache` clean.
+fn with_colorselect_ref<T>(
+    lua: &Lua,
+    this: &Table,
+    f: impl FnOnce(&ColorSelectState) -> T,
+) -> mlua::Result<T> {
+    let h = frame_handle_of(lua, this)?;
+    let model = lua.app_data_ref::<Model>().expect("model app_data");
+    let frame = model
+        .arena
+        .frame(h)
+        .ok_or_else(|| mlua::Error::runtime("stale frame handle"))?;
+    match &frame.kind_state {
+        KindState::ColorSelect(s) => Ok(f(s)),
+        _ => Err(mlua::Error::runtime(crate::script::object::ERR_WRONG_TYPE)),
+    }
+}
+
 /// Run `f` over a frame's ColorSelect state under one short write borrow; errors if `this` is not
 /// a live ColorSelect, as the method table is a plain Lua value a caller can misapply.
 fn with_colorselect<T>(
@@ -209,7 +227,7 @@ fn install_slot_texture(
     m.set(
         getter,
         lua.create_function(move |lua, this: Table| {
-            let existing = with_colorselect(lua, &this, |s| slot.get(s))?;
+            let existing = with_colorselect_ref(lua, &this, |s| slot.get(s))?;
             let id = {
                 let mut model = lua.app_data_mut::<Model>().expect("model app_data");
                 existing.map(|rh| model.region_id(rh))
@@ -246,7 +264,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     )?;
     m.set(
         "GetColorRGB",
-        lua.create_function(|lua, this: Table| with_colorselect(lua, &this, |s| s.rgb_f64()))?,
+        lua.create_function(|lua, this: Table| with_colorselect_ref(lua, &this, |s| s.rgb_f64()))?,
     )?;
     m.set(
         "SetColorHSV",
@@ -265,7 +283,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         "GetColorHSV",
         // The three stored floats widened (`0x78ea9c`-`0x78eacd`): hue in degrees, unclamped.
         lua.create_function(|lua, this: Table| {
-            with_colorselect(lua, &this, |c| {
+            with_colorselect_ref(lua, &this, |c| {
                 let [h, s, v] = c.hsv.map(f64::from);
                 (h, s, v)
             })

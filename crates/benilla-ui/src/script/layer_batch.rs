@@ -25,20 +25,19 @@ pub(super) struct BatchQuad {
 
 /// Sort every batch of `quads` (in list order, so each batch's run is contiguous) as `0x7731a0`
 /// does: each batch's quads trade places and keys, so the list stays ascending.
-pub(super) fn sort_batches(out: &mut [ExtractedQuad], quads: &[BatchQuad]) {
-    let mut scratch = Scratch::default();
+pub(super) fn sort_batches(out: &mut [ExtractedQuad], quads: &[BatchQuad], scratch: &mut Scratch) {
     for run in quads.chunk_by(|a, b| a.batch == b.batch) {
         // Distinct keys in order are where the CRT leaves them; ties it reorders even sorted.
         if run.windows(2).all(|w| w[0].rank < w[1].rank) {
             continue;
         }
-        sort_batch(out, run, &mut scratch);
+        sort_batch(out, run, scratch);
     }
 }
 
 /// The buffers a frame's batch sorts share, allocated once and only if a batch needs sorting.
 #[derive(Default)]
-struct Scratch {
+pub(super) struct Scratch {
     keys: Vec<u64>,
     perm: Vec<usize>,
     stack: Vec<(usize, usize)>,

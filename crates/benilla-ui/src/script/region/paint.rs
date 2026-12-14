@@ -24,9 +24,16 @@ pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
             let Some(alpha) = lua.coerce_number(alpha)? else {
                 return Err(usage(lua, &this, "SetAlpha(alpha)"));
             };
+            let byte = crate::color::wrap_alpha_byte(alpha);
             let mut model = lua.app_data_mut::<Model>().expect("model");
-            model.region_data.entry(rh).or_default().alpha =
-                Some(crate::color::wrap_alpha_byte(alpha));
+            if model
+                .region_data
+                .get(&rh)
+                .is_some_and(|d| d.alpha == Some(byte))
+            {
+                return Ok(());
+            }
+            model.region_data.entry(rh).or_default().alpha = Some(byte);
             Ok(())
         })?,
     )?;
@@ -58,6 +65,19 @@ pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
                 let c = crate::script::object::colour_args(lua, &r, &g, &b, &a);
                 let rh = region_handle_of(lua, &this)?;
                 let mut model = lua.app_data_mut::<Model>().expect("model");
+                if let Some(d) = model.region_data.get(&rh) {
+                    let target = if given {
+                        c
+                    } else {
+                        c.with_alpha(d.vertex_color_or_white().a)
+                    };
+                    if d.gradient.is_none()
+                        && d.vertex_color == Some(target)
+                        && !d.font_mask.has(super::super::FontMask::COLOR)
+                    {
+                        return Ok(());
+                    }
+                }
                 let d = model.region_data.entry(rh).or_default();
                 let kept = d.vertex_color_or_white().a;
                 d.set_vertex_color(Some(if given { c } else { c.with_alpha(kept) }));
@@ -171,7 +191,9 @@ pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
             let on = crate::script::binding_abi::bool_or_default(args.next().as_ref(), true);
             let rh = region_handle_of(lua, &this)?;
             let mut model = lua.app_data_mut::<Model>().expect("model");
-            model.region_data.entry(rh).or_default().desaturated = on;
+            if model.region_data.get(&rh).is_some_and(|d| d.desaturated) != on {
+                model.region_data.entry(rh).or_default().desaturated = on;
+            }
             // 1, not true: the reference pushes the number 1 (`0x6f3810`).
             Ok(Value::Number(1.0))
         })?,
@@ -254,7 +276,14 @@ pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
                 return Err(usage(lua, &this, "SetBlendMode(\"mode\")"));
             };
             let mut model = lua.app_data_mut::<Model>().expect("model");
-            model.region_data.entry(rh).or_default().blend = blend;
+            if model
+                .region_data
+                .get(&rh)
+                .map_or(BlendMode::default(), |d| d.blend)
+                != blend
+            {
+                model.region_data.entry(rh).or_default().blend = blend;
+            }
             Ok(())
         })?,
     )?;
@@ -285,11 +314,18 @@ pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
             // `GetBoolOrDefault` (`0x6f1c10`) with default 1 (`0x79c10e`): a bare call sets it.
             let on = crate::script::binding_abi::bool_or_default(args.front(), true);
             let mut model = lua.app_data_mut::<Model>().expect("model");
-            model
+            if model
                 .region_data
-                .entry(rh)
-                .or_default()
-                .tex_coord_modifies_rect = on;
+                .get(&rh)
+                .is_some_and(|d| d.tex_coord_modifies_rect)
+                != on
+            {
+                model
+                    .region_data
+                    .entry(rh)
+                    .or_default()
+                    .tex_coord_modifies_rect = on;
+            }
             Ok(())
         })?,
     )?;
@@ -325,11 +361,7 @@ pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
             };
             let mut model = lua.app_data_mut::<Model>().expect("model");
             let drew = model.region_draws(rh);
-            let relayered = model
-                .arena
-                .region_mut(rh)
-                .map(|r| std::mem::replace(&mut r.draw_layer, dl) != dl)
-                .unwrap_or(false);
+            let relayered = model.arena.set_region_draw_layer(rh, dl);
             model.note_region_registered(rh, drew, relayered);
             Ok(())
         })?,
@@ -374,12 +406,14 @@ pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
                 ]),
                 _ => return Err(usage(lua, &this, TEX_COORD_USAGE)),
             };
-            lua.app_data_mut::<Model>()
-                .expect("model")
+            let mut model = lua.app_data_mut::<Model>().expect("model");
+            if model
                 .region_data
-                .entry(rh)
-                .or_default()
-                .tex_coords = Some(coords);
+                .get(&rh)
+                .is_none_or(|d| d.tex_coords != Some(coords))
+            {
+                model.region_data.entry(rh).or_default().tex_coords = Some(coords);
+            }
             Ok(())
         })?,
     )?;
@@ -590,17 +624,29 @@ fn set_texture(
     let loaded = {
         let mut model = lua.app_data_mut::<Model>().expect("model");
         // SetTexture drops any portrait mask and live-unit binding.
-        let data = model.region_data.entry(rh).or_default();
-        data.circular = false;
-        data.portrait_unit = None;
+        if model
+            .region_data
+            .get(&rh)
+            .is_some_and(|d| d.circular || d.portrait_unit.is_some())
+        {
+            let data = model.region_data.entry(rh).or_default();
+            data.circular = false;
+            data.portrait_unit = None;
+        }
         if colour_form {
             // g and b are a bare `lua_tonumber`, and alpha is `lua_isnumber`-gated with default 1.
             // The solid writes the one texture slot (`+0xcc`), so it clears a file; neither form
             // touches the vertex colour (`+0xb8`) or the shader slot, so a tint and a grey outlive
             // the art.
             let fill = crate::script::object::colour_args(lua, &arg, &g, &b, &a);
-            model.set_texel(rh, TexSet::Fill(fill));
-            model.note_art(rh);
+            if model
+                .region_data
+                .get(&rh)
+                .is_none_or(|d| d.tex.fill() != Some(fill))
+            {
+                model.set_texel(rh, TexSet::Fill(fill));
+                model.note_art(rh);
+            }
             true
         } else {
             let name = match &arg {

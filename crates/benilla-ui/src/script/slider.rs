@@ -21,7 +21,7 @@ use crate::widget::{
 
 pub(super) const REG_SLIDER_METHODS: &str = "__benilla_slider_methods";
 
-/// Read a frame's Slider state under a shared borrow; errors unless `this` is a live Slider.
+/// Read-only access to a frame's Slider state under one short borrow, leaving `PaintCache` clean.
 pub(super) fn with_slider_ref<T>(
     lua: &Lua,
     this: &Table,
@@ -39,8 +39,8 @@ pub(super) fn with_slider_ref<T>(
     }
 }
 
-/// Run `f` over a frame's Slider state under one short write borrow; errors unless `this` is a live
-/// Slider, since a caller can lift the method table onto another frame.
+/// Run `f` over a frame's Slider state under one short write borrow, marking the frame paint-dirty
+/// only when its painted thumb state (`min`, `max`, `value`, `vertical`) actually changes.
 pub(super) fn with_slider<T>(
     lua: &Lua,
     this: &Table,
@@ -48,14 +48,35 @@ pub(super) fn with_slider<T>(
 ) -> mlua::Result<T> {
     let h = frame_handle_of(lua, this)?;
     let mut model = lua.app_data_mut::<Model>().expect("model app_data");
-    let frame = model
-        .arena
-        .frame_mut(h)
-        .ok_or_else(|| mlua::Error::runtime("stale frame handle"))?;
-    match &mut frame.kind_state {
-        KindState::Slider(s) => Ok(f(s)),
-        _ => Err(mlua::Error::runtime(crate::script::object::ERR_WRONG_TYPE)),
+    let (out, painted_changed) = {
+        let frame = model
+            .arena
+            .frame_mut_untracked(h)
+            .ok_or_else(|| mlua::Error::runtime("stale frame handle"))?;
+        match &mut frame.kind_state {
+            KindState::Slider(s) => {
+                let before = (
+                    s.min.to_bits(),
+                    s.max.to_bits(),
+                    s.value.to_bits(),
+                    s.vertical,
+                );
+                let out = f(s);
+                let after = (
+                    s.min.to_bits(),
+                    s.max.to_bits(),
+                    s.value.to_bits(),
+                    s.vertical,
+                );
+                (out, before != after)
+            }
+            _ => return Err(mlua::Error::runtime(crate::script::object::ERR_WRONG_TYPE)),
+        }
+    };
+    if painted_changed {
+        model.arena.mark_paint_dirty(h);
     }
+    Ok(out)
 }
 
 /// Install `incoming` as the thumb on `layer`, or clear it, through `0x789860`: the same texture
@@ -133,7 +154,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         lua.create_function(|lua, (this, min, max): (Table, Value, Value)| {
             // Both `lua_isnumber` (`0x790832`, `0x790843`) else
             // `Usage: %s:SetMinMaxValues(min, max)` (`0x87b160`).
-            with_slider(lua, &this, |_| ())?;
+            with_slider_ref(lua, &this, |_| ())?;
             let line = "SetMinMaxValues(min, max)";
             let min = binding_abi::method_number(lua, &this, min, line)? as f32;
             let max = binding_abi::method_number(lua, &this, max, line)? as f32;
@@ -191,7 +212,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         // the step, then re-pushes the range as `SetMinMaxValues` does, so a held value moved onto
         // the new step fires `OnValueChanged`.
         lua.create_function(|lua, (this, step): (Table, Value)| {
-            with_slider(lua, &this, |_| ())?;
+            with_slider_ref(lua, &this, |_| ())?;
             let step = binding_abi::method_number(lua, &this, step, "SetValueStep(value)")? as f32;
             let changed = with_slider(lua, &this, |s| s.set_value_step(step))?;
             fire_value_changed(lua, &this, changed)
@@ -279,7 +300,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     m.set(
         "GetThumbTexture",
         lua.create_function(|lua, this: Table| {
-            let thumb = with_slider(lua, &this, |s| s.thumb)?;
+            let thumb = with_slider_ref(lua, &this, |s| s.thumb)?;
             let id = {
                 let mut model = lua.app_data_mut::<Model>().expect("model app_data");
                 thumb.map(|rh| model.region_id(rh))

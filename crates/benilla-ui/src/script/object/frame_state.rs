@@ -117,7 +117,7 @@ pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
                 "SetID(ID)",
             )?));
             let mut model = lua.app_data_mut::<Model>().expect("model");
-            if let Some(f) = model.arena.frame_mut(h) {
+            if let Some(f) = model.arena.frame_mut_untracked(h) {
                 f.wow_id = id;
             }
             Ok(())
@@ -629,12 +629,22 @@ pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
                     .unwrap_or(DrawLayer::Artwork);
                 let h = frame_handle_of(lua, &this)?;
                 let mut model = lua.app_data_mut::<Model>().expect("model");
-                if let Some(frame) = model.arena.frame_mut(h) {
-                    let bit = 1u8 << l.index();
-                    if disable {
-                        frame.disabled_layers |= bit;
+                let bit = 1u8 << l.index();
+                let changed = model.arena.frame(h).is_some_and(|frame| {
+                    let next = if disable {
+                        frame.disabled_layers | bit
                     } else {
-                        frame.disabled_layers &= !bit;
+                        frame.disabled_layers & !bit
+                    };
+                    next != frame.disabled_layers
+                });
+                if changed {
+                    if let Some(frame) = model.arena.frame_mut(h) {
+                        if disable {
+                            frame.disabled_layers |= bit;
+                        } else {
+                            frame.disabled_layers &= !bit;
+                        }
                     }
                 }
                 Ok(())

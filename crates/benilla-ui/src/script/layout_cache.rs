@@ -202,7 +202,7 @@ impl super::UiScript {
             model.note_authored_size(h);
         }
         if seat_position || seat_size {
-            if let Some(f) = model.arena.frame_mut(h) {
+            if let Some(f) = model.arena.frame_mut_untracked(h) {
                 f.user_placed = true;
             }
         }
@@ -266,7 +266,7 @@ impl super::UiScript {
                 input.width = crate::layout::Len::Script(l.width);
                 input.height = crate::layout::Len::Script(l.height);
             }
-            if let Some(f) = model.arena.frame_mut(h) {
+            if let Some(f) = model.arena.frame_mut_untracked(h) {
                 f.user_placed = true;
             }
             model.invalidate_frame(h, changed);

@@ -15,8 +15,6 @@ use crate::widget::{KindState, ScrollingMessageState, Viewport};
 pub(crate) const REG_SCROLLINGMESSAGEFRAME_METHODS: &str =
     "__benilla_scrollingmessageframe_methods";
 
-/// A ScrollingMessageFrame's state for a [`Lua::create_app_function`] getter, argument 1 checked
-/// by the member prologue ([`crate::script::object::raw_frame_handle`]).
 fn raw_smf<'a>(
     model: &'a Model,
     vm: &mlua::benilla_lua::vm::Vm,
@@ -29,6 +27,25 @@ fn raw_smf<'a>(
         .ok_or_else(|| mlua::Error::runtime("stale frame handle"))?;
     match &frame.kind_state {
         KindState::ScrollingMessage(smf) => Ok(smf),
+        _ => Err(mlua::Error::runtime(crate::script::object::ERR_WRONG_TYPE)),
+    }
+}
+
+/// Run `f` over a ScrollingMessageFrame's state under one short read borrow, leaving paint
+/// dirty tracking untouched.
+fn with_smf_ref<T>(
+    lua: &Lua,
+    this: &Table,
+    f: impl FnOnce(&ScrollingMessageState) -> T,
+) -> mlua::Result<T> {
+    let h = frame_handle_of(lua, this)?;
+    let model = lua.app_data_ref::<Model>().expect("model app_data");
+    let frame = model
+        .arena
+        .frame(h)
+        .ok_or_else(|| mlua::Error::runtime("stale frame handle"))?;
+    match &frame.kind_state {
+        KindState::ScrollingMessage(smf) => Ok(f(smf)),
         _ => Err(mlua::Error::runtime(crate::script::object::ERR_WRONG_TYPE)),
     }
 }
@@ -79,7 +96,7 @@ fn with_viewport<T>(
 /// `PageUp` (`up`) or `PageDown` as [`ScrollingMessageState::page_up`] runs it, one step per
 /// call, so an `OnMessageScrollChanged` fires after each step that moved the anchor.
 fn page(lua: &Lua, this: &Table, up: bool) -> mlua::Result<()> {
-    let n = with_smf(lua, this, |smf| smf.lines_shown)?;
+    let n = with_smf_ref(lua, this, |smf| smf.lines_shown)?;
     let step = |smf: &mut ScrollingMessageState, v: Viewport, toward_top: bool| {
         if toward_top {
             smf.step_up(v)
@@ -324,7 +341,24 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
         lua.create_function(|lua, (this, args): (Table, MultiValue)| {
             // `GetBoolOrDefault` (`0x6f1c10`, `0x7939a0`) with default 1: a bare call enables.
             let on = crate::script::binding_abi::bool_or_default(args.front(), true);
-            with_smf(lua, &this, |smf| smf.fading_enabled = on)
+            let h = frame_handle_of(lua, &this)?;
+            let mut model = lua.app_data_mut::<Model>().expect("model app_data");
+            let frame = model
+                .arena
+                .frame_mut_untracked(h)
+                .ok_or_else(|| mlua::Error::runtime("stale frame handle"))?;
+            let changed = match &mut frame.kind_state {
+                KindState::ScrollingMessage(smf) => {
+                    let changed = smf.fading_enabled != on;
+                    smf.fading_enabled = on;
+                    changed
+                }
+                _ => return Err(mlua::Error::runtime(crate::script::object::ERR_WRONG_TYPE)),
+            };
+            if changed {
+                model.paint_dirty_frames.push(h);
+            }
+            Ok(())
         })?,
     )?;
     // 1 or nil, the 1.12 predicate shape (`0x793a40`).
