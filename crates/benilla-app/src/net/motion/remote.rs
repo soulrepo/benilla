@@ -916,7 +916,7 @@ pub(in crate::net) fn extrapolate_remote_units(
             }
             _ => true,
         };
-        if !idle_off
+        let stationary = !idle_off
             && !trace_enabled
             && !latched
             && rm.flags & move_flags::INTEGRATED == 0
@@ -924,15 +924,16 @@ pub(in crate::net) fn extrapolate_remote_units(
             && rm.pending.is_empty()
             && rm.vertical_velocity == 0.0
             && rm.speed == 0.0
-            && !rm.is_changed()
-            && !t.is_changed()
-            && store_calm
-            && twist.as_deref().is_none_or(|tw| tw.yaw_gap == 0.0)
-        {
+            && twist.as_deref().is_none_or(|tw| tw.yaw_gap == 0.0);
+        if stationary && !rm.is_changed() && !t.is_changed() && store_calm {
             active.remove(&e);
             return;
         }
-        active.insert(e);
+        if stationary {
+            active.remove(&e);
+        } else {
+            active.insert(e);
+        }
         apply_remote_step(
             e, t, rm, speeds, twist, latched, riding, guid, granted, net, store, None, ctx,
         );

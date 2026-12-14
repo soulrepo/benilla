@@ -105,10 +105,10 @@ pub fn pick_at_cursor(
     parts: &PickParts,
 ) -> Option<(Entity, Vec3, f32)> {
     let ray = camera.viewport_to_world(cam_tf, cursor).ok()?;
-    cast_pick_ray(ray, pickable, parts, false)
+    cast_pick_ray_impl(ray, pickable, parts, false, false)
         .into_iter()
         .next()
-        .map(|(e, hit)| (e, hit.point, hit.distance))
+        .map(|(e, _, hit)| (e, hit.point, hit.distance))
 }
 
 /// The identified cast: the entity pick set (parts, boxes, blob members) and every entity-less
@@ -169,36 +169,136 @@ pub fn pick_object_at_cursor(
         .next()
 }
 
-/// Cast `ray` against `pickable`'s resident geometry, nearest-first: one hit per entity (its
-/// nearest triangle), all of them with `all_hits`, else only the front one. Triangles test
-/// two-sided, and an entity with neither [`PickMesh`] nor [`PickBox`] is never hit.
+/// Two-pass mouse pick against `pickable`'s resident geometry (the reference's resolve
+/// `0x7089c0`): runs a single broad-phase scan over `pickable`, checks exact pass-1 geometry
+/// nearest-first, and only when pass 1 hits nothing and `allow_inflated` is true tests the
+/// inflated 1-model-unit halo on the already-filtered candidates (returning all pass-2 hits for
+/// priority ranking). Triangles test two-sided, and an entity with neither [`PickMesh`] nor
+/// [`PickBox`] is never hit.
 pub fn cast_pick_ray(
     ray: Ray3d,
     pickable: &HashSet<Entity>,
     parts: &PickParts,
-    all_hits: bool,
-) -> Vec<(Entity, RayHit)> {
-    cast_pick_ray_impl(ray, pickable, parts, all_hits, false)
-        .into_iter()
-        .map(|(e, _, hit)| (e, hit))
-        .collect()
-}
+    allow_inflated: bool,
+) -> (Option<(f32, Entity)>, Vec<(Entity, RayHit)>) {
+    thread_local! {
+        static TWO_PASS_CANDS: std::cell::RefCell<Vec<(f32, Option<f32>, Entity)>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let (origin, dir) = (ray.origin, *ray.direction);
+    TWO_PASS_CANDS.with(|cell| {
+        let mut cands = cell.borrow_mut();
+        cands.clear();
+        for &entity in pickable {
+            let Ok((mesh, gt, vis, aabb, is_box, blob)) = parts.get(entity) else {
+                continue;
+            };
+            if !vis.get() {
+                continue;
+            }
+            let (inflated_t, exact_t) = match (aabb, mesh, is_box, blob) {
+                (Some(aabb), _, _, Some(_))
+                | (Some(aabb), Some(_), _, None)
+                | (Some(aabb), None, true, None) => {
+                    if allow_inflated {
+                        let bound = Aabb {
+                            center: aabb.center,
+                            half_extents: aabb.half_extents + bevy::math::Vec3A::ONE,
+                        };
+                        let (imin, imax) = world_aabb(&bound, gt);
+                        let Some(it) = ray_aabb(origin, dir, imin, imax) else {
+                            continue;
+                        };
+                        let (emin, emax) = world_aabb(aabb, gt);
+                        let et = ray_aabb(origin, dir, emin, emax);
+                        (it, et)
+                    } else {
+                        let (emin, emax) = world_aabb(aabb, gt);
+                        let Some(et) = ray_aabb(origin, dir, emin, emax) else {
+                            continue;
+                        };
+                        (et, Some(et))
+                    }
+                }
+                (None, _, _, Some(_)) | (None, Some(_), _, None) => (0.0, Some(0.0)),
+                (_, None, _, None) => continue,
+            };
+            cands.push((inflated_t, exact_t, entity));
+        }
 
-/// [`cast_pick_ray`]'s generous second pass, mouse pick only (the reference's resolve `0x7089c0`,
-/// pass 2): every vertex moves out along its authored normal, raw, a halo of 1 model-unit times
-/// the part's scale; a part without normals stays exact-only, and a [`PickBox`] grows by the same
-/// unit. Returns every hit, for the caller to rank by the reference's pass-2 priority, not
-/// distance. Deviation: the broad bound is the mesh `Aabb` grown by 1 unit, not the reference's
-/// sequence-bounds sphere, because it can only err permissive.
-pub fn cast_pick_ray_inflated(
-    ray: Ray3d,
-    pickable: &HashSet<Entity>,
-    parts: &PickParts,
-) -> Vec<(Entity, RayHit)> {
-    cast_pick_ray_impl(ray, pickable, parts, true, true)
-        .into_iter()
-        .map(|(e, _, hit)| (e, hit))
-        .collect()
+        // Pass 1: exact geometry, nearest wins.
+        if cands.len() > 1 {
+            cands.sort_unstable_by(|a, b| {
+                a.1.unwrap_or(f32::INFINITY)
+                    .total_cmp(&b.1.unwrap_or(f32::INFINITY))
+            });
+        }
+        let mut best: Option<(f32, Entity)> = None;
+        for &(_, exact_t, entity) in cands.iter() {
+            let Some(entry) = exact_t else { break };
+            if best.is_some_and(|(bt, _)| bt < entry) {
+                break;
+            }
+            let Ok((mesh, gt, _, _, _, blob)) = parts.get(entity) else {
+                continue;
+            };
+            if let Some(blob) = blob {
+                for m in blob.0.iter() {
+                    let mgt = GlobalTransform::from(m.transform);
+                    if let Some(h) = ray_submesh(&m.geometry, &mgt, origin, dir, false) {
+                        if best.is_none_or(|(bt, _)| h.distance < bt) {
+                            best = Some((h.distance, entity));
+                        }
+                    }
+                }
+                continue;
+            }
+            let hit_dist = match mesh {
+                Some(m) => ray_submesh(&m.0, gt, origin, dir, false).map(|h| h.distance),
+                None => Some(entry),
+            };
+            if let Some(d) = hit_dist {
+                if best.is_none_or(|(bt, _)| d < bt) {
+                    best = Some((d, entity));
+                }
+            }
+        }
+        if best.is_some() || !allow_inflated {
+            return (best, Vec::new());
+        }
+
+        // Pass 2: inflated halo on the already-filtered broad-phase candidates.
+        let mut hits: Vec<(Entity, RayHit)> = Vec::new();
+        for &(entry, _, entity) in cands.iter() {
+            let Ok((mesh, gt, _, _, _, blob)) = parts.get(entity) else {
+                continue;
+            };
+            if let Some(blob) = blob {
+                for m in blob.0.iter() {
+                    let mgt = GlobalTransform::from(m.transform);
+                    if let Some(h) = ray_submesh(&m.geometry, &mgt, origin, dir, true) {
+                        hits.push((entity, h));
+                    }
+                }
+                continue;
+            }
+            let hit = match mesh {
+                Some(m) => ray_submesh(&m.0, gt, origin, dir, true),
+                None => Some(RayHit {
+                    point: origin + dir * entry,
+                    normal: -dir,
+                    distance: entry,
+                }),
+            };
+            if let Some(h) = hit {
+                hits.push((entity, h));
+            }
+        }
+        if hits.len() > 1 {
+            hits.sort_unstable_by(|a, b| a.1.distance.total_cmp(&b.1.distance));
+        }
+        (None, hits)
+    })
 }
 
 /// The entity walk; a blob hit carries its member's identity ([`PickBlob`]).
@@ -209,98 +309,105 @@ fn cast_pick_ray_impl(
     all_hits: bool,
     inflate: bool,
 ) -> Vec<(Entity, Option<Arc<WorldObject>>, RayHit)> {
+    thread_local! {
+        static PICK_CANDS: std::cell::RefCell<Vec<(f32, Entity)>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
     let (origin, dir) = (ray.origin, *ray.direction);
-    let mut candidates: Vec<(f32, Entity)> = Vec::new();
-    for &entity in pickable {
-        let Ok((mesh, gt, vis, aabb, is_box, blob)) = parts.get(entity) else {
-            continue;
-        };
-        if !vis.get() {
-            continue; // not drawn in any view this frame
-        }
-        // A blob's authored bound (`NoAutoAabb`) is its members' union; a blob with no bound is
-        // narrow-tested unconditionally, like a bound-less part.
-        let entry = match (aabb, mesh, is_box, blob) {
-            (Some(aabb), _, _, Some(_)) => {
-                let bound = if inflate {
-                    Aabb {
-                        center: aabb.center,
-                        half_extents: aabb.half_extents + bevy::math::Vec3A::ONE,
+    PICK_CANDS.with(|cell| {
+        let mut candidates = cell.borrow_mut();
+        candidates.clear();
+        for &entity in pickable {
+            let Ok((mesh, gt, vis, aabb, is_box, blob)) = parts.get(entity) else {
+                continue;
+            };
+            if !vis.get() {
+                continue; // not drawn in any view this frame
+            }
+            // A blob's authored bound (`NoAutoAabb`) is its members' union; a blob with no bound is
+            // narrow-tested unconditionally, like a bound-less part.
+            let entry = match (aabb, mesh, is_box, blob) {
+                (Some(aabb), _, _, Some(_)) => {
+                    let bound = if inflate {
+                        Aabb {
+                            center: aabb.center,
+                            half_extents: aabb.half_extents + bevy::math::Vec3A::ONE,
+                        }
+                    } else {
+                        *aabb
+                    };
+                    let (min, max) = world_aabb(&bound, gt);
+                    match ray_aabb(origin, dir, min, max) {
+                        Some(t) => t,
+                        None => continue,
                     }
-                } else {
-                    *aabb
-                };
-                let (min, max) = world_aabb(&bound, gt);
-                match ray_aabb(origin, dir, min, max) {
-                    Some(t) => t,
-                    None => continue,
                 }
-            }
-            (None, _, _, Some(_)) => 0.0,
-            (Some(aabb), Some(_), _, None) | (Some(aabb), None, true, None) => {
-                // The halo moves a vertex at most 1 model-unit in local space, so the bound grown
-                // by that never clips it.
-                let bound = if inflate {
-                    Aabb {
-                        center: aabb.center,
-                        half_extents: aabb.half_extents + bevy::math::Vec3A::ONE,
+                (None, _, _, Some(_)) => 0.0,
+                (Some(aabb), Some(_), _, None) | (Some(aabb), None, true, None) => {
+                    // The halo moves a vertex at most 1 model-unit in local space, so the bound grown
+                    // by that never clips it.
+                    let bound = if inflate {
+                        Aabb {
+                            center: aabb.center,
+                            half_extents: aabb.half_extents + bevy::math::Vec3A::ONE,
+                        }
+                    } else {
+                        *aabb
+                    };
+                    let (min, max) = world_aabb(&bound, gt);
+                    match ray_aabb(origin, dir, min, max) {
+                        Some(t) => t,
+                        None => continue,
                     }
-                } else {
-                    *aabb
-                };
-                let (min, max) = world_aabb(&bound, gt);
-                match ray_aabb(origin, dir, min, max) {
-                    Some(t) => t,
-                    None => continue,
                 }
-            }
-            (None, Some(_), _, None) => 0.0,
-            // No pick geometry (a liquid surface), or a `PickBox` with no bound: not pickable.
-            (_, None, _, None) => continue,
-        };
-        candidates.push((entry, entity));
-    }
-    candidates.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
-    let mut hits: Vec<(Entity, Option<Arc<WorldObject>>, RayHit)> = Vec::new();
-    let mut best = f32::INFINITY;
-    for (entry, entity) in candidates {
-        if !all_hits && best < entry {
-            break; // every remaining box starts beyond the confirmed nearest hit
+                (None, Some(_), _, None) => 0.0,
+                // No pick geometry (a liquid surface), or a `PickBox` with no bound: not pickable.
+                (_, None, _, None) => continue,
+            };
+            candidates.push((entry, entity));
         }
-        let Ok((mesh, gt, _, _, _, blob)) = parts.get(entity) else {
-            continue;
-        };
-        if let Some(blob) = blob {
-            // The hit is the member under the cursor, cast at the member's own world pose.
-            for m in blob.0.iter() {
-                let gt = GlobalTransform::from(m.transform);
-                if let Some(h) = ray_submesh(&m.geometry, &gt, origin, dir, inflate) {
-                    best = best.min(h.distance);
-                    hits.push((entity, Some(m.object.clone()), h));
+        candidates.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        let mut hits: Vec<(Entity, Option<Arc<WorldObject>>, RayHit)> = Vec::new();
+        let mut best = f32::INFINITY;
+        for &(entry, entity) in candidates.iter() {
+            if !all_hits && best < entry {
+                break; // every remaining box starts beyond the confirmed nearest hit
+            }
+            let Ok((mesh, gt, _, _, _, blob)) = parts.get(entity) else {
+                continue;
+            };
+            if let Some(blob) = blob {
+                // The hit is the member under the cursor, cast at the member's own world pose.
+                for m in blob.0.iter() {
+                    let gt = GlobalTransform::from(m.transform);
+                    if let Some(h) = ray_submesh(&m.geometry, &gt, origin, dir, inflate) {
+                        best = best.min(h.distance);
+                        hits.push((entity, Some(m.object.clone()), h));
+                    }
                 }
+                continue;
             }
-            continue;
+            let hit = match mesh {
+                Some(m) => ray_submesh(&m.0, gt, origin, dir, inflate),
+                // A `PickBox`: its box entry is its surface (grown by the halo when inflated).
+                None => Some(RayHit {
+                    point: origin + dir * entry,
+                    normal: -dir,
+                    distance: entry,
+                }),
+            };
+            if let Some(h) = hit {
+                best = best.min(h.distance);
+                hits.push((entity, None, h));
+            }
         }
-        let hit = match mesh {
-            Some(m) => ray_submesh(&m.0, gt, origin, dir, inflate),
-            // A `PickBox`: its box entry is its surface (grown by the halo when inflated).
-            None => Some(RayHit {
-                point: origin + dir * entry,
-                normal: -dir,
-                distance: entry,
-            }),
-        };
-        if let Some(h) = hit {
-            best = best.min(h.distance);
-            hits.push((entity, None, h));
+        hits.sort_unstable_by(|a, b| a.2.distance.total_cmp(&b.2.distance));
+        if !all_hits {
+            // A blob contributes one hit per member, so truncate after the sort, not per entity.
+            hits.truncate(1);
         }
-    }
-    hits.sort_unstable_by(|a, b| a.2.distance.total_cmp(&b.2.distance));
-    if !all_hits {
-        // A blob contributes one hit per member, so truncate after the sort, not per entity.
-        hits.truncate(1);
-    }
-    hits
+        hits
+    })
 }
 
 /// The narrow phase for one part, in model-local space: the ray mapped through the inverse affine

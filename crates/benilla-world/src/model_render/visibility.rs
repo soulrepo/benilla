@@ -416,6 +416,16 @@ pub(super) fn apply_model_visibility(
             eval_part(&ctx, item);
         }
         for item in parts.p3().iter_mut() {
+            // Unit-lane `MatAnim`s write their alpha via `apply_unit_mat_alpha` (not `eval_part`),
+            // so on a `scene_still` frame `eval_part` only needs to run when `current > 0.0` flips
+            // across visibility (or when a `DoodadFade` is also present).
+            if item.3.is_none()
+                && item
+                    .8
+                    .is_some_and(|ma| ma.composes_unit_tag() && (ma.current > 0.0) == (*item.2 != Visibility::Hidden))
+            {
+                continue;
+            }
             eval_part(&ctx, item);
         }
         for item in parts.p2().iter_mut() {

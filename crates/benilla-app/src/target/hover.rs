@@ -902,26 +902,23 @@ impl ObjectPicker<'_, '_> {
             );
         }
 
-        // Pass 1: the exact resident geometry, nearest wins.
-        let mut best: Option<(f32, Entity)> =
-            benilla_world::interact::cast_pick_ray(ray, pickable, parts, false)
-                .into_iter()
-                .next()
-                .map(|(e, h)| (h.distance, e));
+        // Single broad-phase walk for Pass 1 (exact nearest) and Pass 2 (inflated 1-unit halo
+        // when Pass 1 misses and no unit is hovered). Every unit outranks every GameObject on the
+        // Pass 2 ladder, so a unit hover keeps Pass 2 shut.
+        let (mut best, inflated_hits) = benilla_world::interact::cast_pick_ray(
+            ray,
+            pickable,
+            parts,
+            unit_hovered.target.is_none(),
+        );
 
-        // Pass 2, only when nothing hit anywhere, units included (one resolve in the reference):
-        // the geometry pushed 1 model unit along its normals, a halo of about a yard that makes a
-        // wispy herb clickable around its leaves. Every unit outranks every GameObject on that
-        // ladder, so a unit hover keeps it shut. The reference's sticky pick is cross-type and can
-        // hold a GameObject over a unit's halo; here the unit wins that pick.
         if best.is_none() {
             if unit_hovered.target.is_some() {
                 *sticky = None;
                 return nothing;
             }
             let mut best2: Option<(f32, u32, Entity)> = None;
-            for (part, hit) in benilla_world::interact::cast_pick_ray_inflated(ray, pickable, parts)
-            {
+            for (part, hit) in inflated_hits {
                 let net = resolve_net(part);
                 let prio = if *sticky == Some(net) {
                     u32::MAX // the sticky cache outranks everything

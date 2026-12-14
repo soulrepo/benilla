@@ -14,9 +14,8 @@ use crate::model_render::ModelKind;
 mod pick;
 
 pub use pick::{
-    cast_object_ray, cast_pick_ray, cast_pick_ray_inflated, occludes_pick, pick_at_cursor,
-    pick_object_at_cursor, ObjectHit, PickBlob, PickBox, PickMember, PickMesh, PickParts,
-    PickSource,
+    cast_object_ray, cast_pick_ray, occludes_pick, pick_at_cursor, pick_object_at_cursor,
+    ObjectHit, PickBlob, PickBox, PickMember, PickMesh, PickParts, PickSource,
 };
 
 pub(crate) use pick::{ray_aabb, world_aabb};

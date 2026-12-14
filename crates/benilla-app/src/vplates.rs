@@ -324,7 +324,7 @@ pub(crate) fn seat_legacy_settings(
 /// The gate a packet runs ([`NamePlateLive`]) reads them as they stand, as the reference's runs
 /// over the positions and the camera the last frame left.
 #[derive(Resource, Default)]
-pub(crate) struct PlateSpots(pub(crate) std::collections::HashSet<u64>);
+pub(crate) struct PlateSpots(pub(crate) bevy::platform::collections::HashSet<u64>);
 
 /// The world and reaction inputs of the plate gate, bundled under the 16-param ceiling.
 #[derive(SystemParam)]
@@ -396,8 +396,10 @@ fn drive_vplates(
     mut veto_told: Local<crate::ui_script::VmMemo<Option<bool>>>,
     mut retired_told: Local<crate::ui_script::VmMemo<bool>>,
     mut states: Local<Vec<PlateState>>,
+    mut cands: Local<Vec<(f32, Vec2, Vec3, u8, bool, Entity, u64)>>,
 ) {
     states.clear();
+    cands.clear();
     // The plates' widgets change after the turn, with the host lent: each plate's `OnShow` and
     // `OnHide` run in place as the walk shows or hides it, so a call one makes applies inside its
     // verb.
@@ -431,7 +433,7 @@ fn drive_vplates(
             return PlateStep::Retire;
         };
         let Some(script) = script else {
-            return PlateStep::Retire;
+            return PlateStep::Noop;
         };
         let cam_tf = GlobalTransform::from(*cam_pose);
         let Some(cam_viewport) = cam.logical_viewport_size() else {
@@ -512,7 +514,6 @@ fn drive_vplates(
         let sort_pt = Vec2::new(0.4 * diag, viewport.y - 0.3 * diag);
         let cam_pos = cam_pose.translation;
         let cam_fwd = *cam_pose.forward();
-        let mut cands = Vec::new();
         for (entity, net, guid, tf, store) in &world.units {
             // The camera's own unit (`0x60f68c`); our body is a candidate while we are attached to
             // another unit.
@@ -569,21 +570,25 @@ fn drive_vplates(
                 rank,
                 is_player,
                 entity,
-                guid,
-                store,
+                guid.0,
             ));
         }
         // The spatial tests run with both bits off too, for the gate a packet runs once a script
         // turns them on: the reference's projects there and then (`0x60f773`), so the units in
         // view are the ones this frame found, not none.
         if !any_mode {
-            return PlateStep::Retire;
+            return if *retired_told.get(script) {
+                PlateStep::Noop
+            } else {
+                PlateStep::Retire
+            };
         }
         cands.sort_by(|a, b| a.0.total_cmp(&b.0));
-        for (_, screen, anchor, rank, is_player, entity, guid, store) in cands {
+        for &(_, screen, anchor, rank, is_player, entity, guid) in cands.iter() {
+            let store = world.units.get(entity).ok().and_then(|u| u.4);
             plates.0.insert(entity);
 
-            let alpha = plate_alpha(&world.selection, guid.0);
+            let alpha = plate_alpha(&world.selection, guid);
             // `WOW_VPLATE_TRACE=1` prints each plate rect in logical px.
             static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             let trace =
@@ -634,7 +639,7 @@ fn drive_vplates(
                 );
             }
             bucket.claim(plate);
-            let hover = hovered_key == Some(guid.0);
+            let hover = hovered_key == Some(guid);
             // The mouseover or the target lights the bar; `hover` joins directly so the brighten
             // does not lag the yellow name by the frame the mouseover takes to publish.
             let lit = hover
@@ -651,13 +656,13 @@ fn drive_vplates(
             //
             // The plates hang off `WorldFrame`, outside `UIParent`'s scale, so root units are their
             // own. What the bind reads of the unit: the widget layer takes it for a new plate.
-            let unit = judge.unit(guid.0, is_player, store, rank);
+            let unit = judge.unit(guid, is_player, store, rank);
             let x_units = (plate.min.x + plate.max.x) * 0.5 / seam;
             let y_units = (viewport.y - plate.min.y) / seam;
             states.push(PlateState {
                 // A plate stays bound to its unit for its life, as the reference's `[unit+0xe60]`;
                 // addons cache per plate on it.
-                key: guid.0,
+                key: guid,
                 top_centre: (x_units, y_units),
                 health: unit.health,
                 max_health: unit.max_health,
@@ -698,12 +703,16 @@ fn drive_vplates(
             },
         )
     });
+    if matches!(step, PlateStep::Noop) {
+        return;
+    }
     vm.run(|script| {
         let Some(script) = script else {
             return;
         };
         let retired = retired_told.get(script);
         match step {
+            PlateStep::Noop => {}
             PlateStep::Retire => {
                 if !*retired {
                     *retired = true;
@@ -857,6 +866,8 @@ pub(crate) fn sync_plates_for_test(script: &mut benilla_ui::script::UiScript, ke
 
 /// What [`drive_vplates`]'s turn leaves the widget layer to do.
 enum PlateStep {
+    /// Plates are already retired (or no script exists); skip the host lend entirely.
+    Noop,
     /// Hide every live plate and return it to the pool.
     Retire,
     /// Seat the plates collected in the local buffer at this geometry.

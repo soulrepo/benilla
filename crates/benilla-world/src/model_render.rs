@@ -702,6 +702,7 @@ pub(crate) fn classify_water_side(
             (
                 Without<crate::straddle::StraddleTwinOf>,
                 Without<StaticWorldVisPart>,
+                Without<crate::rig_anim::AnimParked>,
                 Or<(
                     Changed<GlobalTransform>,
                     Changed<bevy::camera::visibility::RenderLayers>,

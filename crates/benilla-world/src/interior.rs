@@ -332,6 +332,7 @@ pub struct InteriorScratch {
         Option<(Entity, usize)>,
     )>,
     active_ramps: bevy::ecs::entity::EntityHashSet,
+    indoor_anchors: bevy::ecs::entity::EntityHashSet,
     visited: bevy::ecs::entity::EntityHashSet,
     last_gen: Option<u32>,
 }
@@ -439,6 +440,7 @@ pub fn classify_entity_interior(
         pending,
         verdicts,
         active_ramps,
+        indoor_anchors,
         visited,
         last_gen,
     } = &mut *scratch;
@@ -446,7 +448,7 @@ pub fn classify_entity_interior(
     *last_gen = Some(residency.generation);
     pending.clear();
     visited.clear();
-    let full_scan = gen_changed || portals_dirty || cost_on;
+    let full_scan = gen_changed || cost_on;
     let mut inspect_anchor = |active_ramps: &mut bevy::ecs::entity::EntityHashSet,
                               anchor: Entity,
                               anchor_t: &GlobalTransform,
@@ -640,6 +642,13 @@ pub fn classify_entity_interior(
             .copied()
             .filter(|e| !visited.contains(e))
             .collect();
+        if portals_dirty {
+            for &e in indoor_anchors.iter() {
+                if visited.insert(e) && !active_ramps.contains(&e) {
+                    extra.push(e);
+                }
+            }
+        }
         for e in unparked.read() {
             if visited.insert(e) && !active_ramps.contains(&e) {
                 extra.push(e);
@@ -775,6 +784,11 @@ pub fn classify_entity_interior(
                 active_ramps.insert(p.anchor);
             } else {
                 active_ramps.remove(&p.anchor);
+            }
+            if room.is_some() {
+                indoor_anchors.insert(p.anchor);
+            } else {
+                indoor_anchors.remove(&p.anchor);
             }
             let changed = match state.as_deref_mut() {
                 Some(state) => {

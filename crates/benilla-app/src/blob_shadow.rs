@@ -245,6 +245,7 @@ fn update_shadows(
             Option<&crate::entities::mount::MountChild>,
             // The exterior-scene election's verdict on the root, after propagation.
             Option<&InheritedVisibility>,
+            Has<benilla_world::rig_anim::AnimParked>,
         ),
         Without<BlobShadow>,
     >,
@@ -255,10 +256,26 @@ fn update_shadows(
         With<crate::entities::mount::MountBody>,
     >,
     mut shadows: Query<(&BlobShadow, &mut ShadowKey, &mut ShadowVerts)>,
+    // Stationary shadows skip `unit_alpha.get` when no fade component changed or was removed.
+    fade_changes: (
+        Query<
+            (),
+            Or<(
+                Changed<benilla_world::model_fade::ModelFade>,
+                Changed<benilla_world::model_fade::RenderFade>,
+            )>,
+        >,
+        RemovedComponents<benilla_world::model_fade::ModelFade>,
+        RemovedComponents<benilla_world::model_fade::RenderFade>,
+    ),
     // A once-a-second census of shadows and why the hidden ones hid, at
     // `RUST_LOG=benilla_app::blob_shadow=debug` (a `benilla::` filter matches nothing).
     mut census_at: Local<f32>,
 ) {
+    let (changed_fades, mut removed_mfades, mut removed_rfades) = fade_changes;
+    let fades_calm = changed_fades.is_empty()
+        && removed_mfades.read().next().is_none()
+        && removed_rfades.read().next().is_none();
     let now = time.elapsed_secs();
     let census =
         bevy::log::tracing::enabled!(bevy::log::tracing::Level::DEBUG) && now >= *census_at;
@@ -273,14 +290,15 @@ fn update_shadows(
     let surface_count = decals.receiver_count();
     for (shadow, mut key, mut verts) in &mut shadows {
         n_total += 1;
-        let Ok((unit, anims, is_self, mount_child, drawn)) = owners.get(shadow.owner) else {
+        let Ok((unit, anims, is_self, mount_child, drawn, parked)) = owners.get(shadow.owner)
+        else {
             // `sync_shadows` despawns it next frame.
             hide(&mut key, &mut verts);
             n_no_owner += 1;
             continue;
         };
-        // The visibility deviation (module docs): an undrawn owner casts nothing.
-        if !drawn.is_none_or(|v| v.get()) {
+        // The visibility deviation (module docs): an undrawn or parked owner casts nothing.
+        if parked || !drawn.is_none_or(|v| v.get()) {
             hide(&mut key, &mut verts);
             n_undrawn += 1;
             continue;
@@ -304,6 +322,10 @@ fn update_shadows(
             && !unit.is_changed()
             && !source_changed
         {
+            if fades_calm && key.as_ref().alpha > 0.0 {
+                n_shown += 1;
+                continue;
+            }
             let alpha = unit_alpha.get(shadow.owner);
             if alpha > 0.0 && (key.as_ref().alpha - alpha).abs() <= 1.0 / 255.0 {
                 n_shown += 1;

@@ -186,10 +186,36 @@ impl ModelAnimations {
     }
 
     /// The clip a graph node plays as its full-body pose, on either of its two tracks.
+    /// Uses `PoseSource::node` for O(1) lookup on real M2 models and falls back to linear scan
+    /// for synthetic test models with an empty `PoseSource`.
+    #[inline]
     pub fn clip_at(&self, node: AnimationNodeIndex) -> Option<&AnimClip> {
+        if let Some(pn) = self.pose.node(node) {
+            if let Some(c) = self.clips.get(pn.clip as usize) {
+                if c.node == node || c.blend_node == Some(node) {
+                    return Some(c);
+                }
+            }
+        }
         self.clips
             .iter()
             .find(|c| c.node == node || c.blend_node == Some(node))
+    }
+
+    /// The clip whose masked upper-body node is `node` and whose `anim_id == id` (O(1) via
+    /// `PoseSource::node` on real M2 models, linear fallback for synthetic test models).
+    #[inline]
+    pub fn upper_clip_at(&self, node: AnimationNodeIndex, id: u16) -> Option<&AnimClip> {
+        if let Some(pn) = self.pose.node(node) {
+            if let Some(c) = self.clips.get(pn.clip as usize) {
+                if c.anim_id == id && c.upper_node == Some(node) {
+                    return Some(c);
+                }
+            }
+        }
+        self.clips
+            .iter()
+            .find(|c| c.anim_id == id && c.upper_node == Some(node))
     }
 
     /// Pick a variation of `anim_id` for a `rand()` roll, the reference's weighted walk

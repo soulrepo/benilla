@@ -180,16 +180,11 @@ pub(super) fn fire_anim_events(
                 }
             }
         }
-        // Masked overlay track: its node matched back to the variation whose `upper_node` it is.
+        // Masked overlay track: O(1) node->clip resolution via `upper_clip_at`.
         if let Some(ov) = drv.overlay {
             if let Some(active) = player.animation(ov.node) {
                 let id = resolved_id(anims, ov.id, catalog);
-                let clip = anims
-                    .clips
-                    .iter()
-                    .filter(|c| c.anim_id == id)
-                    .find(|c| c.upper_node == Some(ov.node));
-                if let Some(clip) = clip {
+                if let Some(clip) = anims.upper_clip_at(ov.node, id) {
                     if !clip.events.is_empty() {
                         let cur = active.seek_time();
                         if let Some(prev) = advance_track(&mut last_overlay, entity, ov.node, cur) {
