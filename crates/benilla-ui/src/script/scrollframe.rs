@@ -9,7 +9,7 @@
 use mlua::{Lua, Table, Value};
 
 use super::binding_abi;
-use super::object::{frame_handle_of, frame_wrapper};
+use super::object::{frame_handle_of, frame_wrapper, getter, Class};
 use super::{event, Model};
 use crate::layout::SIZE_EPS;
 use crate::widget::{FrameHandle, KindState, ScrollFrameState};
@@ -223,40 +223,28 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     )?;
     m.set(
         "GetVerticalScroll",
-        lua.create_app_function::<Model, _>("GetVerticalScroll", |model, vm, nargs| {
-            let h = super::object::raw_frame_handle(model, vm, nargs)?;
-            let frame = model
-                .arena
-                .frame(h)
-                .ok_or_else(|| mlua::Error::runtime("stale frame handle"))?;
-            let KindState::Scroll(s) = &frame.kind_state else {
-                return Err(mlua::Error::runtime(crate::script::object::ERR_WRONG_TYPE));
-            };
-            let units = model.layout_units();
-            vm.push(mlua::benilla_lua::Value::Num(
-                units.load(units.store(s.vertical)),
-            ));
-            Ok(1)
-        })?,
+        getter(
+            lua,
+            Class::FrameKind(REG_SCROLLFRAME_METHODS),
+            |model, h| {
+                let v = scroll_of(model, h)?.vertical;
+                let units = model.layout_units();
+                Ok(units.load(units.store(v)))
+            },
+        )?,
     )?;
     // The stored range (`0x7917d0` reads `[+0x320]` at `0x791873`) through the getter steps,
     // stale while the frame is hidden or its range unmarked.
     m.set(
         "GetVerticalScrollRange",
-        lua.create_app_function::<Model, _>("GetVerticalScrollRange", |model, vm, nargs| {
-            let h = super::object::raw_frame_handle(model, vm, nargs)?;
-            let frame = model
-                .arena
-                .frame(h)
-                .ok_or_else(|| mlua::Error::runtime("stale frame handle"))?;
-            let KindState::Scroll(s) = &frame.kind_state else {
-                return Err(mlua::Error::runtime(crate::script::object::ERR_WRONG_TYPE));
-            };
-            vm.push(mlua::benilla_lua::Value::Num(
-                model.layout_units().load(s.range[1]),
-            ));
-            Ok(1)
-        })?,
+        getter(
+            lua,
+            Class::FrameKind(REG_SCROLLFRAME_METHODS),
+            |model, h| {
+                let range = scroll_of(model, h)?.range[1];
+                Ok(model.layout_units().load(range))
+            },
+        )?,
     )?;
 
     // ── The horizontal axis ──
@@ -298,38 +286,26 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     )?;
     m.set(
         "GetHorizontalScroll",
-        lua.create_app_function::<Model, _>("GetHorizontalScroll", |model, vm, nargs| {
-            let h = super::object::raw_frame_handle(model, vm, nargs)?;
-            let frame = model
-                .arena
-                .frame(h)
-                .ok_or_else(|| mlua::Error::runtime("stale frame handle"))?;
-            let KindState::Scroll(s) = &frame.kind_state else {
-                return Err(mlua::Error::runtime(crate::script::object::ERR_WRONG_TYPE));
-            };
-            let units = model.layout_units();
-            vm.push(mlua::benilla_lua::Value::Num(
-                units.load(units.store(s.horizontal)),
-            ));
-            Ok(1)
-        })?,
+        getter(
+            lua,
+            Class::FrameKind(REG_SCROLLFRAME_METHODS),
+            |model, h| {
+                let v = scroll_of(model, h)?.horizontal;
+                let units = model.layout_units();
+                Ok(units.load(units.store(v)))
+            },
+        )?,
     )?;
     m.set(
         "GetHorizontalScrollRange",
-        lua.create_app_function::<Model, _>("GetHorizontalScrollRange", |model, vm, nargs| {
-            let h = super::object::raw_frame_handle(model, vm, nargs)?;
-            let frame = model
-                .arena
-                .frame(h)
-                .ok_or_else(|| mlua::Error::runtime("stale frame handle"))?;
-            let KindState::Scroll(s) = &frame.kind_state else {
-                return Err(mlua::Error::runtime(crate::script::object::ERR_WRONG_TYPE));
-            };
-            vm.push(mlua::benilla_lua::Value::Num(
-                model.layout_units().load(s.range[0]),
-            ));
-            Ok(1)
-        })?,
+        getter(
+            lua,
+            Class::FrameKind(REG_SCROLLFRAME_METHODS),
+            |model, h| {
+                let range = scroll_of(model, h)?.range[0];
+                Ok(model.layout_units().load(range))
+            },
+        )?,
     )?;
     // UpdateScrollChildRect() (`0x7918b0`) marks the range and does nothing else (`0x791943`):
     // the frame's next update while shown recomputes it.
@@ -345,6 +321,15 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
 }
 
 /// The screen-scale cells the range getters convert through (`0x7916f0`, `0x7917d0`).
+/// The scroll state of frame `h`, read-only, for a [`getter`].
+fn scroll_of(model: &Model, h: crate::widget::FrameHandle) -> mlua::Result<&ScrollFrameState> {
+    match model.arena.frame(h).map(|f| &f.kind_state) {
+        Some(KindState::Scroll(s)) => Ok(s),
+        Some(_) => Err(mlua::Error::runtime(crate::script::object::ERR_WRONG_TYPE)),
+        None => Err(mlua::Error::runtime("stale frame handle")),
+    }
+}
+
 fn script_units(lua: &Lua) -> crate::layout::LayoutUnits {
     lua.app_data_ref::<Model>()
         .expect("model app_data")

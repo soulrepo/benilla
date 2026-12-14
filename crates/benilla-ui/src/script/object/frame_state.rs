@@ -11,10 +11,7 @@ use crate::order::{DrawLayer, Strata};
 use crate::script::{visibility, Backdrop, Insets, Model};
 use crate::widget::FrameKind;
 
-use super::{
-    draw_layer_from_str, frame_handle_of, frame_wrapper, raw_flag, raw_frame_handle,
-    strata_from_str,
-};
+use super::{draw_layer_from_str, frame_handle_of, frame_wrapper, getter, strata_from_str, Class};
 
 /// `Usage: %s:SetBackdrop(…)` (`0x8798a8`), the line after the receiver's name.
 const SET_BACKDROP_USAGE: &str =
@@ -62,24 +59,22 @@ pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
     )?;
     m.set(
         "IsShown",
-        lua.create_app_function::<Model, _>("IsShown", |model, vm, nargs| {
-            let h = raw_frame_handle(model, vm, nargs)?;
-            let shown = model.arena.frame(h).map(|f| f.shown).unwrap_or(false);
-            vm.push(raw_flag(shown));
-            Ok(1)
+        getter(lua, Class::Frame, |model, h| {
+            Ok(crate::script::binding_abi::flag(
+                model.arena.frame(h).map(|f| f.shown).unwrap_or(false),
+            ))
         })?,
     )?;
     m.set(
         "IsVisible",
-        lua.create_app_function::<Model, _>("IsVisible", |model, vm, nargs| {
-            let h = raw_frame_handle(model, vm, nargs)?;
-            let visible = model
-                .arena
-                .frame(h)
-                .map(|f| f.effective_visible)
-                .unwrap_or(false);
-            vm.push(raw_flag(visible));
-            Ok(1)
+        getter(lua, Class::Frame, |model, h| {
+            Ok(crate::script::binding_abi::flag(
+                model
+                    .arena
+                    .frame(h)
+                    .map(|f| f.effective_visible)
+                    .unwrap_or(false),
+            ))
         })?,
     )?;
     // Identity / hierarchy
@@ -99,11 +94,8 @@ pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
     // `Usage: %s:SetID(ID)` (`0x87976c`, `0x77540b`).
     m.set(
         "GetID",
-        lua.create_app_function::<Model, _>("GetID", |model, vm, nargs| {
-            let h = raw_frame_handle(model, vm, nargs)?;
-            let id = model.arena.frame(h).map(|f| f.wow_id).unwrap_or(0);
-            vm.push(mlua::benilla_lua::Value::Num(id as f64));
-            Ok(1)
+        getter(lua, Class::Frame, |model, h| {
+            Ok(model.arena.frame(h).map(|f| f.wow_id).unwrap_or(0))
         })?,
     )?;
     m.set(
@@ -223,12 +215,7 @@ pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
     )?;
     m.set(
         "GetNumChildren",
-        lua.create_app_function::<Model, _>("GetNumChildren", |model, vm, nargs| {
-            let h = raw_frame_handle(model, vm, nargs)?;
-            let n = model.arena.frame(h).map_or(0, |f| f.children.len());
-            vm.push(mlua::benilla_lua::Value::Num(n as f64));
-            Ok(1)
-        })?,
+        lua.create_function(|lua, this: Table| Ok(children_of(lua, &this)?.len()))?,
     )?;
     m.set(
         "GetRegions",
@@ -245,19 +232,7 @@ pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
     )?;
     m.set(
         "GetNumRegions",
-        lua.create_app_function::<Model, _>("GetNumRegions", |model, vm, nargs| {
-            let h = raw_frame_handle(model, vm, nargs)?;
-            let n = model.arena.frame(h).map_or(0, |f| {
-                let title = f.title_region;
-                f.regions
-                    .iter()
-                    .filter(|&&r| Some(r) != title)
-                    .filter(|&&r| model.arena.region(r).is_some_and(|reg| !reg.detached))
-                    .count()
-            });
-            vm.push(mlua::benilla_lua::Value::Num(n as f64));
-            Ok(1)
-        })?,
+        lua.create_function(|lua, this: Table| Ok(regions_of(lua, &this)?.len()))?,
     )?;
     // `SetParent` (`0x7a1550`): a frame, a name (`0x76c760`) or an explicit nil, read by
     // [`super::frame_arg`]; a cycle raises (`0x87cb14`). An explicit nil reparents to the screen
@@ -336,15 +311,9 @@ pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
     )?;
     m.set(
         "GetFrameStrata",
-        lua.create_app_function::<Model, _>("GetFrameStrata", |model, vm, nargs| {
-            let h = raw_frame_handle(model, vm, nargs)?;
+        getter(lua, Class::Frame, |model, h| {
             let s = model.arena.frame(h).map(|f| f.strata).unwrap_or_default();
-            let v = vm.str(strata_name(s).as_bytes());
-            if vm.heap.take_oom() {
-                return Err(mlua::Error::MemoryError("not enough memory".into()));
-            }
-            vm.push(v);
-            Ok(1)
+            Ok(strata_name(s).to_string())
         })?,
     )?;
     m.set(
@@ -379,11 +348,10 @@ pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
     )?;
     m.set(
         "GetFrameLevel",
-        lua.create_app_function::<Model, _>("GetFrameLevel", |model, vm, nargs| {
-            let h = raw_frame_handle(model, vm, nargs)?;
-            let level = model.arena.frame(h).map(|f| f.level).unwrap_or(0);
-            vm.push(mlua::benilla_lua::Value::Num(f64::from(level)));
-            Ok(1)
+        getter(lua, Class::Frame, |model, h| {
+            Ok(i64::from(
+                model.arena.frame(h).map(|f| f.level).unwrap_or(0),
+            ))
         })?,
     )?;
     m.set(
@@ -410,46 +378,33 @@ pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
     )?;
     m.set(
         "GetScale",
-        lua.create_app_function::<Model, _>("GetScale", |model, vm, nargs| {
-            let h = raw_frame_handle(model, vm, nargs)?;
-            let scale = model.arena.frame(h).map(|f| f.scale).unwrap_or(1.0);
-            vm.push(mlua::benilla_lua::Value::Num(f64::from(scale)));
-            Ok(1)
+        getter(lua, Class::Frame, |model, h| {
+            Ok(model.arena.frame(h).map(|f| f.scale).unwrap_or(1.0))
         })?,
     )?;
     m.set(
         "SetAlpha",
-        lua.create_app_function_mut::<Model, _>("SetAlpha", |model, vm, nargs| {
-            let h = raw_frame_handle(model, vm, nargs)?;
+        lua.create_function(|lua, (this, alpha): (Table, Value)| {
+            let h = frame_handle_of(lua, &this)?;
             // `0x774e90`: `lua_isnumber` else the usage line (`0x774f76`), then the clamped,
             // truncated byte; stock fade code passing a 0..255 alpha relies on the clamp.
-            let arg = if nargs >= 2 {
-                vm.args(nargs)[1]
-            } else {
-                mlua::benilla_lua::Value::Nil
+            let Some(alpha) = lua.coerce_number(alpha)? else {
+                return Err(binding_abi::usage(lua, &this, "SetAlpha(alpha 0 to 1)"));
             };
-            let Some(alpha) = vm.tonumber(arg) else {
-                let who = binding_abi::frame_name(model, h);
-                return Err(mlua::Error::runtime(format!(
-                    "Usage: {who}:SetAlpha(alpha 0 to 1)"
-                )));
-            };
-            model
+            lua.app_data_mut::<Model>()
+                .expect("model")
                 .arena
                 .set_alpha(h, crate::color::frame_alpha_byte(alpha));
-            Ok(0)
+            Ok(())
         })?,
     )?;
     m.set(
         "GetAlpha",
-        lua.create_app_function::<Model, _>("GetAlpha", |model, vm, nargs| {
-            let h = raw_frame_handle(model, vm, nargs)?;
-            let alpha = model
+        getter(lua, Class::Frame, |model, h| {
+            Ok(model
                 .arena
                 .frame(h)
-                .map_or(1.0, |f| crate::color::alpha_f64(f.alpha));
-            vm.push(mlua::benilla_lua::Value::Num(alpha));
-            Ok(1)
+                .map_or(1.0, |f| crate::color::alpha_f64(f.alpha)))
         })?,
     )?;
     // `SetBackdrop(table|nil)` (`0x7776e0` → `0x76a5d0`) installs or removes the tiled background
@@ -580,15 +535,10 @@ pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
     )?;
     m.set(
         "IsMouseEnabled",
-        lua.create_app_function::<Model, _>("IsMouseEnabled", |model, vm, nargs| {
-            let h = raw_frame_handle(model, vm, nargs)?;
-            let v = if model.arena.is_mouse_enabled(h) {
-                mlua::benilla_lua::Value::Num(1.0)
-            } else {
-                mlua::benilla_lua::Value::Nil
-            };
-            vm.push(v);
-            Ok(1)
+        getter(lua, Class::Frame, |model, h| {
+            Ok(crate::script::binding_abi::flag(
+                model.arena.is_mouse_enabled(h),
+            ))
         })?,
     )?;
     // EnableKeyboard / IsKeyboardEnabled (`0x776ec0`/`0x776f90`): the flag key delivery gates on

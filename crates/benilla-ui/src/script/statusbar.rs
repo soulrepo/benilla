@@ -7,7 +7,7 @@
 use mlua::{Lua, Table, Value};
 
 use super::binding_abi;
-use super::object::{draw_layer_from_str, frame_handle_of};
+use super::object::{draw_layer_from_str, frame_handle_of, getter, Class};
 use super::region::{install_into_slot, load_path_leg, region_wrapper, slot_arg, SlotArg};
 use super::{event, Model};
 use crate::order::DrawLayer;
@@ -52,6 +52,15 @@ fn with_bar_untracked<T>(
     match &mut frame.kind_state {
         KindState::StatusBar(sb) => Ok(f(sb)),
         _ => Err(mlua::Error::runtime(crate::script::object::ERR_WRONG_TYPE)),
+    }
+}
+
+/// The bar state of frame `h`, read-only, for a [`getter`].
+fn bar_of(model: &Model, h: crate::widget::FrameHandle) -> mlua::Result<&StatusBarState> {
+    match model.arena.frame(h).map(|f| &f.kind_state) {
+        Some(KindState::StatusBar(sb)) => Ok(sb),
+        Some(_) => Err(mlua::Error::runtime(crate::script::object::ERR_WRONG_TYPE)),
+        None => Err(mlua::Error::runtime("stale frame handle")),
     }
 }
 
@@ -198,19 +207,8 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     )?;
     m.set(
         "GetMinMaxValues",
-        lua.create_app_function::<Model, _>("GetMinMaxValues", |model, vm, nargs| {
-            let h = super::object::raw_frame_handle(model, vm, nargs)?;
-            let frame = model
-                .arena
-                .frame(h)
-                .ok_or_else(|| mlua::Error::runtime("stale frame handle"))?;
-            let KindState::StatusBar(sb) = &frame.kind_state else {
-                return Err(mlua::Error::runtime(crate::script::object::ERR_WRONG_TYPE));
-            };
-            let (min, max) = sb.min_max();
-            vm.push(mlua::benilla_lua::Value::Num(f64::from(min)));
-            vm.push(mlua::benilla_lua::Value::Num(f64::from(max)));
-            Ok(2)
+        getter(lua, Class::FrameKind(REG_STATUSBAR_METHODS), |model, h| {
+            Ok(bar_of(model, h)?.min_max())
         })?,
     )?;
     m.set(
@@ -225,17 +223,8 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     )?;
     m.set(
         "GetValue",
-        lua.create_app_function::<Model, _>("GetValue", |model, vm, nargs| {
-            let h = super::object::raw_frame_handle(model, vm, nargs)?;
-            let frame = model
-                .arena
-                .frame(h)
-                .ok_or_else(|| mlua::Error::runtime("stale frame handle"))?;
-            let KindState::StatusBar(sb) = &frame.kind_state else {
-                return Err(mlua::Error::runtime(crate::script::object::ERR_WRONG_TYPE));
-            };
-            vm.push(mlua::benilla_lua::Value::Num(f64::from(sb.value())));
-            Ok(1)
+        getter(lua, Class::FrameKind(REG_STATUSBAR_METHODS), |model, h| {
+            Ok(bar_of(model, h)?.value())
         })?,
     )?;
     m.set(

@@ -9,7 +9,7 @@
 use mlua::{Lua, Table, Value};
 
 use super::binding_abi;
-use super::object::frame_handle_of;
+use super::object::{frame_handle_of, getter, Class};
 use super::pointer::point_in_rect;
 use super::region::{install_into_slot, load_path_leg, region_wrapper, slot_arg, SlotArg};
 use super::{event, Model};
@@ -77,6 +77,15 @@ pub(super) fn with_slider<T>(
         model.arena.mark_paint_dirty(h);
     }
     Ok(out)
+}
+
+/// The slider state of frame `h`, read-only, for a [`getter`].
+fn slider_of(model: &Model, h: crate::widget::FrameHandle) -> mlua::Result<&SliderState> {
+    match model.arena.frame(h).map(|f| &f.kind_state) {
+        Some(KindState::Slider(s)) => Ok(s),
+        Some(_) => Err(mlua::Error::runtime(crate::script::object::ERR_WRONG_TYPE)),
+        None => Err(mlua::Error::runtime("stale frame handle")),
+    }
 }
 
 /// Install `incoming` as the thumb on `layer`, or clear it, through `0x789860`: the same texture
@@ -166,19 +175,8 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     )?;
     m.set(
         "GetMinMaxValues",
-        lua.create_app_function::<Model, _>("GetMinMaxValues", |model, vm, nargs| {
-            let h = super::object::raw_frame_handle(model, vm, nargs)?;
-            let frame = model
-                .arena
-                .frame(h)
-                .ok_or_else(|| mlua::Error::runtime("stale frame handle"))?;
-            let KindState::Slider(s) = &frame.kind_state else {
-                return Err(mlua::Error::runtime(crate::script::object::ERR_WRONG_TYPE));
-            };
-            let (min, max) = s.min_max_values();
-            vm.push(mlua::benilla_lua::Value::Num(min));
-            vm.push(mlua::benilla_lua::Value::Num(max));
-            Ok(2)
+        getter(lua, Class::FrameKind(REG_SLIDER_METHODS), |model, h| {
+            Ok(slider_of(model, h)?.min_max_values())
         })?,
     )?;
     m.set(
@@ -193,17 +191,8 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     )?;
     m.set(
         "GetValue",
-        lua.create_app_function::<Model, _>("GetValue", |model, vm, nargs| {
-            let h = super::object::raw_frame_handle(model, vm, nargs)?;
-            let frame = model
-                .arena
-                .frame(h)
-                .ok_or_else(|| mlua::Error::runtime("stale frame handle"))?;
-            let KindState::Slider(s) = &frame.kind_state else {
-                return Err(mlua::Error::runtime(crate::script::object::ERR_WRONG_TYPE));
-            };
-            vm.push(mlua::benilla_lua::Value::Num(f64::from(s.value)));
-            Ok(1)
+        getter(lua, Class::FrameKind(REG_SLIDER_METHODS), |model, h| {
+            Ok(slider_of(model, h)?.value)
         })?,
     )?;
     m.set(
@@ -220,18 +209,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     )?;
     m.set(
         "GetValueStep",
-        lua.create_app_function::<Model, _>("GetValueStep", |model, vm, nargs| {
-            let h = super::object::raw_frame_handle(model, vm, nargs)?;
-            let frame = model
-                .arena
-                .frame(h)
-                .ok_or_else(|| mlua::Error::runtime("stale frame handle"))?;
-            let KindState::Slider(s) = &frame.kind_state else {
-                return Err(mlua::Error::runtime(crate::script::object::ERR_WRONG_TYPE));
-            };
-            vm.push(mlua::benilla_lua::Value::Num(f64::from(s.step)));
-            Ok(1)
-        })?,
+        lua.create_function(|lua, this: Table| with_slider_ref(lua, &this, |s| s.step))?,
     )?;
     m.set(
         "SetOrientation",
@@ -243,25 +221,9 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
     )?;
     m.set(
         "GetOrientation",
-        lua.create_app_function::<Model, _>("GetOrientation", |model, vm, nargs| {
-            let h = super::object::raw_frame_handle(model, vm, nargs)?;
-            let frame = model
-                .arena
-                .frame(h)
-                .ok_or_else(|| mlua::Error::runtime("stale frame handle"))?;
-            let KindState::Slider(s) = &frame.kind_state else {
-                return Err(mlua::Error::runtime(crate::script::object::ERR_WRONG_TYPE));
-            };
-            let v = vm.str(if s.vertical {
-                b"VERTICAL"
-            } else {
-                b"HORIZONTAL"
-            });
-            if vm.heap.take_oom() {
-                return Err(mlua::Error::MemoryError("not enough memory".into()));
-            }
-            vm.push(v);
-            Ok(1)
+        lua.create_function(|lua, this: Table| {
+            let v = with_slider_ref(lua, &this, |s| s.vertical)?;
+            Ok(if v { "VERTICAL" } else { "HORIZONTAL" }.to_string())
         })?,
     )?;
 
