@@ -302,16 +302,13 @@ pub(super) fn follow_sun(
     );
     let enabled = gate.enabled();
     for (mut tf, mut gt, sprite, mat) in &mut sprites {
-        tf.rotation = rot;
-        match sprite.part {
+        let next_tf = match sprite.part {
             SunPart::Disc => {
-                tf.translation = cam_pos + to_light * dist;
                 let size = if hidden {
                     0.0
                 } else {
                     SUN_SIZE * light.sun_disc_scale
                 };
-                tf.scale = Vec3::splat(size * dist);
                 let color = Color::srgb(tint[0], tint[1], tint[2]);
                 let span = quant_span(disc_span(to_light.y, size));
                 // Above-band opacity: the 0xFF broadcast, or the weather seed.
@@ -330,12 +327,15 @@ pub(super) fn follow_sun(
                         m.extension.fade.w = fade_w;
                     },
                 );
+                Transform {
+                    translation: cam_pos + to_light * dist,
+                    rotation: rot,
+                    scale: Vec3::splat(size * dist),
+                }
             }
             SunPart::Glare => {
-                tf.translation = cam_pos + to_light * GLARE_DIST;
                 // `lerp(3, 20, f)` world units (`[0xce9838]`/`[0xce983c]`).
                 let units = 3.0 + 17.0 * f;
-                tf.scale = Vec3::splat(if hidden { 0.0 } else { units });
                 // Alpha is `lerp(0.5, 1, f)` (`[glare+0x9c]`) × the envelope × the weather seed,
                 // `0x6cf490`'s `[+0x1b] = floor(255·lerp·[+0x30])` on the seed byte; a disabled
                 // glare is not drawn (`0x7e57fe`).
@@ -351,10 +351,18 @@ pub(super) fn follow_sun(
                     |m| m.base.base_color != color,
                     |m| m.base.base_color = color,
                 );
+                Transform {
+                    translation: cam_pos + to_light * GLARE_DIST,
+                    rotation: rot,
+                    scale: Vec3::splat(if hidden { 0.0 } else { units }),
+                }
             }
+        };
+        if *tf != next_tf {
+            *tf = next_tf;
+            // Propagation already ran, so the direct global write is what renders.
+            *gt = GlobalTransform::from(next_tf);
         }
-        // Propagation already ran, so the direct global write is what renders.
-        *gt = GlobalTransform::from(*tf);
     }
 }
 
@@ -410,16 +418,14 @@ pub(super) fn follow_moons(
         if to_moon == Vec3::ZERO {
             continue;
         }
-        tf.rotation = Quat::from_rotation_arc(Vec3::Z, -to_moon);
-        match moon.part {
+        let rot = Quat::from_rotation_arc(Vec3::Z, -to_moon);
+        let next_tf = match moon.part {
             MoonPart::Disc => {
-                tf.translation = cam_pos + to_moon * dist;
                 let size = if hidden {
                     0.0
                 } else {
                     SUN_SIZE * 1.75 * light.moon_disc_scale
                 };
-                tf.scale = Vec3::splat(size * dist);
                 let color = Color::srgb(tint[0], tint[1], tint[2]);
                 let span = quant_span(disc_span(to_moon.y, size));
                 let fade_w = benilla_assets::quantize(seed.unwrap_or(1.0), 255.0);
@@ -437,18 +443,21 @@ pub(super) fn follow_moons(
                         m.extension.fade.w = fade_w;
                     },
                 );
+                Transform {
+                    translation: cam_pos + to_moon * dist,
+                    rotation: rot,
+                    scale: Vec3::splat(size * dist),
+                }
             }
             MoonPart::Moon02 => {
                 // Base ×1.0 on its own phase clock. Its colour (`0xce98a4`) is never written, black
                 // at alpha 0, but the weather seed lands on its alpha byte, a faint dark disc
                 // (`0x6d2c74`); the span still drives its wedge in the horizon band.
-                tf.translation = cam_pos + to_moon * dist;
                 let size = if hidden {
                     0.0
                 } else {
                     SUN_SIZE * light.moon02_disc_scale
                 };
-                tf.scale = Vec3::splat(size * dist);
                 let span = quant_span(disc_span(to_moon.y, size));
                 let fade_w = benilla_assets::quantize(seed.unwrap_or(0.0), 255.0);
                 benilla_assets::write_gated(
@@ -460,16 +469,19 @@ pub(super) fn follow_moons(
                         m.extension.fade.w = fade_w;
                     },
                 );
+                Transform {
+                    translation: cam_pos + to_moon * dist,
+                    rotation: rot,
+                    scale: Vec3::splat(size * dist),
+                }
             }
             MoonPart::Glare => {
                 // `2.0 × the size curve` (`[0xce9718]`) at both lerp ends, whatever `f`.
-                tf.translation = cam_pos + to_moon * GLARE_DIST;
                 let size = if hidden {
                     0.0
                 } else {
                     2.0 * light.moon_disc_scale
                 };
-                tf.scale = Vec3::splat(size);
                 // `lerp(0.1, 1, f)` (`[0xce9794]`) × the envelope, `0x6cf490`'s byte shape.
                 let f = view_lerp(*cam_gt.forward(), to_moon);
                 // × the weather seed on the glare's alpha byte (`0x6d2c74`); a disabled glare is
@@ -486,10 +498,18 @@ pub(super) fn follow_moons(
                     |m| m.base.base_color != color,
                     |m| m.base.base_color = color,
                 );
+                Transform {
+                    translation: cam_pos + to_moon * GLARE_DIST,
+                    rotation: rot,
+                    scale: Vec3::splat(size),
+                }
             }
+        };
+        if *tf != next_tf {
+            *tf = next_tf;
+            // Propagation already ran, so the direct global write is what renders.
+            *gt = GlobalTransform::from(next_tf);
         }
-        // Propagation already ran, so the direct global write is what renders.
-        *gt = GlobalTransform::from(*tf);
     }
 }
 
@@ -524,10 +544,16 @@ pub(super) fn follow_stars(
         byte / 255.0
     };
     for (mut tf, mut gt, mat, dome) in &mut stars {
-        tf.translation = cam_gt.translation();
-        tf.scale = Vec3::splat(far * 0.88);
-        // Propagation already ran, so the direct global write is what renders.
-        *gt = GlobalTransform::from(*tf);
+        let next_tf = Transform {
+            translation: cam_gt.translation(),
+            rotation: tf.rotation,
+            scale: Vec3::splat(far * 0.88),
+        };
+        if *tf != next_tf {
+            *tf = next_tf;
+            // Propagation already ran, so the direct global write is what renders.
+            *gt = GlobalTransform::from(next_tf);
+        }
         // The fade × the patch weight, in 1/255 steps, as the reference's vertex alpha is a byte.
         let color = Color::srgba(
             1.0,

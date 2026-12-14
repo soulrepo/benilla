@@ -670,6 +670,8 @@ fn setup_tiles(
             order: TILE_CAMERA_ORDER,
             // The reference clears only depth; a tile composites, so colour clears to transparent.
             clear_color: ClearColorConfig::Custom(Color::NONE),
+            // `FfxGlow::UI_PANE` writes straight into the atlas target; skip UpscalingNode.
+            output_mode: bevy::camera::CameraOutputMode::Skip,
             is_active: false,
             ..default()
         },

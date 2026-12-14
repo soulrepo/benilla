@@ -60,12 +60,10 @@ impl MaterialExtension for CloudExt {
 #[derive(Component)]
 pub(super) struct CloudDome;
 
-/// The tick's upload target: the image the dome samples, and the material to touch on each upload
-/// so its bind group picks up the new texture.
+/// The tick's upload target: the image the dome samples (updated in place via `write_texture`).
 #[derive(Resource)]
 pub(super) struct CloudLayer {
     pub(crate) image: Handle<Image>,
-    pub(crate) material: Handle<CloudMaterial>,
 }
 
 /// Ring co-latitudes in units of π (`0x811570`), from the pole to the 45° rim.
@@ -164,7 +162,7 @@ pub(super) fn setup_cloud_layer(
         Transform::default(),
         CloudDome,
     ));
-    commands.insert_resource(CloudLayer { image, material });
+    commands.insert_resource(CloudLayer { image });
 }
 
 /// Hides the dome with the rest of the sky: under a WMO skybox past weight 0.99, as `CSky::Render`

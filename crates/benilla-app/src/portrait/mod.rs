@@ -999,6 +999,8 @@ fn setup_booths(
                 // Deviation: the reference widget draws only its model; a body pane clears to
                 // near-black, the chosen look where nothing sits behind the pane.
                 clear_color: ClearColorConfig::Custom(Color::srgb(0.055, 0.045, 0.04)),
+                // `FfxGlow::BOOTH` lands straight in the target image; skip the UpscalingNode pass.
+                output_mode: bevy::camera::CameraOutputMode::Skip,
                 ..default()
             },
             RenderTarget::Image(image.clone().into()),

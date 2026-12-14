@@ -387,15 +387,22 @@ fn build_light_data(
 }
 
 /// Render world, in `PrepareResources`: writes the packed light into the shared buffer before any
-/// draw reads it.
+/// draw reads it, skipping the ~8.5 KB upload on steady frames where neither the light data nor
+/// the target buffer changed.
 fn upload_light(
     queue: Res<RenderQueue>,
     buffer: Option<Res<SharedLightBuffer>>,
     data: Option<Res<WowLightData>>,
+    mut last_buf: Local<Option<bevy::render::render_resource::BufferId>>,
 ) {
     let (Some(buffer), Some(data)) = (buffer, data) else {
         return;
     };
+    let buf_id = buffer.0.id();
+    if !data.is_changed() && *last_buf == Some(buf_id) {
+        return;
+    }
+    *last_buf = Some(buf_id);
     queue.write_buffer(&buffer.0, 0, bytemuck::bytes_of(&data.0));
 }
 

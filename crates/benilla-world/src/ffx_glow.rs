@@ -18,7 +18,7 @@ use bevy::render::extract_resource::{ExtractResource, ExtractResourcePlugin};
 use bevy::render::render_graph::{
     NodeRunError, RenderGraphContext, RenderGraphExt, RenderLabel, ViewNode, ViewNodeRunner,
 };
-use bevy::render::render_phase::{TrackedRenderPass, ViewSortedRenderPhases};
+use bevy::render::render_phase::ViewSortedRenderPhases;
 use bevy::render::render_resource::binding_types::{sampler, texture_2d, uniform_buffer_sized};
 use bevy::render::render_resource::*;
 use bevy::render::renderer::{RenderContext, RenderDevice, RenderQueue};
@@ -555,8 +555,9 @@ struct FfxGlowTextures {
     quarter_a: CachedTexture,
     quarter_b: CachedTexture,
     /// The combine's 32-byte uniform, `(gain, death, haze, dither)` then the wave phases,
-    /// rewritten each frame by a queue write, which lands before the graph's submit.
+    /// rewritten only when the uniform value changes.
     gain_buf: Buffer,
+    last_gain: std::sync::Mutex<Option<[u32; 8]>>,
     /// Cached: the Gauss passes bind only the ¼-res pair. The downsample and combine bind the main
     /// texture, which `post_process_write` flips per call on a `Write` view, so bind per frame.
     gauss_h_bind: BindGroup,
@@ -572,6 +573,15 @@ struct FfxGlowTextures {
 }
 
 impl FfxGlowTextures {
+    fn upload_gain_if_changed(&self, queue: &RenderQueue, uniform: &[f32; 8]) {
+        let bits = uniform.map(f32::to_bits);
+        let mut last = self.last_gain.lock().unwrap();
+        if *last != Some(bits) {
+            *last = Some(bits);
+            queue.write_buffer(&self.gain_buf, 0, bytemuck::cast_slice(uniform));
+        }
+    }
+
     fn down_bind_for(
         &self,
         source: &TextureView,
@@ -776,6 +786,7 @@ fn prepare_textures(
             quarter_a,
             quarter_b,
             gain_buf,
+            last_gain: std::sync::Mutex::new(None),
             gauss_h_bind,
             gauss_v_bind,
             down_binds: std::sync::Mutex::new(Vec::with_capacity(2)),
@@ -976,11 +987,7 @@ impl ViewNode for FfxGlowNode {
             return Ok(()); // claimed: the combine is the UI camera's pass
         };
         // Written by whichever node runs the combine: this one, or the backdrop node when claimed.
-        world.resource::<RenderQueue>().write_buffer(
-            &textures.gain_buf,
-            0,
-            bytemuck::cast_slice(&uniform),
-        );
+        textures.upload_gain_if_changed(world.resource::<RenderQueue>(), &uniform);
         let bind = textures.combine_bind_for(out.source, pipelines, pipeline_cache, &render_device);
         let scissor = out.scissor_rect();
         let mut pass = render_context
@@ -1134,11 +1141,7 @@ impl ViewNode for FfxTransparent2dNode {
                 let (uniform, wave) = live_combine(world, glow);
                 // Still compiling: this frame has no world in it.
                 let combine = pipeline_cache.get_render_pipeline(view.pair.armed(wave))?;
-                world.resource::<RenderQueue>().write_buffer(
-                    &textures.gain_buf,
-                    0,
-                    bytemuck::cast_slice(&uniform),
-                );
+                textures.upload_gain_if_changed(world.resource::<RenderQueue>(), &uniform);
                 let bind = textures.combine_bind_for(
                     world_target.main_texture_view(),
                     pipelines,
@@ -1152,43 +1155,32 @@ impl ViewNode for FfxTransparent2dNode {
         let color_attachments = [Some(target.get_color_attachment())];
         let depth_stencil_attachment = Some(depth.get_attachment(StoreOp::Store));
 
-        render_context.add_command_buffer_generation_task(move |render_device| {
-            let mut command_encoder =
-                render_device.create_command_encoder(&CommandEncoderDescriptor {
-                    label: Some("main_transparent_pass_2d_command_encoder"),
-                });
-            {
-                let render_pass = command_encoder.begin_render_pass(&RenderPassDescriptor {
-                    label: Some("main_transparent_pass_2d"),
-                    color_attachments: &color_attachments,
-                    depth_stencil_attachment,
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                });
-                let mut render_pass = TrackedRenderPass::new(&render_device, render_pass);
-                let pass_span = diagnostics.pass_span(&mut render_pass, "main_transparent_pass_2d");
-                if let Some(viewport) = camera.viewport.as_ref() {
-                    render_pass.set_camera_viewport(viewport);
-                }
-                if let Some((combine, bind)) = ground.as_ref() {
-                    // No span of its own: a `pass_span` is also a pipeline-statistics query, wgpu
-                    // allows one active at a time, and Vulkan validation fails a nested one.
-                    render_pass.set_render_pipeline(combine);
-                    render_pass.set_bind_group(0, bind, &[]);
-                    render_pass.draw(0..3, 0..1);
-                }
-                if !transparent_phase.items.is_empty() {
-                    if let Err(err) = transparent_phase.render(&mut render_pass, world, view_entity)
-                    {
-                        error!(
-                            "Error encountered while rendering the transparent 2D phase {err:?}"
-                        );
-                    }
-                }
-                pass_span.end(&mut render_pass);
-            }
-            command_encoder.finish()
+        // Encode directly on the shared `CommandEncoder` (avoiding a CommandBuffer flush/split
+        // before `main_transparent_pass_2d` and a second split before `ui_gamma_decode`).
+        let mut render_pass = render_context.begin_tracked_render_pass(RenderPassDescriptor {
+            label: Some("main_transparent_pass_2d"),
+            color_attachments: &color_attachments,
+            depth_stencil_attachment,
+            timestamp_writes: None,
+            occlusion_query_set: None,
         });
+        let pass_span = diagnostics.pass_span(&mut render_pass, "main_transparent_pass_2d");
+        if let Some(viewport) = camera.viewport.as_ref() {
+            render_pass.set_camera_viewport(viewport);
+        }
+        if let Some((combine, bind)) = ground.as_ref() {
+            // No span of its own: a `pass_span` is also a pipeline-statistics query, wgpu
+            // allows one active at a time, and Vulkan validation fails a nested one.
+            render_pass.set_render_pipeline(combine);
+            render_pass.set_bind_group(0, bind, &[]);
+            render_pass.draw(0..3, 0..1);
+        }
+        if !transparent_phase.items.is_empty() {
+            if let Err(err) = transparent_phase.render(&mut render_pass, world, view_entity) {
+                error!("Error encountered while rendering the transparent 2D phase {err:?}");
+            }
+        }
+        pass_span.end(&mut render_pass);
         Ok(())
     }
 }

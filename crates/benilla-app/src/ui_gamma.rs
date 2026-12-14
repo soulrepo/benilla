@@ -95,9 +95,41 @@ struct UiGammaPipeline {
     sampler: Sampler,
     shader: Handle<Shader>,
     fullscreen: FullscreenShader,
-    /// The exponent's 16-byte uniform, queue-written each frame, which lands before the graph's
-    /// submit. One buffer, not one per view: [`UiGammaLane`] is on exactly one camera.
+    /// The exponent's 16-byte uniform, queue-written only when `lane.gamma` changes.
+    /// One buffer, not one per view: [`UiGammaLane`] is on exactly one camera.
     ramp: Buffer,
+    last_gamma: std::sync::atomic::AtomicU32,
+    bind_cache: std::sync::Mutex<Vec<(TextureViewId, BindGroup)>>,
+}
+
+impl UiGammaPipeline {
+    fn bind_for(
+        &self,
+        source: &TextureView,
+        pipeline_cache: &PipelineCache,
+        render_device: &RenderDevice,
+    ) -> BindGroup {
+        let id = source.id();
+        let mut cache = self.bind_cache.lock().unwrap();
+        if let Some((_, bg)) = cache.iter().find(|(k, _)| *k == id) {
+            return bg.clone();
+        }
+        let layout = pipeline_cache.get_bind_group_layout(&self.layout);
+        let bg = render_device.create_bind_group(
+            "ui_gamma_decode",
+            &layout,
+            &BindGroupEntries::sequential((
+                source,
+                &self.sampler,
+                self.ramp.as_entire_binding(),
+            )),
+        );
+        if cache.len() >= 4 {
+            cache.clear();
+        }
+        cache.push((id, bg.clone()));
+        bg
+    }
 }
 
 impl SpecializedRenderPipeline for UiGammaPipeline {
@@ -135,12 +167,22 @@ fn prepare_view_pipelines(
     pipeline_cache: Res<PipelineCache>,
     pipeline: Res<UiGammaPipeline>,
     mut pipelines: ResMut<SpecializedRenderPipelines<UiGammaPipeline>>,
-    views: Query<(Entity, &ExtractedCamera, &ViewTarget), With<UiGammaLane>>,
+    views: Query<
+        (
+            Entity,
+            &ExtractedCamera,
+            &ViewTarget,
+            Option<&ViewUiGammaPipeline>,
+        ),
+        With<UiGammaLane>,
+    >,
 ) {
-    for (entity, camera, target) in &views {
+    for (entity, camera, target, existing) in &views {
         let format = FinalPassTarget::format(&camera.output_mode, target);
         let id = pipelines.specialize(&pipeline_cache, &pipeline, format);
-        commands.entity(entity).insert(ViewUiGammaPipeline(id));
+        if existing.is_none_or(|e| e.0 != id) {
+            commands.entity(entity).insert(ViewUiGammaPipeline(id));
+        }
     }
 }
 
@@ -182,6 +224,8 @@ fn init_pipeline(
         shader: asset_server.load("embedded://benilla_app/shaders/ui_gamma.wgsl"),
         fullscreen: fullscreen_shader.clone(),
         ramp,
+        last_gamma: std::sync::atomic::AtomicU32::new(f32::NAN.to_bits()),
+        bind_cache: std::sync::Mutex::new(Vec::with_capacity(2)),
     });
 }
 
@@ -209,23 +253,25 @@ impl ViewNode for UiGammaNode {
             // Still compiling: the UI stays undecoded, over-bright, for a frame or two.
             return Ok(());
         };
-        // This frame's exponent as `[g, 0, 0, 0]`; the shader reads `.x`.
-        world.resource::<RenderQueue>().write_buffer(
-            &pipelines.ramp,
-            0,
-            bytemuck::cast_slice(&[lane.gamma, 0.0, 0.0, 0.0]),
-        );
+        // This frame's exponent as `[g, 0, 0, 0]`; the shader reads `.x`. Upload only on change.
+        let gamma_bits = lane.gamma.to_bits();
+        if pipelines
+            .last_gamma
+            .swap(gamma_bits, std::sync::atomic::Ordering::Relaxed)
+            != gamma_bits
+        {
+            world.resource::<RenderQueue>().write_buffer(
+                &pipelines.ramp,
+                0,
+                bytemuck::cast_slice(&[lane.gamma, 0.0, 0.0, 0.0]),
+            );
+        }
         // The swapchain for the `Skip` player-UI camera, the ping-pong target for a `Write` one.
         let out = FinalPassTarget::resolve(camera, view_target);
-        let layout = pipeline_cache.get_bind_group_layout(&pipelines.layout);
-        let bind = render_context.render_device().create_bind_group(
-            "ui_gamma_decode",
-            &layout,
-            &BindGroupEntries::sequential((
-                out.source,
-                &pipelines.sampler,
-                pipelines.ramp.as_entire_binding(),
-            )),
+        let bind = pipelines.bind_for(
+            out.source,
+            pipeline_cache,
+            render_context.render_device(),
         );
         // The perf journal buckets this span's name into `gpu_ui`.
         let diagnostics = render_context.diagnostic_recorder();

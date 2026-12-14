@@ -166,6 +166,33 @@ pub fn model_material(
     light: &Buffer,
     instance: Option<Entity>,
 ) -> Handle<WowModelMaterial> {
+    // An additive batch is a (ONE, ONE) add of gamma-space premultiplied colour: the shader and
+    // `specialize` must key on the same `clutter_fade.z` bit 2.
+    let source_cutout = blend == ModelBlend::AlphaTest && !alphatest_disabled();
+    let alpha_mode = if is_additive || fade_variant {
+        // A fade twin always blends (`0x70c1fd`); its source blend only sets the cutout marker.
+        AlphaMode::Blend
+    } else {
+        match blend {
+            ModelBlend::Opaque => AlphaMode::Opaque,
+            ModelBlend::AlphaTest if source_cutout => AlphaMode::Mask(VANILLA_ALPHA_KEY_REF),
+            ModelBlend::AlphaTest => AlphaMode::Opaque,
+            // Mod/Mod2x multiply what is drawn, so they need the scene under them; `specialize`
+            // sets the multiply factors from the marker bits below.
+            ModelBlend::Blend | ModelBlend::Mod | ModelBlend::Mod2x => AlphaMode::Blend,
+        }
+    };
+    // Canonicalize `batch_order` and `order` before lookup: opaque/cutout M2 batches never read
+    // either (`depth_bias = 0`, `sun_scale.y = 0`, and `order_m2_transparents` only touches
+    // `Transparent3d`), and ordered transparent M2 batches never read `batch_order`.
+    let key_batch_order = if (is_wmo && !wmo_bias_off())
+        || (matches!(alpha_mode, AlphaMode::Blend) && (sky_depth || order.is_none()))
+    {
+        batch_order
+    } else {
+        0
+    };
+    let key_order = order.filter(|_| matches!(alpha_mode, AlphaMode::Blend) && !sky_depth);
     let key = MatKey {
         light: light.id(),
         texture: texture.as_ref().map(Handle::id),
@@ -183,8 +210,8 @@ pub fn model_material(
         stage1: stage1.map(stage1_key),
         combine,
         shade,
-        batch_order,
-        order,
+        batch_order: key_batch_order,
+        order: key_order,
         uv_anim: uv_anim.map(|a| std::sync::Arc::as_ptr(a) as usize),
         rgb_anim: rgb_anim.map(|a| std::sync::Arc::as_ptr(a) as usize),
         wmo_class,
@@ -197,22 +224,6 @@ pub fn model_material(
     if let Some(h) = cache.fetch(&key) {
         return h;
     }
-    // An additive batch is a (ONE, ONE) add of gamma-space premultiplied colour: the shader and
-    // `specialize` must key on the same `clutter_fade.z` bit 2.
-    let source_cutout = blend == ModelBlend::AlphaTest && !alphatest_disabled();
-    let alpha_mode = if is_additive || fade_variant {
-        // A fade twin always blends (`0x70c1fd`); its source blend only sets the cutout marker.
-        AlphaMode::Blend
-    } else {
-        match blend {
-            ModelBlend::Opaque => AlphaMode::Opaque,
-            ModelBlend::AlphaTest if source_cutout => AlphaMode::Mask(VANILLA_ALPHA_KEY_REF),
-            ModelBlend::AlphaTest => AlphaMode::Opaque,
-            // Mod/Mod2x multiply what is drawn, so they need the scene under them; `specialize`
-            // sets the multiply factors from the marker bits below.
-            ModelBlend::Blend | ModelBlend::Mod | ModelBlend::Mod2x => AlphaMode::Blend,
-        }
-    };
     // Single-sided unless the M2's 0x04 flag is set.
     let cull_mode = if two_sided { None } else { Some(Face::Back) };
     // Transparent batches only: opaque passes never sort by it. Tying past index 899 is safe:
@@ -350,8 +361,8 @@ pub fn model_material(
                 },
                 stage1_texture: stage1.map(|s| s.texture.clone()),
                 light_buf: light.clone(),
-                // The sky keeps its own band.
-                order: order.filter(|_| !sky_depth),
+                // Transparent M2s only; the sky keeps its own band.
+                order: key_order,
             },
         },
     );

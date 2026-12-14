@@ -763,6 +763,8 @@ fn open(
                 order: PANE_CAMERA_ORDER,
                 // Transparent: a pane draws only its model; the window's art shows behind it.
                 clear_color: ClearColorConfig::Custom(Color::NONE),
+                // `FfxGlow::UI_PANE` lands straight in the target image; skip UpscalingNode.
+                output_mode: bevy::camera::CameraOutputMode::Skip,
                 ..default()
             },
             RenderTarget::Image(image.clone().into()),
