@@ -23,7 +23,7 @@ use crate::collision::{camera_layers, walk_layers, GroundDecalSurface, PickOcclu
 use crate::doodad_anim::wants_rig;
 use crate::interact::WorldObject;
 use crate::lighting::SharedLightBuffer;
-use crate::lighting::{PropProbeSlot, PropProbes};
+use crate::lighting::PropProbes;
 use crate::liquid::{spawn_wmo_liquids, LiquidAssets};
 use crate::model_forms::{FormSlices, ModelForms, ModelKey, WANT_SKINNED, WANT_SLOTS, WANT_STATIC};
 use crate::model_render::ModelKind;
@@ -694,18 +694,10 @@ pub(super) fn spawn_loaded_placements(
                     _ => None,
                 },
             );
-            // A despawn hook returns the slot to the table. A prop whose every batch merged spawns
-            // a bare carrier for it, since a blob cannot own one prop's slot.
+            // Owned by the parent WMO placement and released together in `release_placement`, so
+            // `StaticGx`-merged props need no bare carrier entity (nor `WmoGroupVis`/`ExteriorScene`).
             if let Some(slot) = interior_slot {
-                let owner = match ents.first() {
-                    Some(&first) => first,
-                    None => {
-                        let carrier = commands.spawn_empty().id();
-                        ents.push(carrier);
-                        carrier
-                    }
-                };
-                commands.entity(owner).insert(PropProbeSlot(slot));
+                p.probe_slots.push(slot);
             }
             // Cull the prop with the rooms that name it: the reference admits a WMO's doodads to
             // the frame per group its portal walk reaches (`0x685d70` → `0x6838f0` over the
@@ -971,6 +963,7 @@ mod retire_tests {
             map_box: None,
             chunks: Vec::new(),
             root_entities: 0,
+            probe_slots: Vec::new(),
         }
     }
 

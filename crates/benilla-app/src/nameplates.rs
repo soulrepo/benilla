@@ -526,14 +526,14 @@ pub(crate) fn drive_nameplates(
             );
         }
     }
-    // Written only while a flash is live, so an idle frame does not re-upload the material.
+    // Written only while a flash is live and its colour moves, so idle frames do not re-upload.
     if flash.unit.is_some() {
-        if let Some(mat) = plates
-            .materials
-            .get(&NamePaint::Flash)
-            .and_then(|h| materials.get_mut(h))
-        {
-            mat.base_color = flash.color;
+        if let Some(h) = plates.materials.get(&NamePaint::Flash) {
+            if materials.get(h).is_some_and(|m| m.base_color != flash.color) {
+                if let Some(mat) = materials.get_mut(h) {
+                    mat.base_color = flash.color;
+                }
+            }
         }
     }
     // The billboard facing: screen-aligned (the camera's own rotation), this frame's camera.

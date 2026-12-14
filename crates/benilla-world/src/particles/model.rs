@@ -176,17 +176,22 @@ pub(super) fn update_model_particles(
                     scale: Vec3::splat(size * inst_scale),
                 }
             };
+            let rgb = benilla_assets::quant255([rgba[0], rgba[1], rgba[2]]);
+            let tint = Vec4::new(rgb[0], rgb[1], rgb[2], 1.0);
+            let next_tag = crate::mesh_tag::alpha_bits(rgba[3]);
             for (e, mat) in &slot.meshes {
                 if let Ok((mut t, mut g, mut vis, mut tag)) = draws.get_mut(*e) {
-                    *t = tf;
-                    *g = GlobalTransform::from(tf);
-                    if *vis != Visibility::Inherited {
-                        *vis = Visibility::Inherited;
+                    if *t != tf {
+                        *t = tf;
+                        *g = GlobalTransform::from(tf);
                     }
-                    *tag = MeshTag(crate::mesh_tag::alpha_bits(rgba[3]));
+                    vis.set_if_neq(Visibility::Inherited);
+                    tag.set_if_neq(MeshTag(next_tag));
                 }
-                if let Some(m) = materials.get_mut(mat) {
-                    m.extension.tint = Vec4::new(rgba[0], rgba[1], rgba[2], 1.0);
+                if materials.get(mat).is_some_and(|m| m.extension.tint != tint) {
+                    if let Some(m) = materials.get_mut(mat) {
+                        m.extension.tint = tint;
+                    }
                 }
             }
         }

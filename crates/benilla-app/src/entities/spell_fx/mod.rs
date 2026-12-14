@@ -82,11 +82,16 @@ pub(crate) fn tick_fx_tint(
     }
     let now = time.elapsed_secs();
     reg.0.retain(|id, (anim, origin)| {
-        let Some(mat) = materials.get_mut(*id) else {
+        let Some(cur) = materials.get(*id) else {
             return false; // the instance despawned, and its clone with it
         };
-        let rgb = anim.sample(now - *origin);
-        mat.extension.tint = Vec4::new(rgb[0], rgb[1], rgb[2], 1.0);
+        let rgb = benilla_assets::quant255(anim.sample(now - *origin));
+        let next = Vec4::new(rgb[0], rgb[1], rgb[2], 1.0);
+        if cur.extension.tint != next {
+            if let Some(mat) = materials.get_mut(*id) {
+                mat.extension.tint = next;
+            }
+        }
         true
     });
 }

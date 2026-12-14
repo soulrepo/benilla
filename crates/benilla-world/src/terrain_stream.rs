@@ -271,6 +271,9 @@ struct Placement {
     chunks: Vec<(i32, i32)>,
     /// How many of [`Self::entities`] the root's own spawn made; the props' and their welds follow.
     root_entities: usize,
+    /// Interior-prop probe slots owned directly by this WMO placement (released together on
+    /// placement despawn so `StaticGx`-merged props need no bare carrier entity).
+    probe_slots: Vec<u16>,
 }
 
 /// How much of the world wanted around the view focus is there, read by the loading bar and by
@@ -1270,6 +1273,7 @@ fn register_doodad(
             map_box: None,
             chunks: Vec::new(),
             root_entities: 0,
+            probe_slots: Vec::new(),
         },
     );
     placements.pending_spawns += 1;
@@ -1303,6 +1307,7 @@ fn register_wmo(placements: &mut Placements, asset_server: &AssetServer, w: &Wmo
             map_box: Some(w.bounds),
             chunks: Vec::new(),
             root_entities: 0,
+            probe_slots: Vec::new(),
         },
     );
     placements.pending_spawns += 1;
@@ -1603,6 +1608,17 @@ fn release_placement(
             for e in p.entities {
                 commands.entity(e).try_despawn();
             }
+            if !p.probe_slots.is_empty() {
+                let slots = p.probe_slots;
+                commands.queue(move |world: &mut World| {
+                    if let Some(mut probes) = world.get_resource_mut::<crate::lighting::PropProbes>()
+                    {
+                        for slot in slots {
+                            probes.release(slot);
+                        }
+                    }
+                });
+            }
         }
     }
 }
@@ -1788,6 +1804,7 @@ mod straddler_tests {
             map_box: None,
             chunks: Vec::new(),
             root_entities: 0,
+            probe_slots: Vec::new(),
         }
     }
 

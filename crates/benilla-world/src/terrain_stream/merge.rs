@@ -743,6 +743,7 @@ mod tests {
             map_box: None,
             chunks: Vec::new(),
             root_entities: 0,
+            probe_slots: Vec::new(),
         }
     }
 
