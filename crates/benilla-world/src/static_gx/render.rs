@@ -4,20 +4,24 @@
 //! a region draws once every member's `GpuImage` is resident.
 
 use bevy::camera::primitives::Aabb;
+use bevy::camera::{MainPassResolutionOverride, Viewport};
+use bevy::core_pipeline::core_3d::graph::{Core3d, Node3d};
+use bevy::core_pipeline::core_3d::{AlphaMask3d, Opaque3d, CORE_3D_DEPTH_FORMAT};
 use bevy::ecs::query::QueryItem;
 use bevy::image::Image;
 use bevy::mesh::VertexBufferLayout;
 use bevy::platform::collections::HashMap;
 use bevy::prelude::*;
+use bevy::render::camera::ExtractedCamera;
 use bevy::render::diagnostic::RecordDiagnostics;
 use bevy::render::extract_component::{ExtractComponent, ExtractComponentPlugin};
 use bevy::render::extract_resource::{ExtractResource, ExtractResourcePlugin};
 use bevy::render::mesh::allocator::MeshAllocator;
-use bevy::render::mesh::RenderMesh;
 use bevy::render::render_asset::RenderAssets;
 use bevy::render::render_graph::{
-    NodeRunError, RenderGraphContext, RenderGraphExt, RenderLabel, ViewNode, ViewNodeRunner,
+    NodeRunError, RenderGraphContext, RenderGraphExt, ViewNode, ViewNodeRunner,
 };
+use bevy::render::render_phase::{TrackedRenderPass, ViewBinnedRenderPhases};
 use bevy::render::render_resource::binding_types::{
     sampler, storage_buffer_read_only_sized, texture_2d_array, uniform_buffer, uniform_buffer_sized,
 };
@@ -30,9 +34,6 @@ use bevy::render::view::{
 use bevy::render::{Render, RenderSystems};
 use bevy::shader::ShaderDefVal;
 use std::ops::Range;
-
-use bevy::core_pipeline::core_3d::graph::{Core3d, Node3d};
-use bevy::core_pipeline::core_3d::CORE_3D_DEPTH_FORMAT;
 
 /// One baked item's draw facts, in bake order: the vertex word's low bits index its record.
 #[derive(Clone)]
@@ -57,6 +58,9 @@ pub(crate) struct GxItemDraw {
 #[derive(Clone)]
 pub(crate) struct GxCellDraw {
     pub mesh: Handle<Mesh>,
+    /// Bake-order triangle indices; `assemble_region` reorders them by `(bucket, pool_slot, group)`
+    /// into a region-owned GPU index buffer so all items sharing a texture-array class coalesce.
+    pub indices: std::sync::Arc<[u32]>,
     /// The recentring origin: shader world = vertex + origin.
     pub origin: Vec3,
     /// Mesh-local bound (recentred); world bound = origin + this.
@@ -138,16 +142,30 @@ struct GxRun {
     group: Option<u16>,
 }
 
+/// One item's position inside the pool-slot-sorted GPU index buffer, kept for kill-driven run
+/// rebuilds without re-uploading indices.
+struct GxOrderedItem {
+    /// Original bake-order index into `GxCellDraw::killed` / `records`.
+    orig_idx: usize,
+    slot: u16,
+    cutout: bool,
+    two_sided: bool,
+    group: Option<u16>,
+    index_range: Range<u32>,
+}
+
 /// A region's assembled GPU state, cached until its bake (mesh handle) changes.
 struct GxCellGpu {
     mesh: AssetId<Mesh>,
+    /// Pool-slot-ordered GPU index buffer (`IndexFormat::Uint32`).
+    index_buffer: Buffer,
     /// One bind group per pool class the region's items touch: (pool class, bind group).
     bind_groups: Vec<(u16, BindGroup)>,
     record_table: Buffer,
     #[allow(dead_code)] // held alive for the bind groups that reference it
     cell_uniform: Buffer,
-    /// Per item, its index into `bind_groups`, kept for kill-driven run rebuilds.
-    item_slot: Vec<u16>,
+    /// Items in sorted index-buffer order, kept for kill-driven run rebuilds.
+    ordered_items: Vec<GxOrderedItem>,
     runs: Vec<GxRun>,
     /// CPU copy of the record table, which the kill and fog syncs rewrite and re-upload.
     records: Vec<[u32; 4]>,
@@ -161,6 +179,10 @@ struct GxGpuCache {
     cells: HashMap<(i32, i32), GxCellGpu>,
     wmos: HashMap<Entity, GxCellGpu>,
     props: HashMap<Entity, GxCellGpu>,
+    /// Last published `Arc` map pointers; `.retain()` only runs when a map actually changed.
+    last_cells_ptr: usize,
+    last_wmos_ptr: usize,
+    last_props_ptr: usize,
 }
 
 #[derive(Resource)]
@@ -363,19 +385,34 @@ fn prepare_static_gx(
         cache.cells.clear();
         cache.wmos.clear();
         cache.props.clear();
+        cache.last_cells_ptr = 0;
+        cache.last_wmos_ptr = 0;
+        cache.last_props_ptr = 0;
         return;
     }
 
-    // Drop cache entries whose region vanished or re-baked.
-    cache
-        .cells
-        .retain(|c, gpu| gx.cells.get(c).is_some_and(|d| d.mesh.id() == gpu.mesh));
-    cache
-        .wmos
-        .retain(|e, gpu| gx.wmos.get(e).is_some_and(|d| d.mesh.id() == gpu.mesh));
-    cache
-        .props
-        .retain(|e, gpu| gx.props.get(e).is_some_and(|d| d.mesh.id() == gpu.mesh));
+    // Drop cache entries whose region vanished or re-baked (only when the published Arc moved).
+    let cells_ptr = std::sync::Arc::as_ptr(&gx.cells) as usize;
+    if cache.last_cells_ptr != cells_ptr {
+        cache
+            .cells
+            .retain(|c, gpu| gx.cells.get(c).is_some_and(|d| d.mesh.id() == gpu.mesh));
+        cache.last_cells_ptr = cells_ptr;
+    }
+    let wmos_ptr = std::sync::Arc::as_ptr(&gx.wmos) as usize;
+    if cache.last_wmos_ptr != wmos_ptr {
+        cache
+            .wmos
+            .retain(|e, gpu| gx.wmos.get(e).is_some_and(|d| d.mesh.id() == gpu.mesh));
+        cache.last_wmos_ptr = wmos_ptr;
+    }
+    let props_ptr = std::sync::Arc::as_ptr(&gx.props) as usize;
+    if cache.last_props_ptr != props_ptr {
+        cache
+            .props
+            .retain(|e, gpu| gx.props.get(e).is_some_and(|d| d.mesh.id() == gpu.mesh));
+        cache.last_props_ptr = props_ptr;
+    }
 
     for vis in &gx.visible {
         match vis {
@@ -457,7 +494,7 @@ fn prepare_static_gx(
             rec[3] = (rec[3] & !1) | kill_bit(&draw.killed, i);
         }
         render_queue.write_buffer(&gpu.record_table, 0, bytemuck::cast_slice(&gpu.records));
-        gpu.runs = build_runs(&draw.draws, &gpu.item_slot, &draw.killed);
+        gpu.runs = build_runs(&gpu.ordered_items, &draw.killed);
         gpu.killed_applied = draw.killed_rev;
     }
 
@@ -567,13 +604,21 @@ fn assemble_region(
         };
         item_slot.push(u16::try_from(slot).expect("gx region under u16 slots"));
     }
-    let runs = build_runs(&draw.draws, &item_slot, &draw.killed);
+    let (sorted_indices, ordered_items) =
+        order_items_and_indices(&draw.draws, &item_slot, &draw.indices);
+    let index_buffer = render_device.create_buffer_with_data(&BufferInitDescriptor {
+        label: Some("static_gx_indices"),
+        contents: bytemuck::cast_slice(&sorted_indices),
+        usage: BufferUsages::INDEX,
+    });
+    let runs = build_runs(&ordered_items, &draw.killed);
     Some(GxCellGpu {
         mesh: draw.mesh.id(),
+        index_buffer,
         bind_groups,
         record_table,
         cell_uniform,
-        item_slot,
+        ordered_items,
         runs,
         records,
         killed_applied: draw.killed_rev,
@@ -582,15 +627,52 @@ fn assemble_region(
     })
 }
 
+/// Reorder triangle indices by `(pipeline_bucket, bind_group_slot, group)` so all items sharing a
+/// texture-array pool class become contiguous ranges; vertices stay untouched because each
+/// vertex's word low bits still index `records[orig_idx]`.
+fn order_items_and_indices(
+    draws: &[GxItemDraw],
+    item_slot: &[u16],
+    indices: &[u32],
+) -> (Vec<u32>, Vec<GxOrderedItem>) {
+    let mut order: Vec<usize> = (0..draws.len()).collect();
+    order.sort_by_key(|&i| {
+        let item = &draws[i];
+        (
+            (u8::from(item.cutout) << 1) | u8::from(item.two_sided),
+            item_slot[i],
+            item.group,
+        )
+    });
+    let mut sorted_indices: Vec<u32> = Vec::with_capacity(indices.len());
+    let mut ordered_items: Vec<GxOrderedItem> = Vec::with_capacity(draws.len());
+    for i in order {
+        let item = &draws[i];
+        let src = &indices[item.index_range.start as usize..item.index_range.end as usize];
+        let start = sorted_indices.len() as u32;
+        sorted_indices.extend_from_slice(src);
+        let end = sorted_indices.len() as u32;
+        ordered_items.push(GxOrderedItem {
+            orig_idx: i,
+            slot: item_slot[i],
+            cutout: item.cutout,
+            two_sided: item.two_sided,
+            group: item.group,
+            index_range: start..end,
+        });
+    }
+    (sorted_indices, ordered_items)
+}
+
 /// Coalesce adjacent live items sharing (slot, bucket, group) into draw runs; a killed item is
 /// skipped, so a fully gone cell submits nothing.
-fn build_runs(draws: &[GxItemDraw], item_slot: &[u16], killed: &[u64]) -> Vec<GxRun> {
+fn build_runs(ordered: &[GxOrderedItem], killed: &[u64]) -> Vec<GxRun> {
     let mut runs: Vec<GxRun> = Vec::new();
-    for (i, item) in draws.iter().enumerate() {
-        if kill_bit(killed, i) != 0 {
+    for item in ordered {
+        if kill_bit(killed, item.orig_idx) != 0 {
             continue;
         }
-        let slot = usize::from(item_slot[i]);
+        let slot = usize::from(item.slot);
         match runs.last_mut() {
             Some(r)
                 if r.slot == slot
@@ -624,154 +706,251 @@ fn kill_bit(killed: &[u64], i: usize) -> u32 {
 
 /// Group 0: bevy's view uniform and the `wow_shared_light` storage every material binds.
 #[derive(Resource)]
-struct GxViewBind(BindGroup);
+struct GxViewBind {
+    bind_group: BindGroup,
+    view_buf: BufferId,
+    light_buf: BufferId,
+}
 
 fn prepare_view_bind(
     mut commands: Commands,
+    existing: Option<Res<GxViewBind>>,
     pipes: Res<GxPipelines>,
     pipeline_cache: Res<PipelineCache>,
     render_device: Res<RenderDevice>,
     view_uniforms: Res<ViewUniforms>,
     light: Option<Res<crate::lighting::SharedLightBuffer>>,
 ) {
-    let (Some(view_binding), Some(light)) = (view_uniforms.uniforms.binding(), light) else {
+    let (Some(view_buf), Some(view_binding), Some(light)) = (
+        view_uniforms.uniforms.buffer(),
+        view_uniforms.uniforms.binding(),
+        light,
+    ) else {
         return;
     };
+    let view_id = view_buf.id();
+    let light_id = light.0.id();
+    if existing
+        .as_ref()
+        .is_some_and(|b| b.view_buf == view_id && b.light_buf == light_id)
+    {
+        return;
+    }
     let layout = pipeline_cache.get_bind_group_layout(&pipes.view_layout);
-    commands.insert_resource(GxViewBind(render_device.create_bind_group(
-        "static_gx_view",
-        &layout,
-        &BindGroupEntries::sequential((view_binding, light.0.as_entire_binding())),
-    )));
+    commands.insert_resource(GxViewBind {
+        bind_group: render_device.create_bind_group(
+            "static_gx_view",
+            &layout,
+            &BindGroupEntries::sequential((view_binding, light.0.as_entire_binding())),
+        ),
+        view_buf: view_id,
+        light_buf: light_id,
+    });
 }
 
-#[derive(Debug, Hash, PartialEq, Eq, Clone, RenderLabel)]
-struct StaticGxLabel;
+/// Draw all visible `StaticGx` regions into an already-open opaque render pass, coalescing
+/// consecutive admitted runs that share `(pipeline, bind_group_slot)` and contiguous index ranges.
+fn draw_static_gx<'w>(
+    pass: &mut TrackedRenderPass<'w>,
+    view_offset: &ViewUniformOffset,
+    world: &'w World,
+) {
+    let _t = super::gx_perf_guard(4);
+    let gx = world.resource::<GxWorld>();
+    if gx.visible.is_empty() && gx.visible_wmos.is_empty() {
+        return;
+    }
+    let cache = world.resource::<GxGpuCache>();
+    let pipes = world.resource::<GxPipelines>();
+    let pipeline_cache = world.resource::<PipelineCache>();
+    let Some(view_bind) = world.get_resource::<GxViewBind>() else {
+        return;
+    };
+    // All four pipelines or none: a region drawing only its opaque half would flash its
+    // cutout content off for a frame. Indexed by `(cutout << 1) | two_sided` on the stack.
+    let mut ready: [Option<&RenderPipeline>; 4] = [None; 4];
+    for (&k, &id) in &pipes.pipelines {
+        let idx = (usize::from(k.0) << 1) | usize::from(k.1);
+        match pipeline_cache.get_render_pipeline(id) {
+            Some(p) => ready[idx] = Some(p),
+            None => return,
+        }
+    }
+    let ready: [&RenderPipeline; 4] = [
+        ready[0].unwrap(),
+        ready[1].unwrap(),
+        ready[2].unwrap(),
+        ready[3].unwrap(),
+    ];
+    let allocator = world.resource::<MeshAllocator>();
+    let mut view_bound = false;
+    let mut cur_pipe: Option<usize> = None;
 
+    let mut draw_region = |gpu: &'w GxCellGpu, draw: &'w GxCellDraw, sel: Option<&'w GxSel>| {
+        if gpu.runs.is_empty() {
+            return;
+        }
+        let Some(vslice) = allocator.mesh_vertex_slice(&draw.mesh.id()) else {
+            return;
+        };
+        if !view_bound {
+            pass.set_bind_group(0, &view_bind.bind_group, &[view_offset.offset]);
+            view_bound = true;
+        }
+        let vbase = i32::try_from(vslice.range.start).unwrap_or(0);
+        pass.set_vertex_buffer(0, vslice.buffer.slice(..));
+        pass.set_index_buffer(gpu.index_buffer.slice(..), IndexFormat::Uint32);
+        let mut cur_slot: Option<usize> = None;
+        let mut pending: Option<(usize, usize, Range<u32>)> = None;
+        for run in &gpu.runs {
+            if let (Some(sel), Some(group)) = (sel, run.group) {
+                if !sel.drawn.get(usize::from(group)).copied().unwrap_or(false) {
+                    continue;
+                }
+            }
+            let pipe_idx = (usize::from(run.cutout) << 1) | usize::from(run.two_sided);
+            match &mut pending {
+                Some((p_pipe, p_slot, p_range))
+                    if *p_pipe == pipe_idx
+                        && *p_slot == run.slot
+                        && p_range.end == run.index_range.start =>
+                {
+                    p_range.end = run.index_range.end;
+                }
+                _ => {
+                    if let Some((p_pipe, p_slot, p_range)) = pending.take() {
+                        if cur_pipe != Some(p_pipe) {
+                            pass.set_render_pipeline(ready[p_pipe]);
+                            cur_pipe = Some(p_pipe);
+                        }
+                        if cur_slot != Some(p_slot) {
+                            pass.set_bind_group(1, &gpu.bind_groups[p_slot].1, &[]);
+                            cur_slot = Some(p_slot);
+                        }
+                        pass.draw_indexed(p_range, vbase, 0..1);
+                    }
+                    pending = Some((pipe_idx, run.slot, run.index_range.clone()));
+                }
+            }
+        }
+        if let Some((p_pipe, p_slot, p_range)) = pending {
+            if cur_pipe != Some(p_pipe) {
+                pass.set_render_pipeline(ready[p_pipe]);
+                cur_pipe = Some(p_pipe);
+            }
+            if cur_slot != Some(p_slot) {
+                pass.set_bind_group(1, &gpu.bind_groups[p_slot].1, &[]);
+            }
+            pass.draw_indexed(p_range, vbase, 0..1);
+        }
+    };
+
+    // WMO regions first, then the doodad phase near-first, the 1.12 client's WMO-then-doodad
+    // drain order. Cells draw whole; a region draws only its admitted runs.
+    for (entity, sel) in &gx.visible_wmos {
+        if let (Some(gpu), Some(draw)) = (cache.wmos.get(entity), gx.wmos.get(entity)) {
+            draw_region(gpu, draw, Some(sel));
+        }
+    }
+    for vis in &gx.visible {
+        match vis {
+            GxDoodadVis::Cell(cell) => {
+                if let (Some(gpu), Some(draw)) = (cache.cells.get(cell), gx.cells.get(cell)) {
+                    draw_region(gpu, draw, None);
+                }
+            }
+            GxDoodadVis::Prop(entity, sel) => {
+                if let (Some(gpu), Some(draw)) = (cache.props.get(entity), gx.props.get(entity)) {
+                    draw_region(gpu, draw, Some(sel));
+                }
+            }
+        }
+    }
+}
+
+/// Replaces Bevy's `MainOpaquePass3dNode` under `Node3d::MainOpaquePass`: draws `StaticGx` first
+/// (as early-Z occluders for terrain) then `Opaque3d` and `AlphaMask3d` inside a single render
+/// pass on the shared `CommandEncoder`, eliminating both the extra full-res `static_gx` render
+/// pass and per-view CommandBuffer splits (including on small portrait/UI booths).
 #[derive(Default)]
-struct StaticGxNode;
+struct WorldMainOpaquePass3dNode;
 
-impl ViewNode for StaticGxNode {
+impl ViewNode for WorldMainOpaquePass3dNode {
     type ViewQuery = (
+        &'static ExtractedCamera,
+        &'static ExtractedView,
         &'static ViewTarget,
         &'static ViewDepthTexture,
         &'static ViewUniformOffset,
-        &'static StaticGxView,
+        Option<&'static MainPassResolutionOverride>,
+        Option<&'static StaticGxView>,
     );
 
     fn run<'w>(
         &self,
-        _graph: &mut RenderGraphContext,
+        graph: &mut RenderGraphContext,
         render_context: &mut RenderContext<'w>,
-        (target, depth, view_offset, _marker): QueryItem<'w, '_, Self::ViewQuery>,
+        (
+            camera,
+            extracted_view,
+            target,
+            depth,
+            view_uniform_offset,
+            resolution_override,
+            static_gx_view,
+        ): QueryItem<'w, '_, Self::ViewQuery>,
         world: &'w World,
     ) -> Result<(), NodeRunError> {
-        let _t = super::gx_perf_guard(4);
-        let gx = world.resource::<GxWorld>();
-        if gx.visible.is_empty() && gx.visible_wmos.is_empty() {
-            return Ok(());
-        }
-        let cache = world.resource::<GxGpuCache>();
-        let pipes = world.resource::<GxPipelines>();
-        let pipeline_cache = world.resource::<PipelineCache>();
-        let Some(view_bind) = world.get_resource::<GxViewBind>() else {
+        let (Some(opaque_phases), Some(alpha_mask_phases)) = (
+            world.get_resource::<ViewBinnedRenderPhases<Opaque3d>>(),
+            world.get_resource::<ViewBinnedRenderPhases<AlphaMask3d>>(),
+        ) else {
             return Ok(());
         };
-        let meshes = world.resource::<RenderAssets<RenderMesh>>();
-        let allocator = world.resource::<MeshAllocator>();
-        // WMO regions first, then the doodad phase near-first, the 1.12 client's WMO-then-doodad
-        // drain order. Cells draw whole; a region draws only its admitted runs.
-        let mut resolved: Vec<(&GxCellGpu, &GxCellDraw, Option<&GxSel>)> = Vec::new();
-        for (entity, sel) in &gx.visible_wmos {
-            if let (Some(gpu), Some(draw)) = (cache.wmos.get(entity), gx.wmos.get(entity)) {
-                resolved.push((gpu, draw, Some(sel)));
-            }
-        }
-        for vis in &gx.visible {
-            match vis {
-                GxDoodadVis::Cell(cell) => {
-                    if let (Some(gpu), Some(draw)) = (cache.cells.get(cell), gx.cells.get(cell)) {
-                        resolved.push((gpu, draw, None));
-                    }
-                }
-                GxDoodadVis::Prop(entity, sel) => {
-                    if let (Some(gpu), Some(draw)) = (cache.props.get(entity), gx.props.get(entity))
-                    {
-                        resolved.push((gpu, draw, Some(sel)));
-                    }
-                }
-            }
-        }
-        if resolved.is_empty() {
+        let (Some(opaque_phase), Some(alpha_mask_phase)) = (
+            opaque_phases.get(&extracted_view.retained_view_entity),
+            alpha_mask_phases.get(&extracted_view.retained_view_entity),
+        ) else {
             return Ok(());
-        }
-        // All four pipelines or none: a region drawing only its opaque half would flash its
-        // cutout content off for a frame. Indexed by `(cutout << 1) | two_sided` on the stack.
-        let mut ready: [Option<&RenderPipeline>; 4] = [None; 4];
-        for (&k, &id) in &pipes.pipelines {
-            let idx = (usize::from(k.0) << 1) | usize::from(k.1);
-            match pipeline_cache.get_render_pipeline(id) {
-                Some(p) => ready[idx] = Some(p),
-                None => return Ok(()),
-            }
-        }
-        let ready: [&RenderPipeline; 4] = [
-            ready[0].unwrap(),
-            ready[1].unwrap(),
-            ready[2].unwrap(),
-            ready[3].unwrap(),
-        ];
-        let depth_attachment = depth.get_attachment(StoreOp::Store);
-        let color_attachment = target.get_color_attachment();
-        // `render/static_gx/elapsed_gpu` on Vulkan and DX12: the perf journal's `gpu_static`.
+        };
+
         let diagnostics = render_context.diagnostic_recorder();
-        let mut pass = render_context.begin_tracked_render_pass(RenderPassDescriptor {
-            label: Some("static_gx"),
-            color_attachments: &[Some(color_attachment)],
-            depth_stencil_attachment: Some(depth_attachment),
+        let color_attachments = [Some(target.get_color_attachment())];
+        let depth_stencil_attachment = Some(depth.get_attachment(StoreOp::Store));
+        let view_entity = graph.view_entity();
+
+        let mut render_pass = render_context.begin_tracked_render_pass(RenderPassDescriptor {
+            label: Some("main_opaque_pass_3d"),
+            color_attachments: &color_attachments,
+            depth_stencil_attachment,
             timestamp_writes: None,
             occlusion_query_set: None,
         });
-        let span = diagnostics.pass_span(&mut pass, "static_gx");
-        pass.set_bind_group(0, &view_bind.0, &[view_offset.offset]);
-        for (gpu, draw, sel) in &resolved {
-            let Some(mesh) = meshes.get(draw.mesh.id()) else {
-                continue;
-            };
-            let (Some(vslice), Some(islice)) = (
-                allocator.mesh_vertex_slice(&draw.mesh.id()),
-                allocator.mesh_index_slice(&draw.mesh.id()),
-            ) else {
-                continue;
-            };
-            let index_format = match &mesh.buffer_info {
-                bevy::render::mesh::RenderMeshBufferInfo::Indexed { index_format, .. } => {
-                    *index_format
-                }
-                bevy::render::mesh::RenderMeshBufferInfo::NonIndexed => continue,
-            };
-            pass.set_vertex_buffer(0, vslice.buffer.slice(..));
-            pass.set_index_buffer(islice.buffer.slice(..), index_format);
-            for run in &gpu.runs {
-                // A region's run draws only if its selection key is admitted; a cell run always.
-                if let (Some(sel), Some(group)) = (sel, run.group) {
-                    if !sel.drawn.get(usize::from(group)).copied().unwrap_or(false) {
-                        continue;
-                    }
-                }
-                pass.set_render_pipeline(
-                    ready[(usize::from(run.cutout) << 1) | usize::from(run.two_sided)],
-                );
-                pass.set_bind_group(1, &gpu.bind_groups[run.slot].1, &[]);
-                pass.draw_indexed(
-                    (islice.range.start + run.index_range.start)
-                        ..(islice.range.start + run.index_range.end),
-                    i32::try_from(vslice.range.start).unwrap_or(0),
-                    0..1,
-                );
+        let pass_span = diagnostics.pass_span(&mut render_pass, "main_opaque_pass_3d");
+
+        if let Some(viewport) =
+            Viewport::from_viewport_and_override(camera.viewport.as_ref(), resolution_override)
+        {
+            render_pass.set_camera_viewport(&viewport);
+        }
+
+        if static_gx_view.is_some() {
+            draw_static_gx(&mut render_pass, view_uniform_offset, world);
+        }
+
+        if !opaque_phase.is_empty() {
+            if let Err(err) = opaque_phase.render(&mut render_pass, world, view_entity) {
+                error!("Error encountered while rendering the opaque phase {err:?}");
             }
         }
-        span.end(&mut pass);
+
+        if !alpha_mask_phase.is_empty() {
+            if let Err(err) = alpha_mask_phase.render(&mut render_pass, world, view_entity) {
+                error!("Error encountered while rendering the alpha mask phase {err:?}");
+            }
+        }
+
+        pass_span.end(&mut render_pass);
         Ok(())
     }
 }
@@ -800,13 +979,11 @@ pub(super) fn build(app: &mut App) {
                 prepare_view_bind.in_set(RenderSystems::PrepareBindGroups),
             ),
         )
-        .add_render_graph_node::<ViewNodeRunner<StaticGxNode>>(Core3d, StaticGxLabel)
-        // Before bevy's opaque pass, as early-z occluders for terrain. This pass takes the depth
-        // and colour clear (attachments clear on first use); with nothing visible it returns
-        // untouched and the opaque pass clears.
-        .add_render_graph_edges(
+        // Replace Bevy's opaque 3D node under its own label so all edges survive while folding
+        // `StaticGx` directly into `main_opaque_pass_3d` (one pass, no CommandBuffer split).
+        .add_render_graph_node::<ViewNodeRunner<WorldMainOpaquePass3dNode>>(
             Core3d,
-            (Node3d::StartMainPass, StaticGxLabel, Node3d::MainOpaquePass),
+            Node3d::MainOpaquePass,
         );
 }
 
@@ -861,19 +1038,47 @@ mod tests {
             item(9..12, true), // bucket change
             item(12..15, true),
         ];
+        let indices: Vec<u32> = (0..15).collect();
         let slots = vec![0, 0, 0, 0, 1]; // the last item binds another pool class
-        let runs = build_runs(&draws, &slots, &[]);
+        let (_, ordered) = order_items_and_indices(&draws, &slots, &indices);
+        let runs = build_runs(&ordered, &[]);
         assert_eq!(runs.len(), 3, "opaque span fused; cutout split by slot");
         assert_eq!(runs[0].index_range, 0..9);
         assert_eq!(runs[1].index_range, 9..12);
         assert!(runs[1].cutout);
         assert_eq!(runs[2].slot, 1);
         // Kill the middle opaque item: the fused run splits around it.
-        let runs = build_runs(&draws, &slots, &[0b010u64]);
+        let runs = build_runs(&ordered, &[0b010u64]);
         assert_eq!(runs.len(), 4);
         assert_eq!(runs[0].index_range, 0..3);
         assert_eq!(runs[1].index_range, 6..9);
         // Kill everything: nothing is submitted.
-        assert!(build_runs(&draws, &slots, &[0b11111u64]).is_empty());
+        assert!(build_runs(&ordered, &[0b11111u64]).is_empty());
+    }
+
+    #[test]
+    fn interleaved_pool_slots_reorder_into_contiguous_runs_preserving_orig_kills() {
+        // Items alternate slots 0, 1, 0, 1 in bake order (as random AssetId<Image> sorting yields).
+        let draws = vec![
+            item(0..3, false),
+            item(3..6, false),
+            item(6..9, false),
+            item(9..12, false),
+        ];
+        let indices: Vec<u32> = (0..12).collect();
+        let slots = vec![0, 1, 0, 1];
+        let (sorted_indices, ordered) = order_items_and_indices(&draws, &slots, &indices);
+        assert_eq!(sorted_indices, vec![0, 1, 2, 6, 7, 8, 3, 4, 5, 9, 10, 11]);
+        let runs = build_runs(&ordered, &[]);
+        assert_eq!(runs.len(), 2, "4 interleaved items collapse into 2 slot runs");
+        assert_eq!(runs[0].slot, 0);
+        assert_eq!(runs[0].index_range, 0..6);
+        assert_eq!(runs[1].slot, 1);
+        assert_eq!(runs[1].index_range, 6..12);
+        // Killing original item 2 (slot 0, second half) removes indices 3..6 while keeping 0..3.
+        let runs = build_runs(&ordered, &[1u64 << 2]);
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs[0].index_range, 0..3);
+        assert_eq!(runs[1].index_range, 6..12);
     }
 }

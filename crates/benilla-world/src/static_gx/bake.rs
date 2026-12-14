@@ -4,7 +4,7 @@
 use benilla_assets::coords::wow_to_bevy;
 use bevy::asset::RenderAssetUsages;
 use bevy::camera::primitives::Aabb;
-use bevy::mesh::{Indices, Mesh, PrimitiveTopology};
+use bevy::mesh::{Mesh, PrimitiveTopology};
 use bevy::prelude::*;
 
 use super::{
@@ -306,11 +306,11 @@ fn bake_cell(items: &[GxItem], meshes: &mut Assets<Mesh>) -> render::GxCellDraw 
     mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, colors);
     mesh.insert_attribute(ATTRIBUTE_GX_WORD, words);
     mesh.insert_attribute(ATTRIBUTE_GX_ANCHOR, anchors);
-    mesh.insert_indices(Indices::U32(indices));
     // All-zero; the flush marks a fader cell `bits_stale`, so the scan fills it before publish.
     let killed = vec![0u64; draws.len().div_ceil(64)];
     render::GxCellDraw {
         mesh: meshes.add(mesh),
+        indices: std::sync::Arc::from(indices),
         origin,
         aabb: Aabb::from_min_max((mn - origin64).as_vec3(), (mx - origin64).as_vec3()),
         draws,
