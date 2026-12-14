@@ -333,20 +333,32 @@ impl RigPalettes {
             &mut self.cost_copies,
             &mut self.cost_copy_us,
         );
+        let mut first = u32::MAX;
+        let mut last = 0u32;
         for b in 0..n as usize {
             let Ok(g) = worlds.get(joints[b]) else {
                 continue; // a torn-down joint keeps its last rows
             };
             let m = rebase(g.affine(), origin) * Affine3A::from_mat4(ibp[b]);
             let (m3, t) = (m.matrix3, m.translation);
+            let r0 = [m3.x_axis.x, m3.y_axis.x, m3.z_axis.x, t.x];
+            let r1 = [m3.x_axis.y, m3.y_axis.y, m3.z_axis.y, t.y];
+            let r2 = [m3.x_axis.z, m3.y_axis.z, m3.z_axis.z, t.z];
             let r = 3 * (base as usize + b);
-            rows[r] = [m3.x_axis.x, m3.y_axis.x, m3.z_axis.x, t.x];
-            rows[r + 1] = [m3.x_axis.y, m3.y_axis.y, m3.z_axis.y, t.y];
-            rows[r + 2] = [m3.x_axis.z, m3.y_axis.z, m3.z_axis.z, t.z];
+            if rows[r] != r0 || rows[r + 1] != r1 || rows[r + 2] != r2 {
+                rows[r] = r0;
+                rows[r + 1] = r1;
+                rows[r + 2] = r2;
+                let bi = b as u32;
+                if bi < first {
+                    first = bi;
+                }
+                last = bi + 1;
+            }
         }
-        if n > 0 {
+        if first < last {
             let mirrored = self.mirrored.get(slot as usize).copied().unwrap_or(false);
-            self.dirty.push((base, n, mirrored));
+            self.dirty.push((base + first, last - first, mirrored));
         }
     }
 
@@ -371,6 +383,8 @@ impl RigPalettes {
             &mut self.cost_copies,
             &mut self.cost_copy_us,
         );
+        let mut first = u32::MAX;
+        let mut last = 0u32;
         for b in 0..n as usize {
             let ibp_m = &ibp[b];
             let w = worlds[b].affine();
@@ -387,14 +401,24 @@ impl RigPalettes {
                 w * Affine3A::from_mat4(*ibp_m)
             };
             let (m3, t) = (m.matrix3, m.translation);
+            let r0 = [m3.x_axis.x, m3.y_axis.x, m3.z_axis.x, t.x];
+            let r1 = [m3.x_axis.y, m3.y_axis.y, m3.z_axis.y, t.y];
+            let r2 = [m3.x_axis.z, m3.y_axis.z, m3.z_axis.z, t.z];
             let r = 3 * (base as usize + b);
-            rows[r] = [m3.x_axis.x, m3.y_axis.x, m3.z_axis.x, t.x];
-            rows[r + 1] = [m3.x_axis.y, m3.y_axis.y, m3.z_axis.y, t.y];
-            rows[r + 2] = [m3.x_axis.z, m3.y_axis.z, m3.z_axis.z, t.z];
+            if rows[r] != r0 || rows[r + 1] != r1 || rows[r + 2] != r2 {
+                rows[r] = r0;
+                rows[r + 1] = r1;
+                rows[r + 2] = r2;
+                let bi = b as u32;
+                if bi < first {
+                    first = bi;
+                }
+                last = bi + 1;
+            }
         }
-        if n > 0 {
+        if first < last {
             let mirrored = self.mirrored.get(slot as usize).copied().unwrap_or(false);
-            self.dirty.push((base, n, mirrored));
+            self.dirty.push((base + first, last - first, mirrored));
         }
     }
 
@@ -796,7 +820,7 @@ impl Default for RigPaletteExtract {
 }
 
 /// Coalescing gap for dirty origin slots (16 slots = 256 B).
-const COALESCE_GAP_ORIGINS: u32 = 16;
+const COALESCE_GAP_ORIGINS: u32 = 128;
 
 /// Pack coalesced dirty origin slot ranges from `p.origins` into a compact staging buffer.
 fn stage_dirty_origins(
@@ -1058,8 +1082,9 @@ fn upload_rig_palettes(
 }
 
 /// The widest gap, in bones, two dirty runs may leave and still upload as one `write_buffer`:
-/// bridges tiny equipment riders without bridging across unchanged ~150-bone character rigs.
-const COALESCE_GAP_BONES: u32 = 32;
+/// 384 bones (~18 KB, <1 µs memcpy) bridges parked character/doodad rigs so active movers collapse
+/// into a handful of `queue.write_buffer` calls instead of dozens of per-rig staging chunks.
+const COALESCE_GAP_BONES: u32 = 384;
 
 /// Merge `(base, len)` bone ranges that overlap or lie within [`COALESCE_GAP_BONES`] into runs.
 fn coalesce_ranges(ranges: Vec<(u32, u32)>) -> Vec<(u32, u32)> {

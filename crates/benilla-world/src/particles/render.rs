@@ -66,13 +66,15 @@ struct ExtractedDraw {
     clip: Option<Vec4>,
 }
 
-/// One GPU draw after the merge walk: an index range and the bind-group identity its items share.
+/// One GPU draw after the merge walk: an index range and its pre-resolved bind group.
 struct MergedDraw {
     index_range: Range<u32>,
     texture: AssetId<Image>,
     light: Option<Buffer>,
     /// This draw's fog and clip row in [`EffectMeta::params`].
     params_offset: u32,
+    /// Pre-resolved in `prepare_effect_bind_groups` so `DrawEffectBatch::render` does zero hashing.
+    bind_group: Option<BindGroup>,
 }
 
 /// The lane's per-frame GPU state: vertices, indices, draws, merged draws and params rows.
@@ -82,7 +84,8 @@ pub struct EffectMeta {
     indices: RawBufferVec<u32>,
     draws: Vec<ExtractedDraw>,
     merged: Vec<MergedDraw>,
-    view_bind_group: Option<BindGroup>,
+    /// Cached `(view_uniforms_buffer_id, bind_group)` so steady frames avoid `create_bind_group`.
+    view_bind_group: Option<(BufferId, BindGroup)>,
     params: DynamicUniformBuffer<EffectParams>,
     /// The six canonical fog rows' dynamic offsets, in [`EffectFog::slot`] order.
     params_offsets: [u32; 6],
@@ -438,23 +441,31 @@ fn queue_effects(
             continue;
         };
         let rangefinder = view.rangefinder3d();
+        let mut last_spec: Option<(
+            EffectPipelineKey,
+            bevy::render::render_resource::CachedRenderPipelineId,
+        )> = None;
         for (i, draw) in meta.draws.iter().enumerate() {
             if view.retained_view_entity.main_entity != MainEntity::from(draw.cam) {
                 continue;
             }
-            let pipeline = pipelines.specialize(
-                &pipeline_cache,
-                &effect_pipeline,
-                EffectPipelineKey {
-                    samples: msaa.samples(),
-                    hdr: view.hdr,
-                    blend: draw.blend,
-                    raster_bias: draw.raster_bias,
-                    raster_slope_bits: draw.raster_slope.to_bits(),
-                    lit: draw.lit,
-                    no_depth_test: draw.no_depth_test,
-                },
-            );
+            let key = EffectPipelineKey {
+                samples: msaa.samples(),
+                hdr: view.hdr,
+                blend: draw.blend,
+                raster_bias: draw.raster_bias,
+                raster_slope_bits: draw.raster_slope.to_bits(),
+                lit: draw.lit,
+                no_depth_test: draw.no_depth_test,
+            };
+            let pipeline = match last_spec {
+                Some((k, id)) if k == key => id,
+                _ => {
+                    let id = pipelines.specialize(&pipeline_cache, &effect_pipeline, key);
+                    last_spec = Some((key, id));
+                    id
+                }
+            };
             phase.add(Transparent3d {
                 // The material path's metric: the sort point's view z plus the rung.
                 distance: rangefinder.distance(&draw.anchor) + draw.bias,
@@ -655,6 +666,7 @@ fn prepare_effects(
                         texture: draw.texture,
                         light: draw.light.clone(),
                         params_offset,
+                        bind_group: None,
                     });
                     open = Some((i, 1, key));
                 }
@@ -692,30 +704,55 @@ fn prepare_effect_bind_groups(
     mut meta: ResMut<EffectMeta>,
     mut bind_groups: ResMut<EffectBindGroups>,
 ) {
-    let Some(view_binding) = view_uniforms.uniforms.binding() else {
+    if meta.merged.is_empty() {
+        return;
+    }
+    let (Some(view_buf), Some(view_binding)) = (
+        view_uniforms.uniforms.buffer(),
+        view_uniforms.uniforms.binding(),
+    ) else {
         return;
     };
-    meta.view_bind_group = Some(device.create_bind_group(
-        "effect_view_bind_group",
-        &pipeline_cache.get_bind_group_layout(&pipeline.view_layout),
-        &BindGroupEntries::single(view_binding),
-    ));
+    let view_buf_id = view_buf.id();
+    if meta
+        .view_bind_group
+        .as_ref()
+        .is_none_or(|(id, _)| *id != view_buf_id)
+    {
+        meta.view_bind_group = Some((
+            view_buf_id,
+            device.create_bind_group(
+                "effect_view_bind_group",
+                &pipeline_cache.get_bind_group_layout(&pipeline.view_layout),
+                &BindGroupEntries::single(view_binding),
+            ),
+        ));
+    }
     let Some(light) = light else { return };
-    let Some(params_binding) = meta.params.binding() else {
+    let EffectMeta {
+        params,
+        merged,
+        params_buffer,
+        ..
+    } = &mut *meta;
+    let Some(params_binding) = params.binding() else {
         return;
     };
     // The cached groups bind into the params buffer: a re-created one invalidates them all.
-    if bind_groups.params_buffer != meta.params_buffer {
+    if bind_groups.params_buffer != *params_buffer {
         bind_groups.images.clear();
-        bind_groups.params_buffer = meta.params_buffer;
+        bind_groups.params_buffer = *params_buffer;
     }
-    for draw in &meta.draws {
+    let image_layout = pipeline_cache.get_bind_group_layout(&pipeline.image_layout);
+    for draw in merged.iter_mut() {
         let key = (draw.texture, draw.light.as_ref().map(|b| b.id()));
-        if bind_groups.images.contains_key(&key) {
+        if let Some(bg) = bind_groups.images.get(&key) {
+            draw.bind_group = Some(bg.clone());
             continue;
         }
         // Not on the GPU yet: the draw is skipped this frame.
         let Some(image) = gpu_images.get(draw.texture) else {
+            draw.bind_group = None;
             continue;
         };
         if effect_trace() {
@@ -725,19 +762,18 @@ fn prepare_effect_bind_groups(
             );
         }
         let light_buf = draw.light.as_ref().unwrap_or(&light.0);
-        bind_groups.images.insert(
-            key,
-            device.create_bind_group(
-                "effect_image_bind_group",
-                &pipeline_cache.get_bind_group_layout(&pipeline.image_layout),
-                &BindGroupEntries::sequential((
-                    &image.texture_view,
-                    &image.sampler,
-                    light_buf.as_entire_binding(),
-                    params_binding.clone(),
-                )),
-            ),
+        let bg = device.create_bind_group(
+            "effect_image_bind_group",
+            &image_layout,
+            &BindGroupEntries::sequential((
+                &image.texture_view,
+                &image.sampler,
+                light_buf.as_entire_binding(),
+                params_binding.clone(),
+            )),
         );
+        bind_groups.images.insert(key, bg.clone());
+        draw.bind_group = Some(bg);
     }
 }
 
@@ -756,7 +792,7 @@ impl<P: PhaseItem, const I: usize> RenderCommand<P> for SetEffectViewBindGroup<I
         meta: SystemParamItem<'w, '_, Self::Param>,
         pass: &mut TrackedRenderPass<'w>,
     ) -> RenderCommandResult {
-        let Some(view_bind_group) = meta.into_inner().view_bind_group.as_ref() else {
+        let Some((_, view_bind_group)) = meta.into_inner().view_bind_group.as_ref() else {
             return RenderCommandResult::Failure("effect view bind group not available");
         };
         pass.set_bind_group(I, view_bind_group, &[view_uniform.offset]);
@@ -766,7 +802,7 @@ impl<P: PhaseItem, const I: usize> RenderCommand<P> for SetEffectViewBindGroup<I
 
 pub struct DrawEffectBatch;
 impl<P: PhaseItem> RenderCommand<P> for DrawEffectBatch {
-    type Param = (SRes<EffectMeta>, SRes<EffectBindGroups>);
+    type Param = SRes<EffectMeta>;
     type ViewQuery = ();
     type ItemQuery = ();
 
@@ -775,7 +811,7 @@ impl<P: PhaseItem> RenderCommand<P> for DrawEffectBatch {
         item: &P,
         _view: (),
         _entity: Option<()>,
-        (meta, bind_groups): SystemParamItem<'w, '_, Self::Param>,
+        meta: SystemParamItem<'w, '_, Self::Param>,
         pass: &mut TrackedRenderPass<'w>,
     ) -> RenderCommandResult {
         let meta = meta.into_inner();
@@ -784,8 +820,7 @@ impl<P: PhaseItem> RenderCommand<P> for DrawEffectBatch {
             return RenderCommandResult::Skip;
         };
         // Image not on the GPU yet: withheld.
-        let key = (draw.texture, draw.light.as_ref().map(|b| b.id()));
-        let Some(image_bind_group) = bind_groups.into_inner().images.get(&key) else {
+        let Some(image_bind_group) = draw.bind_group.as_ref() else {
             return RenderCommandResult::Skip;
         };
         let (Some(vertices), Some(indices)) = (meta.vertices.buffer(), meta.indices.buffer())
