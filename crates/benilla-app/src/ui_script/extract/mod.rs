@@ -938,13 +938,16 @@ pub(super) fn paint_script(
                                     b - a == r.len()
                                 });
                             let mut dirtied = false;
+                            let mut patched_in_place = false;
                             if counts_stable {
                                 for (&j, r) in dirty.iter().zip(&prev.splice_ranges) {
                                     let (a, b) = span_bounds(&prev.spans, j);
                                     if quads.quads[a..b] != prev.splice_scratch[r.clone()] {
                                         quads.quads[a..b]
-                                            .clone_from_slice(&prev.splice_scratch[r.clone()]);
+                                            .swap_with_slice(&mut prev.splice_scratch[r.clone()]);
+                                        quads.mark_base_patched(a..b);
                                         dirtied = true;
+                                        patched_in_place = true;
                                     }
                                 }
                             } else {
@@ -988,7 +991,7 @@ pub(super) fn paint_script(
                             }
                             return CacheStep::Spliced {
                                 n_extracted: entries.len(),
-                                dirtied,
+                                dirtied: dirtied && !patched_in_place,
                                 n_spliced: dirty.len(),
                                 n_dropped: 0,
                             };
@@ -1069,15 +1072,19 @@ pub(super) fn paint_script(
                                             b - a == r.len()
                                         });
                                 let mut dirtied = false;
+                                let mut patched_in_place = false;
                                 if counts_stable {
                                     for (&j, r) in
                                         prev.align_changed.iter().zip(&prev.splice_ranges)
                                     {
                                         let (a, b) = span_bounds(&prev.spans, j);
                                         if quads.quads[a..b] != prev.splice_scratch[r.clone()] {
-                                            quads.quads[a..b]
-                                                .clone_from_slice(&prev.splice_scratch[r.clone()]);
+                                            quads.quads[a..b].swap_with_slice(
+                                                &mut prev.splice_scratch[r.clone()],
+                                            );
+                                            quads.mark_base_patched(a..b);
                                             dirtied = true;
+                                            patched_in_place = true;
                                         }
                                     }
                                 } else {
@@ -1154,7 +1161,7 @@ pub(super) fn paint_script(
                                 prev.cache_synced = true;
                                 return CacheStep::Spliced {
                                     n_extracted: entries.len(),
-                                    dirtied,
+                                    dirtied: dirtied && !patched_in_place,
                                     n_spliced: prev.align_changed.len(),
                                     n_dropped: prev.align_dropped.len(),
                                 };

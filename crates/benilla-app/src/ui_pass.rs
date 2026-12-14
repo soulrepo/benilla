@@ -167,6 +167,29 @@ pub(crate) struct UiQuads {
     /// The append lane as of the last rebuild.
     last_overlays: Vec<UiQuad>,
     pub dirty: bool,
+    /// When `base_patch_eligible` is true, only base quads inside these ranges changed in place
+    /// since the last rebuild (`mark_base_patched`), allowing `rebuild_ui_mesh` to patch only the
+    /// affected 1–3 runs instead of re-batching all ~3,000 base quads.
+    patched_ranges: Vec<std::ops::Range<usize>>,
+    base_patch_eligible: bool,
+}
+
+impl UiQuads {
+    /// Record an in-place modification to `self.quads[range]` (same length). If `self.dirty` was
+    /// already set directly by a full replacement, keeps `base_patch_eligible = false`.
+    pub(crate) fn mark_base_patched(&mut self, range: std::ops::Range<usize>) {
+        if range.is_empty() {
+            return;
+        }
+        if !self.dirty {
+            self.dirty = true;
+            self.base_patch_eligible = true;
+            self.patched_ranges.clear();
+        }
+        if self.base_patch_eligible {
+            self.patched_ranges.push(range);
+        }
+    }
 }
 
 /// The append lane's z bands, far below the scripted UI's keys (a [`benilla_ui::order::ZKey`]
@@ -352,36 +375,85 @@ fn pack_quad_flags(q: &UiQuad) -> u32 {
     flags
 }
 
-/// Conservative 16×16 screen-grid occupancy bitmask (`[u64; 4]`, 4 rows of 16 bits per word) used to
-/// merge non-overlapping UI quads across interleaved textures without breaking painter's order.
-fn tile_mask_for_rect(bbox: Rect, inv_cell_x: f32, inv_cell_y: f32) -> [u64; 4] {
-    #[allow(clippy::cast_possible_truncation)]
-    let x0 = ((bbox.min.x * inv_cell_x).floor() as i32).clamp(0, 15) as u32;
-    #[allow(clippy::cast_possible_truncation)]
-    let x1 = ((bbox.max.x * inv_cell_x).floor() as i32).clamp(x0 as i32, 15) as u32;
-    #[allow(clippy::cast_possible_truncation)]
-    let y0 = ((bbox.min.y * inv_cell_y).floor() as i32).clamp(0, 15) as u32;
-    #[allow(clippy::cast_possible_truncation)]
-    let y1 = ((bbox.max.y * inv_cell_y).floor() as i32).clamp(y0 as i32, 15) as u32;
-    let row_bits = ((1u64 << (x1 - x0 + 1)) - 1) << x0;
-    let mut mask = [0u64; 4];
-    for y in y0..=y1 {
-        mask[(y >> 2) as usize] |= row_bits << ((y & 3) * 16);
+/// Conservative 16×16 screen-grid cell bounds `[x0, y0, x1, y1]` (inclusive, each in `0..=15`)
+/// used by [`RunPacker`] to merge non-overlapping UI quads across interleaved textures in O(1)
+/// without breaking painter's order.
+#[inline]
+fn tile_bounds_for_rect(bbox: Rect, inv_cell_x: f32, inv_cell_y: f32) -> [u8; 4] {
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let x0 = (bbox.min.x * inv_cell_x).clamp(0.0, 15.0) as u8;
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let x1 = ((bbox.max.x * inv_cell_x).clamp(0.0, 15.0) as u8).max(x0);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let y0 = (bbox.min.y * inv_cell_y).clamp(0.0, 15.0) as u8;
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let y1 = ((bbox.max.y * inv_cell_y).clamp(0.0, 15.0) as u8).max(y0);
+    [x0, y0, x1, y1]
+}
+
+/// O(1) 2D non-overlapping run batcher over a 16×16 screen grid (512 bytes, L1-resident).
+/// `last_writer[y * 16 + x]` holds `run_idx + 1` (0 = untouched) of the highest run covering that
+/// cell, so any candidate run `cand` is safe to merge into iff every cell of the new quad has
+/// `last_writer <= cand + 1`.
+struct RunPacker {
+    last_writer: [u16; 256],
+    last_tex_run: bevy::platform::collections::HashMap<(AssetId<Image>, bool), usize>,
+    last_solid_run: [usize; 2],
+    last_unmasked_run: [usize; 2],
+}
+
+impl Default for RunPacker {
+    fn default() -> Self {
+        Self {
+            last_writer: [0; 256],
+            last_tex_run: bevy::platform::collections::HashMap::default(),
+            last_solid_run: [usize::MAX; 2],
+            last_unmasked_run: [usize::MAX; 2],
+        }
     }
-    mask
 }
 
-#[inline]
-fn tiles_overlap(a: [u64; 4], b: [u64; 4]) -> bool {
-    ((a[0] & b[0]) | (a[1] & b[1]) | (a[2] & b[2]) | (a[3] & b[3])) != 0
-}
+impl RunPacker {
+    #[inline]
+    fn reset(&mut self) {
+        self.last_writer.fill(0);
+        self.last_tex_run.clear();
+        self.last_solid_run = [usize::MAX; 2];
+        self.last_unmasked_run = [usize::MAX; 2];
+    }
 
-#[inline]
-fn tiles_union(a: &mut [u64; 4], b: [u64; 4]) {
-    a[0] |= b[0];
-    a[1] |= b[1];
-    a[2] |= b[2];
-    a[3] |= b[3];
+    #[inline]
+    fn can_merge_into(&self, cand: usize, bounds: [u8; 4]) -> bool {
+        if cand >= (u16::MAX as usize) - 1 {
+            return false;
+        }
+        let tag = (cand + 1) as u16;
+        let [x0, y0, x1, y1] = bounds;
+        for y in usize::from(y0)..=usize::from(y1) {
+            let row = y * 16;
+            for x in usize::from(x0)..=usize::from(x1) {
+                if self.last_writer[row + x] > tag {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    #[inline]
+    fn stamp(&mut self, run_idx: usize, bounds: [u8; 4]) {
+        let tag = (run_idx + 1).min(u16::MAX as usize) as u16;
+        let [x0, y0, x1, y1] = bounds;
+        for y in usize::from(y0)..=usize::from(y1) {
+            let row = y * 16;
+            for x in usize::from(x0)..=usize::from(x1) {
+                let cell = &mut self.last_writer[row + x];
+                if tag > *cell {
+                    *cell = tag;
+                }
+            }
+        }
+    }
 }
 
 impl Material2d for UiQuadMaterial {
@@ -608,21 +680,26 @@ fn clip_quad(
         bilerp(t_max_x, t_max_y),
         bilerp(t_min_x, t_max_y),
     ]);
-    // The colours the same way, so a gradient keeps its ramp across a scissor edge.
+    // The colours the same way, so a gradient keeps its ramp across a scissor edge; skip the 48
+    // float ops on the common uniform-colour case.
     let [ctl, ctr, cbr, cbl] = colors;
-    let color_at = |fx: f32, fy: f32| -> [f32; 4] {
-        std::array::from_fn(|i| {
-            let top = lerp(ctl[i], ctr[i], fx);
-            let bot = lerp(cbl[i], cbr[i], fx);
-            lerp(top, bot, fy)
-        })
+    let new_colors = if ctl == ctr && ctl == cbr && ctl == cbl {
+        colors
+    } else {
+        let color_at = |fx: f32, fy: f32| -> [f32; 4] {
+            std::array::from_fn(|i| {
+                let top = lerp(ctl[i], ctr[i], fx);
+                let bot = lerp(cbl[i], cbr[i], fx);
+                lerp(top, bot, fy)
+            })
+        };
+        [
+            color_at(t_min_x, t_min_y),
+            color_at(t_max_x, t_min_y),
+            color_at(t_max_x, t_max_y),
+            color_at(t_min_x, t_max_y),
+        ]
     };
-    let new_colors = [
-        color_at(t_min_x, t_min_y),
-        color_at(t_max_x, t_min_y),
-        color_at(t_max_x, t_max_y),
-        color_at(t_min_x, t_max_y),
-    ];
     Some((clipped, new_uv, new_colors))
 }
 
@@ -647,45 +724,39 @@ struct Run {
     /// `true` iff `BlendMode::Mod` (separate hardware blend pipeline).
     modulate: bool,
     mask: Option<UiQuadMask>,
-    /// Conservative 16×16 screen-grid occupancy of all quads currently in this run.
-    tile_mask: [u64; 4],
-    positions: Vec<[f32; 3]>,
+    /// 2D world XY per vertex (4 per quad); expanded to `[x, y, 0.0]` only on rewritten runs.
+    positions: Vec<[f32; 2]>,
     uvs: Vec<[f32; 2]>,
     colors: Vec<[f32; 4]>,
+    /// 1 entry per quad when `has_uv_clamp` is true, empty when every quad uses `UV_CLAMP_OFF_ARR`.
     uv_clamps: Vec<[f32; 4]>,
+    has_uv_clamp: bool,
+    /// 1 entry per quad (expanded 1→4 vertices only on rewritten runs).
     quad_flags: Vec<u32>,
     color_mode: RunColors,
-    indices: Vec<u32>,
 }
 
 impl Run {
     /// A fresh run with `q`'s pipeline/mask state under the resolved `texture` (its own, or white).
-    fn new(texture: Handle<Image>, q: &UiQuad, tile_mask: [u64; 4]) -> Self {
+    fn new(texture: Handle<Image>, q: &UiQuad) -> Self {
         Self {
             texture,
             texture_is_solid: q.texture.is_none(),
             modulate: q.blend == BlendMode::Mod,
             mask: q.mask.clone(),
-            tile_mask,
             positions: Vec::new(),
             uvs: Vec::new(),
             colors: Vec::new(),
             uv_clamps: Vec::new(),
+            has_uv_clamp: false,
             quad_flags: Vec::new(),
             color_mode: RunColors::Empty,
-            indices: Vec::new(),
         }
     }
 
-    /// Re-initialize a pooled run for `q` without releasing its vertex/index buffer allocations
+    /// Re-initialize a pooled run for `q` without releasing its vertex buffer allocations
     /// and without re-cloning unchanged texture or mask handles.
-    fn reset_for(
-        &mut self,
-        q: &UiQuad,
-        white: &Handle<Image>,
-        tex_id: AssetId<Image>,
-        tile_mask: [u64; 4],
-    ) {
+    fn reset_for(&mut self, q: &UiQuad, white: &Handle<Image>, tex_id: AssetId<Image>) {
         if self.texture.id() != tex_id {
             self.texture = q.texture.clone().unwrap_or_else(|| white.clone());
         }
@@ -694,14 +765,13 @@ impl Run {
         if self.mask != q.mask {
             self.mask = q.mask.clone();
         }
-        self.tile_mask = tile_mask;
         self.positions.clear();
         self.uvs.clear();
         self.colors.clear();
         self.uv_clamps.clear();
+        self.has_uv_clamp = false;
         self.quad_flags.clear();
         self.color_mode = RunColors::Empty;
-        self.indices.clear();
     }
 
     /// Append one clipped quad as two triangles in the TL, TR, BR, BL winding; append order is
@@ -718,22 +788,7 @@ impl Run {
         flags: u32,
         to_world: impl Fn(Vec2) -> Vec2,
     ) {
-        let [tl, tr, br, bl] = uv.corners;
-        let mut corners = [
-            (Vec2::new(rect.min.x, rect.min.y), Vec2::from(tl)),
-            (Vec2::new(rect.max.x, rect.min.y), Vec2::from(tr)),
-            (Vec2::new(rect.max.x, rect.max.y), Vec2::from(br)),
-            (Vec2::new(rect.min.x, rect.max.y), Vec2::from(bl)),
-        ];
-        if rotation != 0.0 {
-            // Clockwise on a y-down screen is the standard CCW matrix in y-down coordinates.
-            let (sin, cos) = rotation.sin_cos();
-            let center = (rect.min + rect.max) * 0.5;
-            for (p, _) in &mut corners {
-                let d = *p - center;
-                *p = center + Vec2::new(d.x * cos - d.y * sin, d.x * sin + d.y * cos);
-            }
-        }
+        let corners = rect_corners(rect, uv, rotation);
         self.push_corners(corners, colors, uv_clamp, flags, to_world);
     }
 
@@ -747,14 +802,32 @@ impl Run {
         flags: u32,
         to_world: impl Fn(Vec2) -> Vec2,
     ) {
-        let base = self.positions.len() as u32;
-        for (p, t) in corners {
-            let w = to_world(p);
-            self.positions.push([w.x, w.y, 0.0]);
-            self.uvs.push([t.x, t.y]);
+        let base = self.positions.len();
+        let quad_idx = self.quad_flags.len();
+        let w0 = to_world(corners[0].0);
+        let w1 = to_world(corners[1].0);
+        let w2 = to_world(corners[2].0);
+        let w3 = to_world(corners[3].0);
+        self.positions.extend_from_slice(&[
+            [w0.x, w0.y],
+            [w1.x, w1.y],
+            [w2.x, w2.y],
+            [w3.x, w3.y],
+        ]);
+        self.uvs.extend_from_slice(&[
+            [corners[0].1.x, corners[0].1.y],
+            [corners[1].1.x, corners[1].1.y],
+            [corners[2].1.x, corners[2].1.y],
+            [corners[3].1.x, corners[3].1.y],
+        ]);
+        if self.has_uv_clamp {
+            self.uv_clamps.push(uv_clamp);
+        } else if uv_clamp != UV_CLAMP_OFF_ARR {
+            self.uv_clamps.resize(quad_idx, UV_CLAMP_OFF_ARR);
+            self.uv_clamps.push(uv_clamp);
+            self.has_uv_clamp = true;
         }
-        self.uv_clamps.extend_from_slice(&[uv_clamp; 4]);
-        self.quad_flags.extend_from_slice(&[flags; 4]);
+        self.quad_flags.push(flags);
         let quad_uniform =
             colors[0] == colors[1] && colors[0] == colors[2] && colors[0] == colors[3];
         match self.color_mode {
@@ -763,7 +836,7 @@ impl Run {
             }
             RunColors::Uniform(c) if quad_uniform && c == colors[0] => {}
             RunColors::Uniform(c) => {
-                self.colors.resize(base as usize, c);
+                self.colors.resize(base, c);
                 self.colors.extend_from_slice(&colors);
                 self.color_mode = RunColors::Mixed;
             }
@@ -775,9 +848,87 @@ impl Run {
                 self.colors.extend_from_slice(&colors);
             }
         }
-        self.indices
-            .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
     }
+
+    /// Overwrite quad `quad_idx` in place during an incremental base-lane patch.
+    fn patch_corners(
+        &mut self,
+        quad_idx: usize,
+        corners: [(Vec2, Vec2); 4],
+        colors: [[f32; 4]; 4],
+        uv_clamp: [f32; 4],
+        flags: u32,
+        to_world: impl Fn(Vec2) -> Vec2,
+    ) {
+        let v0 = quad_idx * 4;
+        let w0 = to_world(corners[0].0);
+        let w1 = to_world(corners[1].0);
+        let w2 = to_world(corners[2].0);
+        let w3 = to_world(corners[3].0);
+        self.positions[v0] = [w0.x, w0.y];
+        self.positions[v0 + 1] = [w1.x, w1.y];
+        self.positions[v0 + 2] = [w2.x, w2.y];
+        self.positions[v0 + 3] = [w3.x, w3.y];
+        self.uvs[v0] = [corners[0].1.x, corners[0].1.y];
+        self.uvs[v0 + 1] = [corners[1].1.x, corners[1].1.y];
+        self.uvs[v0 + 2] = [corners[2].1.x, corners[2].1.y];
+        self.uvs[v0 + 3] = [corners[3].1.x, corners[3].1.y];
+        if self.has_uv_clamp {
+            self.uv_clamps[quad_idx] = uv_clamp;
+        } else if uv_clamp != UV_CLAMP_OFF_ARR {
+            self.uv_clamps.resize(self.quad_flags.len(), UV_CLAMP_OFF_ARR);
+            self.uv_clamps[quad_idx] = uv_clamp;
+            self.has_uv_clamp = true;
+        }
+        self.quad_flags[quad_idx] = flags;
+        let quad_uniform =
+            colors[0] == colors[1] && colors[0] == colors[2] && colors[0] == colors[3];
+        if self.quad_flags.len() == 1 {
+            if quad_uniform {
+                self.color_mode = RunColors::Uniform(colors[0]);
+                self.colors.clear();
+            } else {
+                self.colors.clear();
+                self.colors.extend_from_slice(&colors);
+                self.color_mode = RunColors::Mixed;
+            }
+            return;
+        }
+        match self.color_mode {
+            RunColors::Uniform(c) if quad_uniform && c == colors[0] => {}
+            RunColors::Uniform(c) => {
+                self.colors.clear();
+                self.colors.resize(self.positions.len(), c);
+                self.colors[v0..v0 + 4].copy_from_slice(&colors);
+                self.color_mode = RunColors::Mixed;
+            }
+            RunColors::Mixed => {
+                self.colors[v0..v0 + 4].copy_from_slice(&colors);
+            }
+            RunColors::Empty => unreachable!("patched run has at least one quad"),
+        }
+    }
+}
+
+#[inline]
+fn rect_corners(rect: Rect, uv: UvRect, rotation: f32) -> [(Vec2, Vec2); 4] {
+    let [tl, tr, br, bl] = uv.corners;
+    let mut corners = [
+        (Vec2::new(rect.min.x, rect.min.y), Vec2::from(tl)),
+        (Vec2::new(rect.max.x, rect.min.y), Vec2::from(tr)),
+        (Vec2::new(rect.max.x, rect.max.y), Vec2::from(br)),
+        (Vec2::new(rect.min.x, rect.max.y), Vec2::from(bl)),
+    ];
+    if rotation != 0.0 {
+        // Clockwise on a y-down screen is the standard CCW matrix in y-down coordinates.
+        let (sin, cos) = rotation.sin_cos();
+        let center = (rect.min + rect.max) * 0.5;
+        for (p, _) in &mut corners {
+            let d = *p - center;
+            *p = center + Vec2::new(d.x * cos - d.y * sin, d.x * sin + d.y * cos);
+        }
+    }
+    corners
 }
 
 /// `WOW_UI_COST=1` also logs the frame's [`UiQuadMaterial`] asset events: bevy re-prepares a
@@ -839,6 +990,9 @@ struct BatchPool {
     z_bits: Vec<u32>,
     /// Per slot: the material the batch entity carries.
     bound: Vec<Option<AssetId<UiQuadMaterial>>>,
+    /// Per slot: the [`MatKey`] matching `bound[slot]`, skipping `pool_materials` hash lookups on
+    /// steady runs.
+    bound_keys: Vec<Option<MatKey>>,
     /// Per slot: the batch entity's [`MeshTag`], the run's one colour ([`tint_tag`]).
     tags: Vec<Option<u32>>,
     /// Reusable run buffers across rebuilds so steady-state dirty frames avoid thousands of Vec
@@ -857,7 +1011,277 @@ impl BatchPool {
         self.offsets.clear();
         self.z_bits.clear();
         self.bound.clear();
+        self.bound_keys.clear();
         self.tags.clear();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn commit_one_slot(
+        &mut self,
+        used: usize,
+        z: f32,
+        scale: f32,
+        stretch: f32,
+        commands: &mut Commands,
+        meshes: &mut Assets<Mesh>,
+        materials: &mut Assets<UiQuadMaterial>,
+        pool_materials: &mut bevy::platform::collections::HashMap<MatKey, Handle<UiQuadMaterial>>,
+    ) -> bool {
+        let run = &self.run_scratch[used];
+        let z_bits = z.to_bits();
+        let (mask_rect, mask_id) = match &run.mask {
+            // The mask is tested in the target's device px, where the stretch has landed.
+            Some(m) => (
+                Vec4::new(
+                    m.rect.min.x * scale * stretch,
+                    m.rect.min.y * scale,
+                    m.rect.max.x * scale * stretch,
+                    m.rect.max.y * scale,
+                ),
+                Some(m.texture.id()),
+            ),
+            None => (Vec4::new(0.0, 0.0, -1.0, -1.0), None),
+        };
+        let mask_rgb = run.mask.as_ref().is_some_and(|m| m.modulate_rgb);
+        if *UI_PROBE && run.mask.is_some() {
+            info!(
+                "ui probe: masked run {used}: mask_rect={mask_rect:?} scale={scale} tex={:?}",
+                mask_id
+            );
+        }
+        let key: MatKey = (
+            run.texture.id(),
+            run.modulate,
+            mask_id,
+            mask_rect.to_array().map(f32::to_bits),
+            mask_rgb,
+        );
+        // The per-slot skip gate: a rebuild covers the whole stream, but a slot whose run
+        // matches its pooled mesh in full is not rewritten. A one-colour run stores white
+        // vertices and puts the colour on the batch's tag ([`tint_tag`]), so a pulse or a fade
+        // skips too.
+        let one_colour = match run.color_mode {
+            RunColors::Uniform(c) => Some(c),
+            RunColors::Empty | RunColors::Mixed => None,
+        };
+        let is_one_colour = one_colour.is_some();
+        let tag = tint_tag(one_colour.unwrap_or([1.0; 4]));
+        while self.bound.len() <= used {
+            self.bound.push(None);
+            self.bound_keys.push(None);
+            self.tags.push(None);
+        }
+        let key_unchanged = self.bound_keys[used] == Some(key) && self.entities.get(used).is_some();
+        let mat_id = if key_unchanged {
+            self.bound[used]
+        } else if let Some(handle) = pool_materials.get(&key) {
+            Some(handle.id())
+        } else {
+            let handle = materials.add(UiQuadMaterial {
+                blend: if run.modulate {
+                    BlendMode::Mod as u32
+                } else {
+                    BlendMode::Blend as u32
+                },
+                texture: Some(run.texture.clone()),
+                circular: 0,
+                desaturate: 0,
+                premultiplied: 0,
+                alpha_ref: 0.0,
+                gamma_texel: 0,
+                mask_rect,
+                mask: run.mask.as_ref().map(|m| m.texture.clone()),
+                mask_rgb: u32::from(mask_rgb),
+                uv_clamp: UV_CLAMP_OFF,
+            });
+            let id = handle.id();
+            pool_materials.insert(key, handle);
+            Some(id)
+        };
+        // The pan gate: a run matching its slot's base geometry up to one XY delta moves on
+        // the entity's `Transform`, with no mesh write; the unchanged case, `Some(ZERO)`,
+        // writes it only to undo an earlier pan or update `z`. A changed material or tag is
+        // one component write.
+        let pan = self
+            .stored
+            .get(used)
+            .and_then(|prev| prev.translation_from(run, is_one_colour));
+        if let Some(d) = pan {
+            if let Some(&entity) = self.entities.get(used) {
+                if !key_unchanged && self.bound[used] != mat_id {
+                    self.bound[used] = mat_id;
+                    self.bound_keys[used] = Some(key);
+                    commands
+                        .entity(entity)
+                        .insert(MeshMaterial2d(pool_materials[&key].clone()));
+                } else if !key_unchanged {
+                    self.bound_keys[used] = Some(key);
+                }
+                if self.tags[used] != Some(tag) {
+                    self.tags[used] = Some(tag);
+                    commands.entity(entity).insert(MeshTag(tag));
+                }
+                if self.offsets[used] != d || self.z_bits[used] != z_bits {
+                    self.offsets[used] = d;
+                    self.z_bits[used] = z_bits;
+                    commands
+                        .entity(entity)
+                        .insert(Transform::from_xyz(d.x, d.y, z));
+                }
+            }
+            return false;
+        }
+        // `WOW_UI_DIFF=1`, at most 3 lines a second: the check that sent this slot to a rewrite.
+        if *UI_DIFF {
+            use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+            static SHOWN: AtomicU32 = AtomicU32::new(0);
+            static LAST_SEC: AtomicU64 = AtomicU64::new(0);
+            static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+            let sec = START
+                .get_or_init(std::time::Instant::now)
+                .elapsed()
+                .as_secs();
+            if LAST_SEC.swap(sec, Ordering::Relaxed) != sec {
+                SHOWN.store(0, Ordering::Relaxed);
+            }
+            if SHOWN.fetch_add(1, Ordering::Relaxed) < 3 {
+                let why = self
+                    .stored
+                    .get(used)
+                    .map_or("no-prev", |p| p.translation_miss_reason(run, is_one_colour));
+                eprintln!(
+                    "[ui-pan] slot {used} rewrite: {why} (quads={}, key.tex={:?})",
+                    run.quad_flags.len(),
+                    key.0
+                );
+            }
+        }
+        // Main world too, not render world only: the pool rewrites this asset in place.
+        let n_verts = run.positions.len();
+        let n_quads = run.quad_flags.len();
+        let mut positions_3d = Vec::with_capacity(n_verts);
+        for &[x, y] in &run.positions {
+            positions_3d.push([x, y, 0.0]);
+        }
+        let colors = if is_one_colour {
+            vec![[1.0; 4]; n_verts]
+        } else {
+            run.colors.clone()
+        };
+        let uv_clamps = if run.has_uv_clamp {
+            let mut v = Vec::with_capacity(n_verts);
+            for &c in &run.uv_clamps {
+                v.extend_from_slice(&[c; 4]);
+            }
+            v
+        } else {
+            vec![UV_CLAMP_OFF_ARR; n_verts]
+        };
+        let mut quad_flags = Vec::with_capacity(n_verts);
+        for &f in &run.quad_flags {
+            quad_flags.extend_from_slice(&[f; 4]);
+        }
+        let mut indices = Vec::with_capacity(n_quads * 6);
+        for qi in 0..n_quads {
+            let b = (qi * 4) as u32;
+            indices.extend_from_slice(&[b, b + 1, b + 2, b, b + 2, b + 3]);
+        }
+        let mut mesh = Mesh::new(
+            PrimitiveTopology::TriangleList,
+            RenderAssetUsages::default(),
+        );
+        mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions_3d);
+        mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, run.uvs.clone());
+        mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, colors);
+        mesh.insert_attribute(ATTRIBUTE_UI_UV_CLAMP, uv_clamps);
+        mesh.insert_attribute(ATTRIBUTE_UI_QUAD_FLAGS, quad_flags);
+        mesh.insert_indices(Indices::U32(indices));
+        if self.stored.len() > used {
+            self.stored[used].copy_from_run(run, is_one_colour);
+        } else {
+            self.stored.push(StoredRun {
+                positions: run.positions.clone(),
+                uvs: run.uvs.clone(),
+                colors: if is_one_colour {
+                    Vec::new()
+                } else {
+                    run.colors.clone()
+                },
+                uv_clamps: if run.has_uv_clamp {
+                    run.uv_clamps.clone()
+                } else {
+                    Vec::new()
+                },
+                has_uv_clamp: run.has_uv_clamp,
+                quad_flags: run.quad_flags.clone(),
+                one_colour: is_one_colour,
+            });
+        }
+        // A rebaked mesh holds absolute positions, so its pan resets (the entity gets `(0, 0, z)`).
+        let transform_changed = if self.offsets.len() > used {
+            let changed = self.offsets[used] != Vec2::ZERO || self.z_bits[used] != z_bits;
+            self.offsets[used] = Vec2::ZERO;
+            self.z_bits[used] = z_bits;
+            changed
+        } else {
+            self.offsets.push(Vec2::ZERO);
+            self.z_bits.push(z_bits);
+            true
+        };
+        let mesh_handle = match self.meshes.get(used) {
+            Some(handle) => {
+                // `WOW_FREEZE_UI_MESH=1` freezes the UI at its first build, pricing the hash
+                // probe one modified mesh arms over every `Mesh3d` row (bevy 0.18's `AssetChanged`).
+                if !ui_mesh_frozen() {
+                    let _ = meshes.insert(handle.id(), mesh);
+                }
+                handle.clone()
+            }
+            None => {
+                let handle = meshes.add(mesh);
+                self.meshes.push(handle.clone());
+                handle
+            }
+        };
+        match self.entities.get(used) {
+            Some(&entity) => {
+                if !key_unchanged && self.bound[used] != mat_id {
+                    self.bound[used] = mat_id;
+                    self.bound_keys[used] = Some(key);
+                    commands
+                        .entity(entity)
+                        .insert(MeshMaterial2d(pool_materials[&key].clone()));
+                } else if !key_unchanged {
+                    self.bound_keys[used] = Some(key);
+                }
+                if self.tags[used] != Some(tag) {
+                    self.tags[used] = Some(tag);
+                    commands.entity(entity).insert(MeshTag(tag));
+                }
+                if transform_changed {
+                    commands
+                        .entity(entity)
+                        .insert(Transform::from_xyz(0.0, 0.0, z));
+                }
+            }
+            None => {
+                self.bound[used] = mat_id;
+                self.bound_keys[used] = Some(key);
+                self.tags[used] = Some(tag);
+                let entity = commands
+                    .spawn((
+                        UiQuadBatch,
+                        Mesh2d(mesh_handle),
+                        MeshMaterial2d(pool_materials[&key].clone()),
+                        MeshTag(tag),
+                        Transform::from_xyz(0.0, 0.0, z),
+                        ui_render_layers(),
+                    ))
+                    .id();
+                self.entities.push(entity);
+            }
+        }
+        true
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -874,224 +1298,23 @@ impl BatchPool {
     ) -> (usize, usize) {
         let mut used = 0usize;
         let mut n_rewrites = 0usize;
-        for (i, run) in self.run_scratch[..run_len].iter_mut().enumerate() {
-            if run.indices.is_empty() {
+        for i in 0..run_len {
+            if self.run_scratch[i].positions.is_empty() {
                 continue;
             }
+            debug_assert_eq!(used, i, "non-empty runs are contiguous in run_scratch");
             let z = z_of(i);
-            let z_bits = z.to_bits();
-            let (mask_rect, mask_id) = match &run.mask {
-                // The mask is tested in the target's device px, where the stretch has landed.
-                Some(m) => (
-                    Vec4::new(
-                        m.rect.min.x * scale * stretch,
-                        m.rect.min.y * scale,
-                        m.rect.max.x * scale * stretch,
-                        m.rect.max.y * scale,
-                    ),
-                    Some(m.texture.id()),
-                ),
-                None => (Vec4::new(0.0, 0.0, -1.0, -1.0), None),
-            };
-            let mask_rgb = run.mask.as_ref().is_some_and(|m| m.modulate_rgb);
-            if *UI_PROBE && run.mask.is_some() {
-                info!(
-                    "ui probe: masked run {i}: mask_rect={mask_rect:?} scale={scale} tex={:?}",
-                    mask_id
-                );
-            }
-            let key: MatKey = (
-                run.texture.id(),
-                run.modulate,
-                mask_id,
-                mask_rect.to_array().map(f32::to_bits),
-                mask_rgb,
-            );
-            // The per-slot skip gate: a rebuild covers the whole stream, but a slot whose run
-            // matches its pooled mesh in full is not rewritten. A one-colour run stores white
-            // vertices and puts the colour on the batch's tag ([`tint_tag`]), so a pulse or a fade
-            // skips too.
-            let one_colour = match run.color_mode {
-                RunColors::Uniform(c) => Some(c),
-                RunColors::Empty | RunColors::Mixed => None,
-            };
-            let is_one_colour = one_colour.is_some();
-            let tag = tint_tag(one_colour.unwrap_or([1.0; 4]));
-            while self.bound.len() <= used {
-                self.bound.push(None);
-                self.tags.push(None);
-            }
-            let mat_id = if let Some(handle) = pool_materials.get(&key) {
-                handle.id()
-            } else {
-                let handle = materials.add(UiQuadMaterial {
-                    blend: if run.modulate {
-                        BlendMode::Mod as u32
-                    } else {
-                        BlendMode::Blend as u32
-                    },
-                    texture: Some(run.texture.clone()),
-                    circular: 0,
-                    desaturate: 0,
-                    premultiplied: 0,
-                    alpha_ref: 0.0,
-                    gamma_texel: 0,
-                    mask_rect,
-                    mask: run.mask.as_ref().map(|m| m.texture.clone()),
-                    mask_rgb: u32::from(mask_rgb),
-                    uv_clamp: UV_CLAMP_OFF,
-                });
-                let id = handle.id();
-                pool_materials.insert(key, handle);
-                id
-            };
-            // The pan gate: a run matching its slot's base geometry up to one XY delta moves on
-            // the entity's `Transform`, with no mesh write; the unchanged case, `Some(ZERO)`,
-            // writes it only to undo an earlier pan or update `z`. A changed material or tag is
-            // one component write.
-            let pan = self
-                .stored
-                .get(used)
-                .and_then(|prev| prev.translation_from(run, is_one_colour));
-            if let Some(d) = pan {
-                if let Some(&entity) = self.entities.get(used) {
-                    if self.bound[used] != Some(mat_id) {
-                        self.bound[used] = Some(mat_id);
-                        commands
-                            .entity(entity)
-                            .insert(MeshMaterial2d(pool_materials[&key].clone()));
-                    }
-                    if self.tags[used] != Some(tag) {
-                        self.tags[used] = Some(tag);
-                        commands.entity(entity).insert(MeshTag(tag));
-                    }
-                    if self.offsets[used] != d || self.z_bits[used] != z_bits {
-                        self.offsets[used] = d;
-                        self.z_bits[used] = z_bits;
-                        commands
-                            .entity(entity)
-                            .insert(Transform::from_xyz(d.x, d.y, z));
-                    }
-                }
-                used += 1;
-                continue;
-            }
-            if is_one_colour {
-                run.colors.clear();
-                run.colors.resize(run.positions.len(), [1.0; 4]);
-            }
-            n_rewrites += 1;
-            // `WOW_UI_DIFF=1`, at most 3 lines a second: the check that sent this slot to a rewrite.
-            if *UI_DIFF {
-                use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-                static SHOWN: AtomicU32 = AtomicU32::new(0);
-                static LAST_SEC: AtomicU64 = AtomicU64::new(0);
-                static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-                let sec = START
-                    .get_or_init(std::time::Instant::now)
-                    .elapsed()
-                    .as_secs();
-                if LAST_SEC.swap(sec, Ordering::Relaxed) != sec {
-                    SHOWN.store(0, Ordering::Relaxed);
-                }
-                if SHOWN.fetch_add(1, Ordering::Relaxed) < 3 {
-                    let why = self
-                        .stored
-                        .get(used)
-                        .map_or("no-prev", |p| p.translation_miss_reason(run, is_one_colour));
-                    eprintln!(
-                        "[ui-pan] slot {used} rewrite: {why} (quads={}, key.tex={:?})",
-                        run.positions.len() / 4,
-                        key.0
-                    );
-                }
-            }
-            // Main world too, not render world only: the pool rewrites this asset in place.
-            let mut mesh = Mesh::new(
-                PrimitiveTopology::TriangleList,
-                RenderAssetUsages::default(),
-            );
-            mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, run.positions.clone());
-            mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, run.uvs.clone());
-            mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, run.colors.clone());
-            mesh.insert_attribute(ATTRIBUTE_UI_UV_CLAMP, run.uv_clamps.clone());
-            mesh.insert_attribute(ATTRIBUTE_UI_QUAD_FLAGS, run.quad_flags.clone());
-            mesh.insert_indices(Indices::U32(run.indices.clone()));
-            if self.stored.len() > used {
-                self.stored[used].copy_from_run(run, is_one_colour);
-            } else {
-                self.stored.push(StoredRun {
-                    positions: run.positions.clone(),
-                    uvs: run.uvs.clone(),
-                    colors: if is_one_colour {
-                        Vec::new()
-                    } else {
-                        run.colors.clone()
-                    },
-                    uv_clamps: run.uv_clamps.clone(),
-                    quad_flags: run.quad_flags.clone(),
-                    one_colour: is_one_colour,
-                });
-            }
-            // A rebaked mesh holds absolute positions, so its pan resets (the entity gets `(0, 0, z)`).
-            let transform_changed = if self.offsets.len() > used {
-                let changed = self.offsets[used] != Vec2::ZERO || self.z_bits[used] != z_bits;
-                self.offsets[used] = Vec2::ZERO;
-                self.z_bits[used] = z_bits;
-                changed
-            } else {
-                self.offsets.push(Vec2::ZERO);
-                self.z_bits.push(z_bits);
-                true
-            };
-            let mesh_handle = match self.meshes.get(used) {
-                Some(handle) => {
-                    // `WOW_FREEZE_UI_MESH=1` freezes the UI at its first build, pricing the hash
-                    // probe one modified mesh arms over every `Mesh3d` row (bevy 0.18's `AssetChanged`).
-                    if !ui_mesh_frozen() {
-                        let _ = meshes.insert(handle.id(), mesh);
-                    }
-                    handle.clone()
-                }
-                None => {
-                    let handle = meshes.add(mesh);
-                    self.meshes.push(handle.clone());
-                    handle
-                }
-            };
-            match self.entities.get(used) {
-                Some(&entity) => {
-                    if self.bound[used] != Some(mat_id) {
-                        self.bound[used] = Some(mat_id);
-                        commands
-                            .entity(entity)
-                            .insert(MeshMaterial2d(pool_materials[&key].clone()));
-                    }
-                    if self.tags[used] != Some(tag) {
-                        self.tags[used] = Some(tag);
-                        commands.entity(entity).insert(MeshTag(tag));
-                    }
-                    if transform_changed {
-                        commands
-                            .entity(entity)
-                            .insert(Transform::from_xyz(0.0, 0.0, z));
-                    }
-                }
-                None => {
-                    self.bound[used] = Some(mat_id);
-                    self.tags[used] = Some(tag);
-                    let entity = commands
-                        .spawn((
-                            UiQuadBatch,
-                            Mesh2d(mesh_handle),
-                            MeshMaterial2d(pool_materials[&key].clone()),
-                            MeshTag(tag),
-                            Transform::from_xyz(0.0, 0.0, z),
-                            ui_render_layers(),
-                        ))
-                        .id();
-                    self.entities.push(entity);
-                }
+            if self.commit_one_slot(
+                used,
+                z,
+                scale,
+                stretch,
+                commands,
+                meshes,
+                materials,
+                pool_materials,
+            ) {
+                n_rewrites += 1;
             }
             used += 1;
         }
@@ -1109,9 +1332,35 @@ impl BatchPool {
         self.offsets.truncate(used);
         self.z_bits.truncate(used);
         self.bound.truncate(used);
+        self.bound_keys.truncate(used);
         self.tags.truncate(used);
         (used, n_rewrites)
     }
+}
+
+/// Per base-lane quad slot recorded on full split-mode builds, enabling O(patched) in-place run
+/// updates when `paint_script` splices a handful of quads without changing layout/batch structure.
+#[derive(Clone, Copy)]
+struct BaseQuadSlot {
+    z_key: u128,
+    /// `u32::MAX` when the quad was clipped away completely.
+    run_idx: u32,
+    quad_in_run: u32,
+    tile_bounds: [u8; 4],
+    was_solid: bool,
+    modulate: bool,
+    has_mask: bool,
+}
+
+/// Validated in-place quad patch queued before mutating any `run_scratch` buffer, so a validation
+/// failure on a later quad aborts cleanly into a full base rebuild.
+struct PendingPatch {
+    run_idx: usize,
+    quad_in_run: usize,
+    corners: [(Vec2, Vec2); 4],
+    colors: [[f32; 4]; 4],
+    uv_clamp: [f32; 4],
+    flags: u32,
 }
 
 /// The rebuild's state across frames, so a rebuild pays only for what changed: batch entities and
@@ -1122,12 +1371,21 @@ struct BatchPools {
     base: BatchPool,
     overlay: BatchPool,
     materials: bevy::platform::collections::HashMap<MatKey, Handle<UiQuadMaterial>>,
+    /// Reusable O(1) 2D non-overlapping run packer.
+    packer: RunPacker,
     /// Per base run in split mode: inclusive `(z_min, z_max)` of the base quads in that run.
     base_z_ranges: Vec<(u128, u128)>,
+    /// Per base quad in split mode: run/quad slot for O(patched) in-place patching.
+    base_slots: Vec<BaseQuadSlot>,
+    /// Scratch for validated in-place quad patches and unique dirty base run indices.
+    pending_patches: Vec<PendingPatch>,
+    dirty_base_runs: Vec<usize>,
     /// Whether `q.quads` was non-decreasing by `z_key` on the last base rebuild.
     base_sorted: bool,
     /// True when `base` currently holds split-mode batches matching `q.quads` and `last_window`.
     base_valid: bool,
+    /// True when `overlay` currently holds split-mode batches matching `q.last_overlays` and `base`.
+    overlay_valid: bool,
     /// Fixed z step between adjacent base runs in split mode.
     base_z_step: f32,
     /// Last window/projection bits `(w, h, scale, stretch)` baked into `base`.
@@ -1147,10 +1405,11 @@ struct BatchPools {
 /// than inside the mesh asset, so they are tracked separately on [`BatchPools`].
 #[derive(PartialEq)]
 struct StoredRun {
-    positions: Vec<[f32; 3]>,
+    positions: Vec<[f32; 2]>,
     uvs: Vec<[f32; 2]>,
     colors: Vec<[f32; 4]>,
     uv_clamps: Vec<[f32; 4]>,
+    has_uv_clamp: bool,
     quad_flags: Vec<u32>,
     /// True when the stored mesh holds uniform `[1.0; 4]` vertex colours (the tint lives on
     /// `MeshTag`), letting steady one-colour runs skip colour-buffer fill and slice comparison.
@@ -1166,7 +1425,9 @@ impl StoredRun {
             "len"
         } else if self.uvs != run.uvs {
             "uvs"
-        } else if self.uv_clamps != run.uv_clamps {
+        } else if self.has_uv_clamp != run.has_uv_clamp
+            || (run.has_uv_clamp && self.uv_clamps != run.uv_clamps)
+        {
             "uv_clamps"
         } else if self.quad_flags != run.quad_flags {
             "quad_flags"
@@ -1183,9 +1444,10 @@ impl StoredRun {
         if self.positions.len() != run.positions.len()
             || self.positions.is_empty()
             || self.one_colour != run_one_colour
+            || self.has_uv_clamp != run.has_uv_clamp
             || self.quad_flags != run.quad_flags
+            || (run.has_uv_clamp && self.uv_clamps != run.uv_clamps)
             || self.uvs != run.uvs
-            || self.uv_clamps != run.uv_clamps
             || (!run_one_colour && self.colors != run.colors)
         {
             return None;
@@ -1200,14 +1462,19 @@ impl StoredRun {
         self.positions
             .iter()
             .zip(&run.positions)
-            .all(|(b, n)| n[0] == b[0] + d.x && n[1] == b[1] + d.y && n[2] == b[2])
+            .all(|(b, n)| n[0] == b[0] + d.x && n[1] == b[1] + d.y)
             .then_some(d)
     }
 
     fn copy_from_run(&mut self, run: &Run, one_colour: bool) {
         self.positions.clone_from(&run.positions);
         self.uvs.clone_from(&run.uvs);
-        self.uv_clamps.clone_from(&run.uv_clamps);
+        self.has_uv_clamp = run.has_uv_clamp;
+        if run.has_uv_clamp {
+            self.uv_clamps.clone_from(&run.uv_clamps);
+        } else {
+            self.uv_clamps.clear();
+        }
         self.quad_flags.clone_from(&run.quad_flags);
         self.one_colour = one_colour;
         if one_colour {
@@ -1237,7 +1504,9 @@ fn retire_batches(pools: &mut BatchPools, commands: &mut Commands) {
     pools.base.retire(commands);
     pools.overlay.retire(commands);
     pools.base_z_ranges.clear();
+    pools.base_slots.clear();
     pools.base_valid = false;
+    pools.overlay_valid = false;
     pools.last_window = None;
 }
 
@@ -1339,7 +1608,8 @@ fn rebuild_ui_mesh(
     let (meshes, materials) = (&mut stores.0, &mut stores.1);
     let pools = &mut *pools;
     let q = quads.as_mut();
-    if !q.dirty && q.overlays == q.last_overlays {
+    let overlays_changed = q.overlays != q.last_overlays;
+    if !q.dirty && !overlays_changed {
         return;
     }
     // `WOW_UI_DIFF=1`: names what re-triggered the rebuild, the base lane's dirty flag or the
@@ -1375,20 +1645,24 @@ fn rebuild_ui_mesh(
         }
     }
     let base_dirty = q.dirty;
+    let base_patch_eligible = q.base_patch_eligible;
     q.dirty = false;
-    q.last_overlays.clone_from(&q.overlays);
+    q.base_patch_eligible = false;
+    if overlays_changed {
+        q.last_overlays.clone_from(&q.overlays);
+    }
 
     let (Ok(window), Some(white)) = (windows.single(), white) else {
         // No window, or the white texture not built yet: nothing to draw, and the flag stays
         // cleared rather than spinning.
+        q.patched_ranges.clear();
         retire_batches(pools, &mut commands);
         return;
     };
     let lanes_empty = q.quads.is_empty() && q.overlays.is_empty();
     if lanes_empty {
+        q.patched_ranges.clear();
         retire_batches(pools, &mut commands);
-        q.dirty = false;
-        q.last_overlays.clone_from(&q.overlays);
         return;
     }
 
@@ -1415,10 +1689,23 @@ fn rebuild_ui_mesh(
     // their materials through their own handles, which re-enter on the next miss.
     if pools.materials.len() > 4096 {
         pools.materials.clear();
+        pools.base.bound_keys.clear();
+        pools.overlay.bound_keys.clear();
     }
 
-    let need_base = base_dirty || !pools.base_valid || pools.last_window != Some(window_key);
-    let base_sorted = if need_base {
+    let window_same = pools.last_window == Some(window_key);
+    let need_base = base_dirty || !pools.base_valid || !window_same;
+    let can_try_patch = need_base
+        && base_patch_eligible
+        && pools.base_valid
+        && window_same
+        && !q.patched_ranges.is_empty()
+        && pools.base_slots.len() == q.quads.len()
+        && !one_tex
+        && !*UI_PROBE;
+    let base_sorted = if can_try_patch {
+        pools.base_sorted
+    } else if need_base {
         let s = q.quads.windows(2).all(|w| w[0].z_key <= w[1].z_key);
         pools.base_sorted = s;
         s
@@ -1427,28 +1714,28 @@ fn rebuild_ui_mesh(
     };
     let n_sorted = q.quads.len() + q.overlays.len();
 
-    // Sort only the small overlay slice when base is already sorted.
-    pools.overlay_order.clear();
-    if base_sorted && !q.overlays.is_empty() {
-        pools.overlay_order.extend(0..q.overlays.len());
-        if !q.overlays.windows(2).all(|w| w[0].z_key <= w[1].z_key) {
-            pools
-                .overlay_order
-                .sort_by_key(|&i| q.overlays[i].z_key);
+    // Sort only the small overlay slice when overlays changed or need re-slotting.
+    if base_sorted && (overlays_changed || !pools.overlay_valid || (need_base && !can_try_patch)) {
+        pools.overlay_order.clear();
+        if !q.overlays.is_empty() {
+            pools.overlay_order.extend(0..q.overlays.len());
+            if !q.overlays.windows(2).all(|w| w[0].z_key <= w[1].z_key) {
+                pools
+                    .overlay_order
+                    .sort_by_key(|&i| q.overlays[i].z_key);
+            }
         }
     }
 
-    // Helper to append one clipped quad into a run buffer. Per-quad shader flags and UV clamp live
-    // on vertices, solid quads merge into any compatible open run (and solid-only runs adopt the
-    // first textured quad), and non-overlapping quads can merge into an earlier compatible run up
-    // to `barrier_run` (last 32 runs) without violating painter's order.
-    // Returns `Some(run_idx)` when the quad was not clipped away.
+    // Helper to append one clipped quad into a run buffer using the O(1) `RunPacker` 16×16 grid.
+    // Returns `Some((run_idx, quad_in_run, tile_bounds))` when the quad was not clipped away.
     let push_into_runs = |run_scratch: &mut Vec<Run>,
+                          packer: &mut RunPacker,
                           run_len: &mut usize,
                           barrier_run: &mut usize,
                           q: &UiQuad,
                           force_new_run: bool|
-     -> Option<usize> {
+     -> Option<(usize, usize, [u8; 4])> {
         let plain = if q.corners.is_none() {
             match q.clip {
                 Some(clip) => match clip_quad(q.rect, q.uv, q.vertex_colors(), clip) {
@@ -1476,26 +1763,46 @@ fn rebuild_ui_mesh(
             }
             (None, None) => unreachable!("plain is Some when corners is None"),
         };
-        let q_tiles = tile_mask_for_rect(bbox, inv_cell_x, inv_cell_y);
+        let bounds = tile_bounds_for_rect(bbox, inv_cell_x, inv_cell_y);
         if force_new_run {
             *barrier_run = *run_len;
         }
         let q_solid = q.texture.is_none();
         let tex_id = q.texture.as_ref().map_or(white_id, Handle::id);
         let q_modulate = q.blend == BlendMode::Mod;
-        let search_lo = (*barrier_run).max(run_len.saturating_sub(32));
+        let mod_idx = usize::from(q_modulate);
         let mut chosen: Option<usize> = None;
-        for k in (search_lo..*run_len).rev() {
-            let r = &run_scratch[k];
-            let compatible = r.modulate == q_modulate
+        // Fast path (~70% of quads): check the immediately preceding open run with zero map lookup.
+        if *run_len > *barrier_run {
+            let last = *run_len - 1;
+            let r = &run_scratch[last];
+            if r.modulate == q_modulate
                 && r.mask == q.mask
-                && (one_tex || q_solid || r.texture_is_solid || r.texture.id() == tex_id);
-            if compatible {
-                chosen = Some(k);
-                break;
+                && (one_tex || q_solid || r.texture_is_solid || r.texture.id() == tex_id)
+            {
+                chosen = Some(last);
             }
-            if tiles_overlap(q_tiles, r.tile_mask) {
-                break;
+        }
+        // O(1) non-adjacent merge for unmasked quads: only the latest compatible run matters
+        // because any newer overlapping run blocks all older runs too.
+        if chosen.is_none() && q.mask.is_none() && !one_tex && *run_len > *barrier_run {
+            let cand = if q_solid {
+                packer.last_unmasked_run[mod_idx]
+            } else {
+                let by_tex = packer
+                    .last_tex_run
+                    .get(&(tex_id, q_modulate))
+                    .copied()
+                    .unwrap_or(usize::MAX);
+                let by_solid = packer.last_solid_run[mod_idx];
+                match (by_tex, by_solid) {
+                    (usize::MAX, s) => s,
+                    (t, usize::MAX) => t,
+                    (t, s) => t.max(s),
+                }
+            };
+            if cand != usize::MAX && cand >= *barrier_run && packer.can_merge_into(cand, bounds) {
+                chosen = Some(cand);
             }
         }
         let run_idx = if let Some(k) = chosen {
@@ -1503,21 +1810,39 @@ fn rebuild_ui_mesh(
             if !q_solid && r.texture_is_solid && !one_tex {
                 r.texture = q.texture.clone().unwrap();
                 r.texture_is_solid = false;
+                if r.mask.is_none() {
+                    let entry = packer.last_tex_run.entry((tex_id, q_modulate)).or_insert(k);
+                    if k > *entry {
+                        *entry = k;
+                    }
+                    if packer.last_solid_run[mod_idx] == k {
+                        packer.last_solid_run[mod_idx] = usize::MAX;
+                    }
+                }
             }
-            tiles_union(&mut r.tile_mask, q_tiles);
             k
         } else {
             let k = *run_len;
             if k < run_scratch.len() {
-                run_scratch[k].reset_for(q, &white.0, tex_id, q_tiles);
+                run_scratch[k].reset_for(q, &white.0, tex_id);
             } else {
                 let texture = q.texture.clone().unwrap_or_else(|| white.0.clone());
-                run_scratch.push(Run::new(texture, q, q_tiles));
+                run_scratch.push(Run::new(texture, q));
             }
             *run_len += 1;
+            if q.mask.is_none() && !one_tex {
+                packer.last_unmasked_run[mod_idx] = k;
+                if q_solid {
+                    packer.last_solid_run[mod_idx] = k;
+                } else {
+                    packer.last_tex_run.insert((tex_id, q_modulate), k);
+                }
+            }
             k
         };
+        packer.stamp(run_idx, bounds);
         let run = &mut run_scratch[run_idx];
+        let quad_in_run = run.quad_flags.len();
         let uv_clamp = q.uv_clamp.unwrap_or(UV_CLAMP_OFF_ARR);
         let flags = pack_quad_flags(q);
         match (q.corners, plain) {
@@ -1541,194 +1866,414 @@ fn rebuild_ui_mesh(
             }
             (None, None) => unreachable!("plain is Some when corners is None"),
         }
-        Some(run_idx)
+        Some((run_idx, quad_in_run, bounds))
     };
 
     // Split-pool fast path: when `q.quads` is sorted, base and overlay lanes commit into disjoint
     // pools. Base runs break at any overlay `z_key` boundary so no overlay ever straddles a base
-    // run's `[z_min, z_max]`, letting overlay-only frames (minimap pan, combat text, portrait
-    // update) skip the ~4,000-quad base lane completely.
+    // run's `[z_min, z_max]`, letting overlay-only frames skip the base lane and lightly-spliced
+    // base frames patch only the 1–3 affected runs in place.
     if base_sorted && !one_tex && !*UI_PROBE {
         let us_sort = lap();
         let mut need_base = need_base;
-        // If base is cached and a new overlay falls inside an existing base run's `[z_min, z_max]`,
-        // re-split base once with the updated overlay boundaries instead of abandoning split mode.
-        if !need_base && !q.overlays.is_empty() {
-            let b_len = pools.base_z_ranges.len();
-            let straddles = pools.overlay_order.iter().any(|&idx| {
-                let oz = q.overlays[idx].z_key;
-                let s = pools.base_z_ranges.partition_point(|&(_, z_max)| z_max <= oz);
-                s < b_len && oz >= pools.base_z_ranges[s].0
-            });
-            if straddles {
-                need_base = true;
-            }
-        }
-        let mut base_run_len = pools.base_z_ranges.len();
-        if need_base {
-            base_run_len = 0;
-            let mut base_barrier = 0usize;
-            pools.base_z_ranges.clear();
-            let mut oi = 0usize;
-            let o_len = pools.overlay_order.len();
-            for quad in &q.quads {
-                // Break the base run whenever a sorted overlay lies in `[prev_z_max, quad.z_key)`,
-                // matching the merged tie-break `bq.z_key <= oq.z_key`. Advance `oi` past
-                // `quad.z_key` only if `quad` is not clipped away.
-                let mut force_new = false;
-                if let Some(&(_, prev_z_max)) = pools.base_z_ranges.last() {
-                    while oi < o_len && q.overlays[pools.overlay_order[oi]].z_key < prev_z_max {
-                        oi += 1;
-                    }
-                    if oi < o_len && q.overlays[pools.overlay_order[oi]].z_key < quad.z_key {
-                        force_new = true;
-                    }
-                }
-                let before = base_run_len;
-                if let Some(chosen) = push_into_runs(
-                    &mut pools.base.run_scratch,
-                    &mut base_run_len,
-                    &mut base_barrier,
-                    quad,
-                    force_new,
-                ) {
-                    if force_new {
-                        while oi < o_len && q.overlays[pools.overlay_order[oi]].z_key < quad.z_key {
-                            oi += 1;
-                        }
-                    }
-                    if base_run_len > before {
-                        pools.base_z_ranges.push((quad.z_key, quad.z_key));
-                    } else {
-                        for range in &mut pools.base_z_ranges[chosen..base_run_len] {
-                            range.1 = range.1.max(quad.z_key);
-                        }
-                    }
-                }
-            }
-        }
-        let b_len = pools.base_z_ranges.len();
-        debug_assert!(
-            q.overlays.is_empty()
-                || !pools.overlay_order.iter().any(|&idx| {
+        let overlay_straddles = (!need_base || can_try_patch)
+            && !q.overlays.is_empty()
+            && {
+                let b_len = pools.base_z_ranges.len();
+                pools.overlay_order.iter().any(|&idx| {
                     let oz = q.overlays[idx].z_key;
                     let s = pools.base_z_ranges.partition_point(|&(_, z_max)| z_max <= oz);
                     s < b_len && oz >= pools.base_z_ranges[s].0
-                }),
-            "base runs must not be straddled by any overlay after overlay-boundary splitting"
-        );
-        let mut overlay_run_len = 0usize;
-        let mut overlay_barrier = 0usize;
-        pools.overlay_run_slots.clear();
-        let mut prev_slot = usize::MAX;
-        for &idx in &pools.overlay_order {
-            let quad = &q.overlays[idx];
-            let slot = pools
-                .base_z_ranges
-                .partition_point(|&(_, z_max)| z_max <= quad.z_key);
-            let force_new = slot != prev_slot;
-            let before = overlay_run_len;
-            if push_into_runs(
-                &mut pools.overlay.run_scratch,
-                &mut overlay_run_len,
-                &mut overlay_barrier,
-                quad,
-                force_new,
-            )
-            .is_some()
-                && overlay_run_len > before
-            {
-                pools.overlay_run_slots.push(slot);
-                prev_slot = slot;
+                })
+            };
+        if overlay_straddles {
+            need_base = true;
+        }
+
+        // Fast path: in-place patch of only the spliced base quads when `counts_stable == true`
+        // and no overlay straddles `base_z_ranges`. Validates every patched quad before mutating
+        // any run buffer so any structural/tile-boundary change aborts cleanly into a full rebuild.
+        let mut patched_in_place = false;
+        let mut patched_quad_count = 0usize;
+        if can_try_patch && !overlay_straddles {
+            pools.pending_patches.clear();
+            let mut ok = true;
+            'validate: for range in &q.patched_ranges {
+                if range.end > q.quads.len() {
+                    ok = false;
+                    break;
+                }
+                for qi in range.clone() {
+                    let quad = &q.quads[qi];
+                    let slot = pools.base_slots[qi];
+                    if quad.z_key != slot.z_key
+                        || quad.texture.is_none() != slot.was_solid
+                        || (quad.blend == BlendMode::Mod) != slot.modulate
+                        || quad.mask.is_some() != slot.has_mask
+                    {
+                        ok = false;
+                        break 'validate;
+                    }
+                    let plain = if quad.corners.is_none() {
+                        match quad.clip {
+                            Some(clip) => clip_quad(quad.rect, quad.uv, quad.vertex_colors(), clip),
+                            None => Some((quad.rect, quad.uv, quad.vertex_colors())),
+                        }
+                    } else {
+                        None
+                    };
+                    if quad.corners.is_none() && plain.is_none() {
+                        if slot.run_idx == u32::MAX {
+                            continue;
+                        }
+                        ok = false;
+                        break 'validate;
+                    }
+                    if slot.run_idx == u32::MAX {
+                        ok = false;
+                        break 'validate;
+                    }
+                    let run_idx = slot.run_idx as usize;
+                    let run = &pools.base.run_scratch[run_idx];
+                    if (!slot.was_solid
+                        && quad.texture.as_ref().map_or(white_id, Handle::id) != run.texture.id())
+                        || (slot.has_mask && quad.mask != run.mask)
+                    {
+                        ok = false;
+                        break 'validate;
+                    }
+                    let bbox = match (quad.corners, &plain) {
+                        (Some(c), _) => Rect::new(
+                            c[0].x.min(c[1].x).min(c[2].x).min(c[3].x),
+                            c[0].y.min(c[1].y).min(c[2].y).min(c[3].y),
+                            c[0].x.max(c[1].x).max(c[2].x).max(c[3].x),
+                            c[0].y.max(c[1].y).max(c[2].y).max(c[3].y),
+                        ),
+                        (None, Some((rect, _, _))) if quad.rotation == 0.0 => *rect,
+                        (None, Some((rect, _, _))) => {
+                            let center = (rect.min + rect.max) * 0.5;
+                            let half_diag = ((rect.max - rect.min) * 0.5).length();
+                            Rect::from_center_half_size(center, Vec2::splat(half_diag))
+                        }
+                        (None, None) => unreachable!(),
+                    };
+                    let nb = tile_bounds_for_rect(bbox, inv_cell_x, inv_cell_y);
+                    let ob = slot.tile_bounds;
+                    if nb[0] < ob[0] || nb[1] < ob[1] || nb[2] > ob[2] || nb[3] > ob[3] {
+                        ok = false;
+                        break 'validate;
+                    }
+                    let (corners, colors) = match (quad.corners, plain) {
+                        (Some(c), _) => {
+                            let [tl, tr, br, bl] = quad.uv.corners;
+                            (
+                                [
+                                    (c[0], Vec2::from(tl)),
+                                    (c[1], Vec2::from(tr)),
+                                    (c[2], Vec2::from(br)),
+                                    (c[3], Vec2::from(bl)),
+                                ],
+                                quad.vertex_colors(),
+                            )
+                        }
+                        (None, Some((rect, uv, colors))) => {
+                            (rect_corners(rect, uv, quad.rotation), colors)
+                        }
+                        (None, None) => unreachable!(),
+                    };
+                    pools.pending_patches.push(PendingPatch {
+                        run_idx,
+                        quad_in_run: slot.quad_in_run as usize,
+                        corners,
+                        colors,
+                        uv_clamp: quad.uv_clamp.unwrap_or(UV_CLAMP_OFF_ARR),
+                        flags: pack_quad_flags(quad),
+                    });
+                }
+            }
+            if ok {
+                patched_in_place = true;
+                patched_quad_count = pools.pending_patches.len();
+                pools.dirty_base_runs.clear();
+                for p in pools.pending_patches.drain(..) {
+                    pools.base.run_scratch[p.run_idx].patch_corners(
+                        p.quad_in_run,
+                        p.corners,
+                        p.colors,
+                        p.uv_clamp,
+                        p.flags,
+                        to_world,
+                    );
+                    if !pools.dirty_base_runs.contains(&p.run_idx) {
+                        pools.dirty_base_runs.push(p.run_idx);
+                    }
+                }
             }
         }
-        let us_split = lap();
-        let base_step = if need_base {
-            let step = if b_len <= 3000 {
-                0.25
-            } else {
-                880.0 / ((b_len + 1) as f32)
-            };
-            pools.base_z_step = step;
-            step
-        } else {
-            pools.base_z_step
-        };
-        let (base_used, base_rewrites) = if need_base {
-            let res = pools.base.commit_runs(
-                base_run_len,
-                |i| -440.0 + (i as f32) * base_step,
-                scale,
-                stretch,
-                &mut commands,
-                meshes,
-                materials,
-                &mut pools.materials,
+        q.patched_ranges.clear();
+
+        let full_base = need_base && !patched_in_place;
+        if full_base && can_try_patch {
+            // Re-verify `base_sorted` when an aborted patch falls back to a full build.
+            let s = q.quads.windows(2).all(|w| w[0].z_key <= w[1].z_key);
+            pools.base_sorted = s;
+            if !s {
+                // Unsorted base after patch fallback: drop into the merged path below.
+                pools.base_valid = false;
+            }
+        }
+
+        if pools.base_sorted {
+            let mut base_run_len = pools.base_z_ranges.len();
+            if full_base {
+                base_run_len = 0;
+                let mut base_barrier = 0usize;
+                pools.packer.reset();
+                pools.base_z_ranges.clear();
+                pools.base_slots.clear();
+                pools.base_slots.reserve(q.quads.len());
+                if !q.overlays.is_empty() && pools.overlay_order.len() != q.overlays.len() {
+                    pools.overlay_order.clear();
+                    pools.overlay_order.extend(0..q.overlays.len());
+                    if !q.overlays.windows(2).all(|w| w[0].z_key <= w[1].z_key) {
+                        pools
+                            .overlay_order
+                            .sort_by_key(|&i| q.overlays[i].z_key);
+                    }
+                }
+                let mut oi = 0usize;
+                let o_len = pools.overlay_order.len();
+                let mut max_z_so_far = 0u128;
+                for quad in &q.quads {
+                    // Break the base run whenever a sorted overlay lies in `[max_z_so_far, quad.z_key)`,
+                    // matching the merged tie-break `bq.z_key <= oq.z_key`. Advance `oi` past
+                    // `quad.z_key` only if `quad` is not clipped away.
+                    let mut force_new = false;
+                    if base_run_len > 0 {
+                        while oi < o_len && q.overlays[pools.overlay_order[oi]].z_key < max_z_so_far {
+                            oi += 1;
+                        }
+                        if oi < o_len && q.overlays[pools.overlay_order[oi]].z_key < quad.z_key {
+                            force_new = true;
+                        }
+                    }
+                    let before = base_run_len;
+                    if let Some((chosen, quad_in_run, bounds)) = push_into_runs(
+                        &mut pools.base.run_scratch,
+                        &mut pools.packer,
+                        &mut base_run_len,
+                        &mut base_barrier,
+                        quad,
+                        force_new,
+                    ) {
+                        if force_new {
+                            while oi < o_len
+                                && q.overlays[pools.overlay_order[oi]].z_key < quad.z_key
+                            {
+                                oi += 1;
+                            }
+                        }
+                        max_z_so_far = max_z_so_far.max(quad.z_key);
+                        if base_run_len > before {
+                            pools.base_z_ranges.push((quad.z_key, quad.z_key));
+                        } else {
+                            pools.base_z_ranges[chosen].1 = quad.z_key;
+                        }
+                        pools.base_slots.push(BaseQuadSlot {
+                            z_key: quad.z_key,
+                            run_idx: chosen as u32,
+                            quad_in_run: quad_in_run as u32,
+                            tile_bounds: bounds,
+                            was_solid: quad.texture.is_none(),
+                            modulate: quad.blend == BlendMode::Mod,
+                            has_mask: quad.mask.is_some(),
+                        });
+                    } else {
+                        pools.base_slots.push(BaseQuadSlot {
+                            z_key: quad.z_key,
+                            run_idx: u32::MAX,
+                            quad_in_run: 0,
+                            tile_bounds: [0; 4],
+                            was_solid: quad.texture.is_none(),
+                            modulate: quad.blend == BlendMode::Mod,
+                            has_mask: quad.mask.is_some(),
+                        });
+                    }
+                }
+                // Prefix-max `z_max` once across all runs so `partition_point` stays exact after
+                // non-adjacent 2D merges without an inner loop per quad.
+                let mut run_max = 0u128;
+                for r in &mut pools.base_z_ranges {
+                    if r.1 > run_max {
+                        run_max = r.1;
+                    } else {
+                        r.1 = run_max;
+                    }
+                }
+            }
+            let b_len = pools.base_z_ranges.len();
+            debug_assert!(
+                q.overlays.is_empty()
+                    || !pools.overlay_order.iter().any(|&idx| {
+                        let oz = q.overlays[idx].z_key;
+                        let s = pools.base_z_ranges.partition_point(|&(_, z_max)| z_max <= oz);
+                        s < b_len && oz >= pools.base_z_ranges[s].0
+                    }),
+                "base runs must not be straddled by any overlay after overlay-boundary splitting"
             );
-            pools.base_valid = true;
-            pools.last_window = Some(window_key);
-            res
-        } else {
-            (pools.base.entities.len(), 0)
-        };
-        // Assign strictly monotonic z values to overlay runs inside each inter-base gap.
-        pools.overlay_run_z.clear();
-        pools.overlay_run_z.resize(overlay_run_len, 0.0);
-        let mut gi = 0usize;
-        while gi < overlay_run_len {
-            let slot = pools.overlay_run_slots[gi];
-            let mut gj = gi + 1;
-            while gj < overlay_run_len && pools.overlay_run_slots[gj] == slot {
-                gj += 1;
+            let need_overlay = overlays_changed || full_base || !pools.overlay_valid || !window_same;
+            let mut overlay_run_len = pools.overlay.entities.len();
+            if need_overlay {
+                overlay_run_len = 0;
+                let mut overlay_barrier = 0usize;
+                pools.packer.reset();
+                pools.overlay_run_slots.clear();
+                let mut prev_slot = usize::MAX;
+                for &idx in &pools.overlay_order {
+                    let quad = &q.overlays[idx];
+                    let slot = pools
+                        .base_z_ranges
+                        .partition_point(|&(_, z_max)| z_max <= quad.z_key);
+                    let force_new = slot != prev_slot;
+                    let before = overlay_run_len;
+                    if push_into_runs(
+                        &mut pools.overlay.run_scratch,
+                        &mut pools.packer,
+                        &mut overlay_run_len,
+                        &mut overlay_barrier,
+                        quad,
+                        force_new,
+                    )
+                    .is_some()
+                        && overlay_run_len > before
+                    {
+                        pools.overlay_run_slots.push(slot);
+                        prev_slot = slot;
+                    }
+                }
             }
-            let count = (gj - gi) as f32;
-            let z_lo = if slot == 0 {
-                -450.0
+            let us_split = lap();
+            let base_step = if full_base {
+                let step = if b_len <= 3000 {
+                    0.25
+                } else {
+                    880.0 / ((b_len + 1) as f32)
+                };
+                pools.base_z_step = step;
+                step
             } else {
-                -440.0 + ((slot - 1) as f32) * base_step
+                pools.base_z_step
             };
-            let z_hi = if slot == b_len {
-                450.0
+            let (base_used, base_rewrites) = if full_base {
+                let res = pools.base.commit_runs(
+                    base_run_len,
+                    |i| -440.0 + (i as f32) * base_step,
+                    scale,
+                    stretch,
+                    &mut commands,
+                    meshes,
+                    materials,
+                    &mut pools.materials,
+                );
+                pools.base_valid = true;
+                pools.last_window = Some(window_key);
+                res
+            } else if patched_in_place {
+                let mut rewrites = 0usize;
+                for &run_idx in &pools.dirty_base_runs {
+                    let z = -440.0 + (run_idx as f32) * base_step;
+                    if pools.base.commit_one_slot(
+                        run_idx,
+                        z,
+                        scale,
+                        stretch,
+                        &mut commands,
+                        meshes,
+                        materials,
+                        &mut pools.materials,
+                    ) {
+                        rewrites += 1;
+                    }
+                }
+                (pools.base.entities.len(), rewrites)
             } else {
-                -440.0 + (slot as f32) * base_step
+                (pools.base.entities.len(), 0)
             };
-            let span = z_hi - z_lo;
-            for k in 0..(gj - gi) {
-                pools.overlay_run_z[gi + k] = z_lo + span * ((k as f32 + 1.0) / (count + 1.0));
+            let (overlay_used, overlay_rewrites) = if need_overlay {
+                // Assign strictly monotonic z values to overlay runs inside each inter-base gap.
+                pools.overlay_run_z.clear();
+                pools.overlay_run_z.resize(overlay_run_len, 0.0);
+                let mut gi = 0usize;
+                while gi < overlay_run_len {
+                    let slot = pools.overlay_run_slots[gi];
+                    let mut gj = gi + 1;
+                    while gj < overlay_run_len && pools.overlay_run_slots[gj] == slot {
+                        gj += 1;
+                    }
+                    let count = (gj - gi) as f32;
+                    let z_lo = if slot == 0 {
+                        -450.0
+                    } else {
+                        -440.0 + ((slot - 1) as f32) * base_step
+                    };
+                    let z_hi = if slot == b_len {
+                        450.0
+                    } else {
+                        -440.0 + (slot as f32) * base_step
+                    };
+                    let span = z_hi - z_lo;
+                    for k in 0..(gj - gi) {
+                        pools.overlay_run_z[gi + k] =
+                            z_lo + span * ((k as f32 + 1.0) / (count + 1.0));
+                    }
+                    gi = gj;
+                }
+                let res = pools.overlay.commit_runs(
+                    overlay_run_len,
+                    |i| pools.overlay_run_z[i],
+                    scale,
+                    stretch,
+                    &mut commands,
+                    meshes,
+                    materials,
+                    &mut pools.materials,
+                );
+                pools.overlay_valid = true;
+                res
+            } else {
+                (pools.overlay.entities.len(), 0)
+            };
+            if cost_on {
+                let us_write = lap();
+                *mesh_cost = UiMeshCost {
+                    rebuilt: true,
+                    total: t_rebuild.map_or(0, |t| t.elapsed().as_micros()),
+                    sort: us_sort,
+                    split: us_split,
+                    write: us_write,
+                    quads: if full_base {
+                        n_sorted
+                    } else if patched_in_place {
+                        patched_quad_count + if need_overlay { q.overlays.len() } else { 0 }
+                    } else {
+                        q.overlays.len()
+                    },
+                    runs: base_used + overlay_used,
+                    rewrites: base_rewrites + overlay_rewrites,
+                };
             }
-            gi = gj;
+            return;
         }
-        let (overlay_used, overlay_rewrites) = pools.overlay.commit_runs(
-            overlay_run_len,
-            |i| pools.overlay_run_z[i],
-            scale,
-            stretch,
-            &mut commands,
-            meshes,
-            materials,
-            &mut pools.materials,
-        );
-        if cost_on {
-            let us_write = lap();
-            *mesh_cost = UiMeshCost {
-                rebuilt: true,
-                total: t_rebuild.map_or(0, |t| t.elapsed().as_micros()),
-                sort: us_sort,
-                split: us_split,
-                write: us_write,
-                quads: if need_base { n_sorted } else { q.overlays.len() },
-                runs: base_used + overlay_used,
-                rewrites: base_rewrites + overlay_rewrites,
-            };
-        }
-        return;
     }
+    q.patched_ranges.clear();
 
     // Merged fallback (`!base_sorted`, an overlay straddles a base run's z-interval, or probe on):
     // retire the separate overlay pool and build both lanes together into `pools.base`.
     pools.overlay.retire(&mut commands);
     pools.base_valid = false;
+    pools.overlay_valid = false;
     pools.base_z_ranges.clear();
+    pools.base_slots.clear();
     const OVERLAY_TAG: u32 = 1 << 31;
     if !base_sorted {
         pools.merge_order.clear();
@@ -1807,10 +2352,12 @@ fn rebuild_ui_mesh(
     // and does not break a run.
     let mut run_len = 0usize;
     let mut barrier_run = 0usize;
+    pools.packer.reset();
     if base_sorted && q.overlays.is_empty() {
         for quad in &q.quads {
             push_into_runs(
                 &mut pools.base.run_scratch,
+                &mut pools.packer,
                 &mut run_len,
                 &mut barrier_run,
                 quad,
@@ -1825,6 +2372,7 @@ fn rebuild_ui_mesh(
             if bq.z_key <= oq.z_key {
                 push_into_runs(
                     &mut pools.base.run_scratch,
+                    &mut pools.packer,
                     &mut run_len,
                     &mut barrier_run,
                     bq,
@@ -1834,6 +2382,7 @@ fn rebuild_ui_mesh(
             } else {
                 push_into_runs(
                     &mut pools.base.run_scratch,
+                    &mut pools.packer,
                     &mut run_len,
                     &mut barrier_run,
                     oq,
@@ -1845,6 +2394,7 @@ fn rebuild_ui_mesh(
         for quad in &q.quads[bi..] {
             push_into_runs(
                 &mut pools.base.run_scratch,
+                &mut pools.packer,
                 &mut run_len,
                 &mut barrier_run,
                 quad,
@@ -1854,6 +2404,7 @@ fn rebuild_ui_mesh(
         for &idx in &pools.overlay_order[oi..] {
             push_into_runs(
                 &mut pools.base.run_scratch,
+                &mut pools.packer,
                 &mut run_len,
                 &mut barrier_run,
                 &q.overlays[idx],
@@ -1869,6 +2420,7 @@ fn rebuild_ui_mesh(
             };
             push_into_runs(
                 &mut pools.base.run_scratch,
+                &mut pools.packer,
                 &mut run_len,
                 &mut barrier_run,
                 quad,
@@ -2825,5 +3377,95 @@ mod tests {
             "overlay-only frame must skip the base lane completely"
         );
         assert_eq!(cost.rewrites, 1, "only the resized overlay run rewrites");
+    }
+
+    /// `mark_base_patched` updates only the affected run(s) in place when geometry stays inside the
+    /// quad's reserved 16×16 tile bounds, and cleanly falls back to a full rebuild when a quad
+    /// moves across a tile boundary.
+    #[test]
+    fn incremental_base_patch_updates_only_touched_runs_and_falls_back_on_tile_escape() {
+        let mut app = rebuild_app();
+        app.world_mut()
+            .resource_mut::<crate::ui_script::UiCostWanted>()
+            .0 = true;
+        let tex_a = app.world_mut().resource_mut::<Assets<Image>>().add(Image::default());
+        let tex_b = app.world_mut().resource_mut::<Assets<Image>>().add(Image::default());
+        {
+            let mut q = app.world_mut().resource_mut::<UiQuads>();
+            q.quads = vec![
+                UiQuad {
+                    rect: Rect::new(0.0, 0.0, 40.0, 40.0),
+                    texture: Some(tex_a.clone()),
+                    z_key: 10,
+                    ..default()
+                },
+                UiQuad {
+                    // Overlaps quad 0 -> forces a second run for tex_b.
+                    rect: Rect::new(10.0, 10.0, 40.0, 40.0),
+                    texture: Some(tex_b.clone()),
+                    z_key: 20,
+                    ..default()
+                },
+                UiQuad {
+                    // Non-overlapping with quad 1 -> merges into run 0 (tex_a) via RunPacker!
+                    rect: Rect::new(400.0, 400.0, 440.0, 440.0),
+                    texture: Some(tex_a.clone()),
+                    z_key: 30,
+                    ..default()
+                },
+            ];
+            q.dirty = true;
+        }
+        app.update();
+        {
+            let cost = app.world().resource::<UiMeshCost>();
+            assert_eq!(cost.runs, 2, "RunPacker merges non-overlapping tex_a quads");
+            assert_eq!(cost.quads, 3);
+        }
+
+        // 1. In-place alpha pulse on single-quad run 1 (quad 1): 0 mesh rewrites (`MeshTag` only),
+        //    and only 1 quad processed!
+        {
+            let mut q = app.world_mut().resource_mut::<UiQuads>();
+            q.quads[1].color = [1.0, 1.0, 1.0, 0.5];
+            q.mark_base_patched(1..2);
+        }
+        app.update();
+        {
+            let cost = app.world().resource::<UiMeshCost>();
+            assert!(cost.rebuilt);
+            assert_eq!(cost.quads, 1, "only patched quad processed");
+            assert_eq!(cost.rewrites, 0, "uniform single-quad pulse updates MeshTag only");
+        }
+
+        // 2. In-place resize inside same 16×16 tile on quad 2 (inside multi-quad run 0):
+        //    only 1 quad processed, 1 run rewritten.
+        {
+            let mut q = app.world_mut().resource_mut::<UiQuads>();
+            q.quads[2].rect = Rect::new(400.0, 400.0, 430.0, 440.0);
+            q.mark_base_patched(2..3);
+        }
+        app.update();
+        {
+            let cost = app.world().resource::<UiMeshCost>();
+            assert!(cost.rebuilt);
+            assert_eq!(cost.quads, 1, "only patched quad processed");
+            assert_eq!(cost.rewrites, 1, "only run 0 rewrites");
+        }
+
+        // 3. Move quad 2 to overlap quad 1 (escapes its reserved tile bounds):
+        //    cleanly falls back to full rebuild and splits into 3 runs to preserve painter's order!
+        {
+            let mut q = app.world_mut().resource_mut::<UiQuads>();
+            q.quads[2].rect = Rect::new(15.0, 15.0, 45.0, 45.0);
+            q.mark_base_patched(2..3);
+        }
+        app.update();
+        {
+            let cost = app.world().resource::<UiMeshCost>();
+            assert!(cost.rebuilt);
+            assert_eq!(cost.quads, 3, "tile escape falls back to full rebuild");
+            assert_eq!(cost.runs, 3, "overlapping tex_a splits after tex_b");
+        }
     }
 }
