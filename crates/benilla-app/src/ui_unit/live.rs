@@ -17,7 +17,8 @@ use benilla_ui::script::live::LiveAsk;
 use benilla_ui::script::{
     ControlBypassQuery, DefaultLanguageQuery, FarSightOnQuery, HeldCandidatesQuery,
     KnownLanguagesQuery, LiveCandidate, LiveCandidates, PlayerFactionMasksQuery, RelationQuery,
-    UnitHeld, UnitHeldQuery, UnitPresence, UnitPresenceQuery, UnitReach, UnitReachQuery,
+    UnitHeld, UnitHeldQuery, UnitPresence, UnitPresenceQuery, UnitRaidTargetQuery, UnitReach,
+    UnitReachQuery,
     UnitRelations, UnitStateAnswer, UnitStateQuery,
 };
 
@@ -348,6 +349,21 @@ impl UnitFeedLive<'_, '_> {
         })
     }
 
+    /// Zero-allocation raid target index (`GetRaidTargetIndex`), answering `1..=8` or `0` (none).
+    fn unit_raid_target(&self, q: &UnitRaidTargetQuery) -> Option<u8> {
+        let entity = self
+            .index
+            .as_deref()
+            .and_then(|i| i.0.get(&q.0).copied());
+        if let Some(store) = self.stores.at(q.0, entity) {
+            if !store.is_unit() {
+                return Some(0);
+            }
+        }
+        let group = self.state.group.as_deref()?;
+        Some(group.raid_target_index(q.0))
+    }
+
     /// Zero-allocation presence flags for `UnitExists`/`UnitIsVisible`/`UnitIsPlayer`/
     /// `UnitIsConnected`/`UnitInRaid`, matching [`Self::unit_state`] without allocating strings.
     fn unit_presence(&self, q: &UnitPresenceQuery) -> Option<UnitPresence> {
@@ -476,6 +492,7 @@ impl UnitRelations for UnitFeedLive<'_, '_> {
 impl crate::script_calls::live::LiveFamily for UnitFeedLive<'_, '_> {
     fn answer(&mut self, ask: &mut LiveAsk<'_>) -> bool {
         ask.answer(|q: &UnitPresenceQuery| self.unit_presence(q))
+            || ask.answer(|q: &UnitRaidTargetQuery| self.unit_raid_target(q))
             || ask.answer(|q: &UnitHeldQuery| self.unit_held(q))
             || ask.answer(|q: &UnitStateQuery| self.unit_state(q))
             || ask.answer(|_: &HeldCandidatesQuery| self.candidates())

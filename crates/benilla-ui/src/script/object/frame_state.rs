@@ -588,47 +588,53 @@ pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
     )?;
     m.set(
         "SetBackdropColor",
-        lua.create_function(|lua, (this, args): (Table, mlua::MultiValue)| {
-            let color = backdrop_color(lua, args);
-            let h = frame_handle_of(lua, &this)?;
-            let mut model = lua.app_data_mut::<Model>().expect("model");
-            crate::script::backdrop::set_color(&mut model, h, false, color);
-            Ok(())
+        lua.create_app_function_mut::<Model, _>("SetBackdropColor", |model, vm, nargs| {
+            let h = raw_frame_handle(model, vm, nargs)?;
+            let (color, _) = crate::script::object::raw_colour_args(vm, nargs);
+            crate::script::backdrop::set_color(model, h, false, color);
+            Ok(0)
         })?,
     )?;
     m.set(
         "SetBackdropBorderColor",
-        lua.create_function(|lua, (this, args): (Table, mlua::MultiValue)| {
-            let color = backdrop_color(lua, args);
-            let h = frame_handle_of(lua, &this)?;
-            let mut model = lua.app_data_mut::<Model>().expect("model");
-            crate::script::backdrop::set_color(&mut model, h, true, color);
-            Ok(())
+        lua.create_app_function_mut::<Model, _>("SetBackdropBorderColor", |model, vm, nargs| {
+            let h = raw_frame_handle(model, vm, nargs)?;
+            let (color, _) = crate::script::object::raw_colour_args(vm, nargs);
+            crate::script::backdrop::set_color(model, h, true, color);
+            Ok(0)
         })?,
     )?;
     m.set(
         "GetBackdropColor",
-        lua.create_function(|lua, this: Table| {
-            let h = frame_handle_of(lua, &this)?;
-            let model = lua.app_data_ref::<Model>().expect("model");
+        lua.create_app_function::<Model, _>("GetBackdropColor", |model, vm, nargs| {
+            let h = raw_frame_handle(model, vm, nargs)?;
             // No backdrop pushes nothing (`0x777c68`/`0x778008`: `+0x1ac` null returns 0).
             // With one, each byte times the float at `0x81c6b4` (`0x777c98`).
-            Ok(match model.backdrops.get(&h).map(|i| &i.spec) {
-                Some(bd) => crate::script::object::colour_values(bd.bg_color),
-                None => mlua::MultiValue::new(),
-            })
+            let Some(bd) = model.backdrops.get(&h).map(|i| &i.spec) else {
+                return Ok(0);
+            };
+            let (r, g, b, a) = bd.bg_color.channels();
+            vm.push(mlua::benilla_lua::Value::Num(r));
+            vm.push(mlua::benilla_lua::Value::Num(g));
+            vm.push(mlua::benilla_lua::Value::Num(b));
+            vm.push(mlua::benilla_lua::Value::Num(a));
+            Ok(4)
         })?,
     )?;
     m.set(
         "GetBackdropBorderColor",
-        lua.create_function(|lua, this: Table| {
-            let h = frame_handle_of(lua, &this)?;
-            let model = lua.app_data_ref::<Model>().expect("model");
+        lua.create_app_function::<Model, _>("GetBackdropBorderColor", |model, vm, nargs| {
+            let h = raw_frame_handle(model, vm, nargs)?;
             // No backdrop pushes nothing (`0x777c68`/`0x778008`: `+0x1ac` null returns 0).
-            Ok(match model.backdrops.get(&h).map(|i| &i.spec) {
-                Some(bd) => crate::script::object::colour_values(bd.border_color),
-                None => mlua::MultiValue::new(),
-            })
+            let Some(bd) = model.backdrops.get(&h).map(|i| &i.spec) else {
+                return Ok(0);
+            };
+            let (r, g, b, a) = bd.border_color.channels();
+            vm.push(mlua::benilla_lua::Value::Num(r));
+            vm.push(mlua::benilla_lua::Value::Num(g));
+            vm.push(mlua::benilla_lua::Value::Num(b));
+            vm.push(mlua::benilla_lua::Value::Num(a));
+            Ok(4)
         })?,
     )?;
     // Mouse interaction: `EnableMouse` gates hit-testing.
@@ -860,15 +866,4 @@ fn set_shown(lua: &Lua, this: &Table, shown: bool) -> mlua::Result<()> {
     let h = frame_handle_of(lua, this)?;
     visibility::set_shown(lua, h, shown);
     Ok(())
-}
-
-/// A backdrop colour setter's four channels (`SetBackdropColor` `0x777d30`,
-/// `SetBackdropBorderColor` `0x7780d0`): r, g and b through a bare `lua_tonumber` (nil is 0),
-/// alpha gated by `lua_isnumber` over a staged 1.0 (`0x778220`, `0x778227`), packed as every
-/// colour setter packs ([`crate::color::Rgba8::pack`]). A missing argument and an explicit nil
-/// read alike.
-fn backdrop_color(lua: &Lua, args: mlua::MultiValue) -> crate::color::Rgba8 {
-    let a: Vec<Value> = args.into_iter().collect();
-    let arg = |i: usize| a.get(i).cloned().unwrap_or(Value::Nil);
-    crate::script::object::colour_args(lua, &arg(0), &arg(1), &arg(2), &arg(3))
 }

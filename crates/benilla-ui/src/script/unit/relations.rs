@@ -164,7 +164,7 @@ impl super::super::UiScript {
 /// unknown token raises `Unknown unit name` (`0x515c14`).
 fn guid_of(lua: &Lua, model: &Model, token: &str) -> mlua::Result<u64> {
     check_unit_token(&Some(token.to_string()))?;
-    Ok(super::view(lua, model, token).map_or(0, |u| u.guid))
+    Ok(super::unit_guid_of(lua, model, token))
 }
 
 /// The guid when `rel` holds it as a unit: `None` is the null object a verb answers nil for.
@@ -210,15 +210,26 @@ fn ask_pair<T>(
     lua: &Lua,
     a: &str,
     b: &str,
-    ask: impl FnOnce(&dyn UnitRelations, u64, u64) -> Option<T>,
+    live_query: impl FnOnce(u64, u64) -> RelationQuery,
+    extract: impl FnOnce(RelationAnswer) -> Option<T>,
+    fallback: impl FnOnce(&dyn UnitRelations, u64, u64) -> Option<T>,
 ) -> mlua::Result<Option<T>> {
     let model = lua.app_data_ref::<Model>().expect("model app_data");
     let (ga, gb) = (guid_of(lua, &model, a)?, guid_of(lua, &model, b)?);
-    Ok(with_relations(lua, &model, |rel| {
-        let (ga, gb) = (held(rel, ga)?, held(rel, gb)?);
-        ask(rel, ga, gb)
-    })
-    .flatten())
+    if ga == 0 || gb == 0 {
+        return Ok(None);
+    }
+    // Single `live::ask` directly: `UnitFeedLive` already checks both units are held.
+    if let Some(ans) = super::super::live::ask(lua, &live_query(ga, gb)) {
+        return Ok(extract(ans));
+    }
+    Ok(model
+        .unit_relations
+        .as_deref()
+        .and_then(|rel| {
+            let (ga, gb) = (held(rel, ga)?, held(rel, gb)?);
+            fallback(rel, ga, gb)
+        }))
 }
 
 /// `UnitIsFriend` and `UnitCanCooperate`'s shape (`0x516961`-`0x516a1d`, `0x516aa1`-`0x516b5c`):
@@ -229,16 +240,28 @@ fn predicate_or_group(
     lua: &Lua,
     a: &str,
     b: &str,
-    predicate: impl FnOnce(&dyn UnitRelations, u64, u64) -> Option<bool>,
+    live_query: impl FnOnce(u64, u64) -> RelationQuery,
+    extract: impl FnOnce(RelationAnswer) -> Option<bool>,
+    fallback: impl FnOnce(&dyn UnitRelations, u64, u64) -> Option<bool>,
 ) -> mlua::Result<bool> {
     let model = lua.app_data_ref::<Model>().expect("model app_data");
     let (ga, gb) = (guid_of(lua, &model, a)?, guid_of(lua, &model, b)?);
-    let hit = with_relations(lua, &model, |rel| {
-        let (ga, gb) = (held(rel, ga)?, held(rel, gb)?);
-        predicate(rel, ga, gb)
-    })
-    .flatten()
-    .unwrap_or(false);
+    let hit = if ga != 0 && gb != 0 {
+        if let Some(ans) = super::super::live::ask(lua, &live_query(ga, gb)) {
+            extract(ans).unwrap_or(false)
+        } else {
+            model
+                .unit_relations
+                .as_deref()
+                .and_then(|rel| {
+                    let (ga, gb) = (held(rel, ga)?, held(rel, gb)?);
+                    fallback(rel, ga, gb)
+                })
+                .unwrap_or(false)
+        }
+    } else {
+        false
+    };
     let player = |t: &str| t.eq_ignore_ascii_case("player");
     let guids = &model.unit_guids;
     Ok(hit
@@ -253,10 +276,19 @@ fn predicate_or_group(
 pub(super) fn unit_is_pvp(lua: &Lua, token: &str) -> mlua::Result<Value> {
     let model = lua.app_data_ref::<Model>().expect("model app_data");
     let guid = guid_of(lua, &model, token)?;
-    let held = with_relations(lua, &model, |rel| {
-        held(rel, guid).map(|guid| rel.is_pvp(guid).unwrap_or(false))
-    })
-    .flatten();
+    let held = if guid != 0 {
+        if let Some(RelationAnswer::Flag(pvp)) =
+            super::super::live::ask(lua, &RelationQuery::IsPvp(guid))
+        {
+            pvp
+        } else {
+            model.unit_relations.as_deref().and_then(|rel| {
+                held(rel, guid).map(|guid| rel.is_pvp(guid).unwrap_or(false))
+            })
+        }
+    } else {
+        None
+    };
     let answer = match held {
         Some(pvp) => pvp,
         None => super::view(lua, &model, token).is_some_and(|u| u.pvp),
@@ -273,7 +305,17 @@ fn verb(lua: &Lua, name: &str) -> mlua::Result<mlua::Function> {
         "UnitReaction" => lua.create_function(|lua, (a, b): (Value, Value)| {
             let usage = r#"Usage: UnitReaction("unit", "otherUnit")"#;
             let (a, b) = two_tokens(lua, a, b, usage)?;
-            let r = ask_pair(lua, &a, &b, |rel, a, b| rel.reaction(a, b))?;
+            let r = ask_pair(
+                lua,
+                &a,
+                &b,
+                RelationQuery::Reaction,
+                |ans| match ans {
+                    RelationAnswer::Reaction(r) => r,
+                    _ => None,
+                },
+                |rel, a, b| rel.reaction(a, b),
+            )?;
             Ok(r.map_or(Value::Nil, |r| Value::Integer(i64::from(r) + 1)))
         }),
         // UnitIsEnemy(unit, other) (`0x516890`): `0x6061e0(unit, other)` hated or hostile, 1 or
@@ -281,7 +323,17 @@ fn verb(lua: &Lua, name: &str) -> mlua::Result<mlua::Function> {
         "UnitIsEnemy" => lua.create_function(|lua, (a, b): (Value, Value)| {
             let usage = r#"Usage: UnitIsEnemy("unit", "otherUnit")"#;
             let (a, b) = two_tokens(lua, a, b, usage)?;
-            let r = ask_pair(lua, &a, &b, |rel, a, b| rel.reaction(a, b))?;
+            let r = ask_pair(
+                lua,
+                &a,
+                &b,
+                RelationQuery::Reaction,
+                |ans| match ans {
+                    RelationAnswer::Reaction(r) => r,
+                    _ => None,
+                },
+                |rel, a, b| rel.reaction(a, b),
+            )?;
             Ok(flag(r.is_some_and(|r| r <= 1)))
         }),
         // UnitIsFriend(unit, other) (`0x516930`): `0x6061e0(unit, other)` friendly or better
@@ -289,8 +341,17 @@ fn verb(lua: &Lua, name: &str) -> mlua::Result<mlua::Function> {
         "UnitIsFriend" => lua.create_function(|lua, (a, b): (Value, Value)| {
             let usage = r#"Usage: UnitIsFriend("unit", "otherUnit")"#;
             let (a, b) = two_tokens(lua, a, b, usage)?;
-            let hit =
-                predicate_or_group(lua, &a, &b, |rel, a, b| rel.reaction(a, b).map(|r| r >= 4))?;
+            let hit = predicate_or_group(
+                lua,
+                &a,
+                &b,
+                RelationQuery::Reaction,
+                |ans| match ans {
+                    RelationAnswer::Reaction(r) => r.map(|r| r >= 4),
+                    _ => None,
+                },
+                |rel, a, b| rel.reaction(a, b).map(|r| r >= 4),
+            )?;
             Ok(flag(hit))
         }),
         // UnitCanCooperate(unit, other) (`0x516a70`): `CanCooperate 0x606ba0(unit, other)`
@@ -298,21 +359,51 @@ fn verb(lua: &Lua, name: &str) -> mlua::Result<mlua::Function> {
         "UnitCanCooperate" => lua.create_function(|lua, (a, b): (Value, Value)| {
             let usage = r#"Usage: UnitCanCooperate("unit", "otherUnit")"#;
             let (a, b) = two_tokens(lua, a, b, usage)?;
-            let hit = predicate_or_group(lua, &a, &b, |rel, a, b| rel.can_cooperate(a, b))?;
+            let hit = predicate_or_group(
+                lua,
+                &a,
+                &b,
+                RelationQuery::CanCooperate,
+                |ans| match ans {
+                    RelationAnswer::Flag(v) => v,
+                    _ => None,
+                },
+                |rel, a, b| rel.can_cooperate(a, b),
+            )?;
             Ok(flag(hit))
         }),
         // UnitCanAssist(unit, other) (`0x516bb0`): `CanAssist 0x6066f0(unit, other)` (`0x516c05`).
         "UnitCanAssist" => lua.create_function(|lua, (a, b): (Value, Value)| {
             let usage = r#"Usage: UnitCanAssist("unit", "otherUnit")"#;
             let (a, b) = two_tokens(lua, a, b, usage)?;
-            let hit = ask_pair(lua, &a, &b, |rel, a, b| rel.can_assist(a, b))?;
+            let hit = ask_pair(
+                lua,
+                &a,
+                &b,
+                RelationQuery::CanAssist,
+                |ans| match ans {
+                    RelationAnswer::Flag(v) => v,
+                    _ => None,
+                },
+                |rel, a, b| rel.can_assist(a, b),
+            )?;
             Ok(flag(hit == Some(true)))
         }),
         // UnitCanAttack(unit, other) (`0x516c50`): `CanAttack 0x606980(unit, other)` (`0x516ca5`).
         "UnitCanAttack" => lua.create_function(|lua, (a, b): (Value, Value)| {
             let usage = r#"Usage: UnitCanAttack("unit", "otherUnit")"#;
             let (a, b) = two_tokens(lua, a, b, usage)?;
-            let hit = ask_pair(lua, &a, &b, |rel, a, b| rel.can_attack(a, b))?;
+            let hit = ask_pair(
+                lua,
+                &a,
+                &b,
+                RelationQuery::CanAttack,
+                |ans| match ans {
+                    RelationAnswer::Flag(v) => v,
+                    _ => None,
+                },
+                |rel, a, b| rel.can_attack(a, b),
+            )?;
             Ok(flag(hit == Some(true)))
         }),
         _ => unreachable!("{name} is no relation verb"),

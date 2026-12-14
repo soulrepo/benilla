@@ -48,6 +48,25 @@ pub(super) fn raw_region_handle(
         .ok_or_else(|| mlua::Error::runtime(super::object::ERR_WRONG_TYPE))
 }
 
+/// Zero-rooting receiver check for `REG_TEXTURE_METHODS` built with `create_app_function*`.
+#[inline]
+pub(super) fn raw_texture_handle(
+    model: &Model,
+    vm: &mlua::benilla_lua::Vm,
+    nargs: usize,
+) -> mlua::Result<RegionHandle> {
+    let rh = raw_region_handle(model, vm, nargs)?;
+    if model
+        .arena
+        .region(rh)
+        .is_some_and(|r| r.kind == RegionKind::Texture)
+    {
+        Ok(rh)
+    } else {
+        Err(mlua::Error::runtime(super::object::ERR_WRONG_TYPE))
+    }
+}
+
 /// The Texture object a widget's texture setter was handed, as the setters resolve it: a table
 /// that is no widget raises `Couldn't find 'this' in texture`, a widget that is no Texture
 /// `Wrong object type, expected texture` (`0x781a8c`..`0x781ab1`, the same pair in every setter).

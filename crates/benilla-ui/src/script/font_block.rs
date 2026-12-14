@@ -431,6 +431,13 @@ pub(super) fn install(
                 let c = super::object::colour_args(lua, &r, &g, &b, &a);
                 let rh = resolve(lua, &this)?;
                 let mut model = lua.app_data_mut::<Model>().expect("model");
+                if model.region_data.get(&rh).is_some_and(|d| {
+                    d.gradient.is_none()
+                        && d.vertex_color == Some(c)
+                        && !d.font_mask.has(super::FontMask::COLOR)
+                }) {
+                    return Ok(());
+                }
                 let d = model.region_data.entry(rh).or_default();
                 d.set_vertex_color(Some(c));
                 // Clears the colour inherit bit (`0x79dbd0`): it survives a font-object repaint.
@@ -471,6 +478,12 @@ pub(super) fn install(
                 let color = super::object::colour_args(lua, &r, &g, &b, &a);
                 let rh = resolve(lua, &this)?;
                 let mut model = lua.app_data_mut::<Model>().expect("model");
+                if model.region_data.get(&rh).is_some_and(|d| {
+                    d.font_shadow.is_some_and(|s| s.color == color)
+                        && !d.font_mask.has(super::FontMask::SHADOW)
+                }) {
+                    return Ok(());
+                }
                 let d = model.region_data.entry(rh).or_default();
                 let offset = d
                     .font_shadow

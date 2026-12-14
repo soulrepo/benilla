@@ -126,6 +126,7 @@ impl UiScript {
             let mut links = 0u64;
             let dt_ms = crate::widget::pane_clock_step_ms(elapsed);
             let mut last_place: Option<Place> = None;
+            let holding = super::host::holding(&self.lua);
             loop {
                 // Batch consecutive non-Lua / pure-state kind updates (and drain link/join deltas
                 // from the previous Lua turn) under a single `model_mut()` borrow, only releasing
@@ -320,7 +321,8 @@ impl UiScript {
                 };
                 last_place = Some(place);
                 if let Some(id) = on_update {
-                    if let Err(e) = event::fire_update_handler(&self.lua, id, elapsed) {
+                    if let Err(e) = event::fire_update_handler_with(&self.lua, id, elapsed, holding)
+                    {
                         self.push_error(e);
                     }
                 }

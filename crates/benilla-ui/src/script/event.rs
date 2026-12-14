@@ -30,9 +30,15 @@ pub(super) fn fire_event_handler(lua: &Lua, id: u32, args: &[ScriptValue]) -> ml
     fire(lua, id, "OnEvent", extra)
 }
 
-/// Fire a frame's `OnUpdate` with `arg1 = elapsed`.
-pub(super) fn fire_update_handler(lua: &Lua, id: u32, elapsed: f32) -> mlua::Result<()> {
-    if !super::host::holding(lua) && !super::handler_prof::armed() {
+/// Fire a frame's `OnUpdate` with `arg1 = elapsed`, using a pre-read `holding` flag so
+/// [`super::update_walk`] avoids bumping the `HostSlot` `Rc` on every frame in the walk.
+pub(super) fn fire_update_handler_with(
+    lua: &Lua,
+    id: u32,
+    elapsed: f32,
+    holding: bool,
+) -> mlua::Result<()> {
+    if !holding && !super::handler_prof::armed() {
         let outcome = super::origin::within(super::origin::Origin::Script, || {
             super::stdlib::with_capture(|| {
                 lua.call_frame_update(

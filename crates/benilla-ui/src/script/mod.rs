@@ -519,6 +519,7 @@ pub use unit::{
     ObjectNameQuery, PlayerNameQuery, PlayerRecord, RelationAnswer, RelationQuery,
     SelectionGlobals, SelectionQuery, SelectionRequest, UnitBase, UnitGuids, UnitHeld,
     UnitHeldQuery, UnitIdentityRead, UnitObject, UnitObjectRead, UnitPresence, UnitPresenceQuery,
+    UnitRaidTargetQuery,
     UnitRecord, UnitRecordQuery,
     UnitRelations, UnitState, UnitStateAnswer, UnitStateQuery, UnitTokenGlobals, UnitTokenObjects,
     UnitTokenParse,

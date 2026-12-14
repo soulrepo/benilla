@@ -4,7 +4,7 @@
 use mlua::{Lua, MultiValue, Table, Value};
 
 use crate::script::binding_abi::usage;
-use crate::script::object::{draw_layer_from_str, draw_layer_name, tonumber_f32};
+use crate::script::object::{draw_layer_from_str, draw_layer_name};
 use crate::script::texel::TexSet;
 use crate::script::{BlendMode, Model, TexCoords};
 
@@ -97,7 +97,7 @@ pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
     m.set(
         "GetVertexColor",
         lua.create_app_function::<Model, _>("GetVertexColor", |model, vm, nargs| {
-            let rh = super::raw_region_handle(model, vm, nargs)?;
+            let rh = super::raw_texture_handle(model, vm, nargs)?;
             let c = model
                 .region_data
                 .get(&rh)
@@ -399,21 +399,30 @@ pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
         // Each coordinate is a bare `lua_tonumber` (`0x79beb0`), so nil or a table is 0; only the
         // count is gated, `lua_gettop` less the receiver (`0x79bf58`), so a trailing nil counts.
         // Any count but 4 or 8, none included, raises the usage (`0x79bf6c`, `0x87c538`).
-        lua.create_function(|lua, (this, args): (Table, mlua::Variadic<Value>)| {
-            let rest: Vec<f32> = args.iter().map(|v| tonumber_f32(lua, v)).collect();
-            let rh = region_handle_of(lua, &this)?;
+        lua.create_app_function_mut::<Model, _>("SetTexCoord", |model, vm, nargs| {
+            let rh = super::raw_texture_handle(model, vm, nargs)?;
+            let args = vm.args(nargs);
+            let num = |i: usize| args[i].as_num().or_else(|| vm.tonumber(args[i])).unwrap_or(0.0) as f32;
             // The eight come UL, LL, UR, LR; `TexCoords::Corners` stores TL, TR, BR, BL.
-            let coords = match rest.len() {
-                4 => TexCoords::Rect([rest[0], rest[1], rest[2], rest[3]]),
+            let coords = match nargs.saturating_sub(1) {
+                4 => TexCoords::Rect([num(1), num(2), num(3), num(4)]),
                 8 => TexCoords::Corners([
-                    [rest[0], rest[1]], // UL → TL
-                    [rest[4], rest[5]], // UR → TR
-                    [rest[6], rest[7]], // LR → BR
-                    [rest[2], rest[3]], // LL → BL
+                    [num(1), num(2)], // UL → TL
+                    [num(5), num(6)], // UR → TR
+                    [num(7), num(8)], // LR → BR
+                    [num(3), num(4)], // LL → BL
                 ]),
-                _ => return Err(usage(lua, &this, TEX_COORD_USAGE)),
+                _ => {
+                    let who = model
+                        .arena
+                        .region(rh)
+                        .and_then(|r| r.name.as_deref())
+                        .unwrap_or("<unnamed>");
+                    return Err(mlua::Error::runtime(format!(
+                        "Usage: {who}:{TEX_COORD_USAGE}"
+                    )));
+                }
             };
-            let mut model = lua.app_data_mut::<Model>().expect("model");
             if model
                 .region_data
                 .get(&rh)
@@ -421,16 +430,15 @@ pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
             {
                 model.region_data.entry(rh).or_default().tex_coords = Some(coords);
             }
-            Ok(())
+            Ok(0)
         })?,
     )?;
 
     // GetTexCoord: the four corners, the full texture when never set.
     m.set(
         "GetTexCoord",
-        lua.create_function(|lua, this: Table| {
-            let rh = region_handle_of(lua, &this)?;
-            let model = lua.app_data_ref::<Model>().expect("model");
+        lua.create_app_function::<Model, _>("GetTexCoord", |model, vm, nargs| {
+            let rh = super::raw_texture_handle(model, vm, nargs)?;
             // Eight values in the order of `SetTexCoord`'s usage string (`0x87c538`): ULx, ULy,
             // LLx, LLy, URx, URy, LRx, LRy. The four-edge form is setter-only.
             let corners = model
@@ -447,16 +455,11 @@ pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
                         }
                     }
                 });
-            Ok((
-                corners[0][0],
-                corners[0][1],
-                corners[1][0],
-                corners[1][1],
-                corners[2][0],
-                corners[2][1],
-                corners[3][0],
-                corners[3][1],
-            ))
+            for c in corners {
+                vm.push(mlua::benilla_lua::Value::Num(f64::from(c[0])));
+                vm.push(mlua::benilla_lua::Value::Num(f64::from(c[1])));
+            }
+            Ok(8)
         })?,
     )?;
     Ok(())

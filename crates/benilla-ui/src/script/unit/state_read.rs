@@ -92,3 +92,12 @@ impl crate::script::live::LiveQuery for UnitPresenceQuery {
     /// the group state needed to classify an unheld guid.
     type Answer = UnitPresence;
 }
+
+/// Zero-allocation raid target icon query for `GetRaidTargetIndex`: returns `0` when unmarked
+/// or `1..=8` when marked, avoiding a full [`UnitState`] build on every raid-frame poll.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UnitRaidTargetQuery(pub u64);
+
+impl crate::script::live::LiveQuery for UnitRaidTargetQuery {
+    type Answer = u8;
+}

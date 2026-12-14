@@ -1112,6 +1112,95 @@ impl Lua {
         G: Fn(&Lua, MultiValue) -> Result<MultiValue> + 'static,
     {
         let tid = TypeId::of::<T>();
+        if std::mem::size_of::<F>() == 0
+            && !std::mem::needs_drop::<F>()
+            && std::mem::size_of::<G>() == 0
+            && !std::mem::needs_drop::<G>()
+        {
+            fn fast_fallback_zst<T, F, G>(
+                vm: &mut Vm,
+                nargs: usize,
+            ) -> std::result::Result<usize, LuaError>
+            where
+                T: 'static,
+                F: Fn(&mut T, &mut Vm, usize) -> Result<Option<usize>> + 'static,
+                G: Fn(&Lua, MultiValue) -> Result<MultiValue> + 'static,
+            {
+                let tid = TypeId::of::<T>();
+                let inner_ptr = Lua::inner_ptr_of_vm(vm);
+                let fast_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    // SAFETY: `F` is a zero-sized function/closure with no captured state.
+                    let fast: &F = unsafe { &*std::ptr::NonNull::<F>::dangling().as_ptr() };
+                    let opt = {
+                        // SAFETY: `inner_ptr` is disjoint from `*vm` and stays live for the callback.
+                        let inner_state = unsafe { &*inner_ptr };
+                        let cached_ptr = inner_state.fast_app_ptr(tid);
+                        if !cached_ptr.is_null() {
+                            let mut data =
+                                unsafe { &*(cached_ptr as *const RefCell<T>) }.borrow_mut();
+                            fast(&mut data, vm, nargs)?
+                        } else {
+                            let app = inner_state.app.borrow();
+                            let cell = app
+                                .iter()
+                                .find(|(id, _)| *id == tid)
+                                .and_then(|(_, any)| any.downcast_ref::<RefCell<T>>())
+                                .expect("app_data missing for create_fast_fallback");
+                            let mut data = cell.borrow_mut();
+                            fast(&mut data, vm, nargs)?
+                        }
+                    };
+                    if let Some(n) = opt {
+                        if nargs + n >= MAXCSTACK {
+                            return Err(Error::StackError);
+                        }
+                    }
+                    Ok(opt)
+                }));
+                match fast_res {
+                    Ok(Ok(Some(n))) => return Ok(n),
+                    Ok(Ok(None)) => {}
+                    Ok(Err(e)) => {
+                        let lua = Lua::of_vm(vm);
+                        return in_callback(&lua, vm, || Err(raise(&lua, nargs, e)));
+                    }
+                    Err(payload) => {
+                        let lua = Lua::of_vm(vm);
+                        return in_callback(&lua, vm, || Err(raise_panic(lua.vm(), payload)));
+                    }
+                }
+                let lua = Lua::of_vm(vm);
+                in_callback(&lua, vm, || {
+                    // SAFETY: `G` is a zero-sized function/closure with no captured state.
+                    let slow: &G = unsafe { &*std::ptr::NonNull::<G>::dangling().as_ptr() };
+                    let raw: Vec<benilla_lua::Value> = lua.vm().args(nargs).to_vec();
+                    let mut mv = MultiValue::with_capacity(raw.len());
+                    for v in raw {
+                        mv.push_back(lua.wrap(v));
+                    }
+                    let res =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| slow(&lua, mv)));
+                    let out = match res {
+                        Ok(Ok(out)) => out,
+                        Ok(Err(e)) => return Err(raise(&lua, nargs, e)),
+                        Err(payload) => return Err(raise_panic(lua.vm(), payload)),
+                    };
+                    let n = out.len();
+                    if nargs + n >= MAXCSTACK {
+                        return Err(raise(&lua, nargs, Error::StackError));
+                    }
+                    for v in &out {
+                        let raw = lua.unwrap(v);
+                        lua.vm().push(raw);
+                    }
+                    Ok(n)
+                })
+            }
+            std::mem::forget(fast);
+            std::mem::forget(slow);
+            let f = self.vm().new_native(name, fast_fallback_zst::<T, F, G>);
+            return Ok(Function(self.make_ref(f)));
+        }
         let host: HostFn = Rc::new(move |vm: &mut Vm, nargs: usize| {
             let inner_ptr = Lua::inner_ptr_of_vm(vm);
             let fast_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

@@ -176,6 +176,10 @@ const PREGUARDED: &[(&str, &str)] = &[
     (REG_FRAME_METHODS, "GetRegions"),
     (REG_FRAME_METHODS, "GetNumRegions"),
     (REG_FRAME_METHODS, "IsMouseEnabled"),
+    (REG_FRAME_METHODS, "SetBackdropColor"),
+    (REG_FRAME_METHODS, "SetBackdropBorderColor"),
+    (REG_FRAME_METHODS, "GetBackdropColor"),
+    (REG_FRAME_METHODS, "GetBackdropBorderColor"),
     (super::REG_REGION_METHODS, "Show"),
     (super::REG_REGION_METHODS, "Hide"),
     (super::REG_REGION_METHODS, "IsShown"),
@@ -184,6 +188,9 @@ const PREGUARDED: &[(&str, &str)] = &[
     (super::REG_REGION_METHODS, "SetAlpha"),
     (super::REG_REGION_METHODS, "GetVertexColor"),
     (super::REG_REGION_METHODS, "SetVertexColor"),
+    (super::REG_TEXTURE_METHODS, "GetVertexColor"),
+    (super::REG_TEXTURE_METHODS, "SetTexCoord"),
+    (super::REG_TEXTURE_METHODS, "GetTexCoord"),
     (super::REG_FONTSTRING_METHODS, "GetText"),
     (super::REG_FONTSTRING_METHODS, "SetText"),
     (super::slider::REG_SLIDER_METHODS, "GetMinMaxValues"),
@@ -191,6 +198,7 @@ const PREGUARDED: &[(&str, &str)] = &[
     (super::slider::REG_SLIDER_METHODS, "GetValueStep"),
     (super::slider::REG_SLIDER_METHODS, "GetOrientation"),
     (super::slider::REG_SLIDER_METHODS, "GetThumbTexture"),
+    (super::statusbar::REG_STATUSBAR_METHODS, "SetMinMaxValues"),
     (super::statusbar::REG_STATUSBAR_METHODS, "GetMinMaxValues"),
     (super::statusbar::REG_STATUSBAR_METHODS, "GetValue"),
     (super::statusbar::REG_STATUSBAR_METHODS, "SetValue"),
@@ -837,13 +845,6 @@ fn frame_type(s: &str) -> Option<FrameType> {
         _ => return None,
     };
     Some(FrameType { kind, factory })
-}
-
-/// A colour or coordinate argument by the reference's bare `lua_tonumber` (`0x6f3620`): a number,
-/// or a string `luaO_str2d` (`0x6f5900`) reads as one, and 0.0 for anything else, with no type gate
-/// and no raise. [`super::binding_abi::coerced_number`] narrowed to the `f32` the widgets store.
-pub(super) fn tonumber_f32(lua: &Lua, v: &Value) -> f32 {
-    super::binding_abi::coerced_number(lua, Some(v.clone())) as f32
 }
 
 /// Raw-VM counterpart to [`colour_args`]: reads `(r, g, b, a)` from arguments 2..=5 directly

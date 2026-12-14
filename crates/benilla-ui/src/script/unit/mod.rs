@@ -671,6 +671,26 @@ pub(crate) fn presence_of(lua: &Lua, model: &Model, token: &str) -> Option<(u64,
     }
 }
 
+/// Zero-allocation raid target mark lookup for `GetRaidTargetIndex(unit)` (`1..=8`, or `0`).
+pub(crate) fn raid_target_of(lua: &Lua, model: &Model, token: &str) -> u8 {
+    let snapshot = model.snapshot_unit(token);
+    let UnitTokenParse::Unit { base, hops } = parse_unit_token(token) else {
+        return snapshot.map_or(0, |u| u.raid_target);
+    };
+    let Some(live) = resolve::live_parsed(lua, &model.unit_guids, base, hops) else {
+        return snapshot.map_or(0, |u| u.raid_target);
+    };
+    let Some(guid) = live else {
+        return snapshot.filter(|p| p.guid == 0).map_or(0, |p| p.raid_target);
+    };
+    if let Some(idx) = super::live::ask(lua, &UnitRaidTargetQuery(guid)) {
+        return idx;
+    }
+    snapshot
+        .filter(|p| p.guid == guid)
+        .map_or(0, |p| p.raid_target)
+}
+
 /// Predicate over [`presence_of`] answering `1` or `nil`, after checking the unit token.
 pub(super) fn presence_predicate(
     lua: &Lua,
@@ -978,7 +998,8 @@ pub use resolve::{
 pub(crate) use resolve::{token_flags_in, token_guid, with_live_objects, LiveGlobals};
 pub use selection_read::{ObjectNameQuery, SelectionGlobals, SelectionQuery};
 pub use state_read::{
-    UnitHeld, UnitHeldQuery, UnitPresence, UnitPresenceQuery, UnitStateAnswer, UnitStateQuery,
+    UnitHeld, UnitHeldQuery, UnitPresence, UnitPresenceQuery, UnitRaidTargetQuery,
+    UnitStateAnswer, UnitStateQuery,
 };
 
 pub(super) use bindings::install;

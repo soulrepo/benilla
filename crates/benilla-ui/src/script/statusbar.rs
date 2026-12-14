@@ -184,17 +184,63 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
 
     m.set(
         "SetMinMaxValues",
-        lua.create_function(|lua, (this, min, max): (Table, Value, Value)| {
-            // Both `lua_isnumber` (`0x78f542`, `0x78f553`) else
-            // `Usage: %s:SetMinMaxValues(min, max)` (`0x87b160`).
-            with_bar_ref(lua, &this, |_| ())?;
-            let line = "SetMinMaxValues(min, max)";
-            let min = binding_abi::method_number(lua, &this, min, line)? as f32;
-            let max = binding_abi::method_number(lua, &this, max, line)? as f32;
-            // Straight to `0x783270` (`0x78f584`).
-            let changed = with_bar_untracked(lua, &this, |sb| sb.set_min_max(min, max))?;
-            fire_value_changed(lua, &this, changed)
-        })?,
+        lua.create_fast_fallback::<Model, _, _>(
+            "SetMinMaxValues",
+            |model, vm, nargs| {
+                // Both `lua_isnumber` (`0x78f542`, `0x78f553`) else
+                // `Usage: %s:SetMinMaxValues(min, max)` (`0x87b160`).
+                let h = super::object::raw_frame_handle(model, vm, nargs)?;
+                let args = vm.args(nargs);
+                let min = args.get(1).and_then(|&v| vm.tonumber(v));
+                let max = args.get(2).and_then(|&v| vm.tonumber(v));
+                let frame = model
+                    .arena
+                    .frame_mut_untracked(h)
+                    .ok_or_else(|| mlua::Error::runtime("stale frame handle"))?;
+                let KindState::StatusBar(sb) = &mut frame.kind_state else {
+                    return Err(mlua::Error::runtime(crate::script::object::ERR_WRONG_TYPE));
+                };
+                let (Some(min), Some(max)) = (min, max) else {
+                    let who = frame.name.as_deref().unwrap_or("<unnamed>");
+                    return Err(mlua::Error::runtime(format!(
+                        "Usage: {who}:SetMinMaxValues(min, max)"
+                    )));
+                };
+                // Straight to `0x783270` (`0x78f584`).
+                if sb.set_min_max(min as f32, max as f32).is_none() {
+                    return Ok(Some(0));
+                }
+                let id = model.frame_id(h);
+                let sk = vm.str(super::REG_SCRIPTS.as_bytes());
+                let ovc = vm.str(b"OnValueChanged");
+                let has_handler = vm
+                    .heap
+                    .table(vm.registry)
+                    .get_str(sk)
+                    .as_table()
+                    .and_then(|st| vm.heap.table(st).get_int(id as i32).as_table())
+                    .is_some_and(|per| {
+                        matches!(
+                            vm.heap.table(per).get_str(ovc).unpack(),
+                            mlua::benilla_lua::value::V::Func(_)
+                        )
+                    });
+                if !has_handler {
+                    return Ok(Some(0));
+                }
+                // Has `OnValueChanged`: fall back to slow path (`sb.set_min_max` already clamped
+                // and stored the new value, so fire the handler directly in `slow`).
+                Ok(None)
+            },
+            |lua, args| {
+                let Some(Value::Table(this)) = args.front() else {
+                    return Err(mlua::Error::runtime(crate::script::object::ERR_NON_TABLE));
+                };
+                let v = with_bar_ref(lua, this, |sb| sb.value())?;
+                fire_value_changed(lua, this, Some(v))?;
+                Ok(mlua::MultiValue::new())
+            },
+        )?,
     )?;
     m.set(
         "GetMinMaxValues",

@@ -592,12 +592,13 @@ pub(in crate::script) fn install(lua: &Lua) -> mlua::Result<()> {
         "GetRaidTargetIndex",
         lua.create_function(|lua, token: Value| {
             // Gated (`0x4bb4be`, `0x4bb4cd`); the unquoted `unit` is the reference's spelling.
-            let token = Some(crate::script::binding_abi::string_arg(
+            let token = crate::script::binding_abi::string_arg(
                 lua,
                 token,
                 "Usage: GetRaidTargetIndex(unit)",
-            )?);
-            let idx = with_unit(lua, &token, 0u8, |u| u.raid_target)?;
+            )?;
+            let model = lua.app_data_ref::<Model>().expect("model app_data");
+            let idx = super::raid_target_of(lua, &model, &token);
             Ok(if idx > 0 {
                 Value::Integer(i64::from(idx))
             } else {
@@ -933,7 +934,7 @@ pub(in crate::script) fn install(lua: &Lua) -> mlua::Result<()> {
             if class != CLASS_ROGUE && class != CLASS_DRUID {
                 return Ok(0_i64);
             }
-            let target = super::view(lua, &model, "target").map_or(0, |u| u.guid);
+            let target = super::unit_guid_of(lua, &model, "target");
             if banked != target {
                 return Ok(0_i64);
             }

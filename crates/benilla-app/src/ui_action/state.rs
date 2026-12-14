@@ -899,16 +899,24 @@ impl ActionWalk<'_, '_> {
         let me_live = me_entity.and_then(|e| objects.store_of(e));
         let control_lost = own_control.as_ref().is_some_and(|c| c.0);
         // The bags, walked once per pass for every reagent and totem count below.
-        // Its items as of there too, a reagent a later packet destroys still held.
-        let stacks = me
-            .map(|s| stack_counts(&s.0, &views.item_objects(objects)))
-            .unwrap_or_default();
+        // `getter: true` (`ActionStateNow`) never reads `usable`/`not_enough_mana`, so skip the
+        // full bag/equipment scan and target/relation lookup completely on per-getter queries.
+        let stacks = if getter {
+            HashMap::new()
+        } else {
+            me.map(|s| stack_counts(&s.0, &views.item_objects(objects)))
+                .unwrap_or_default()
+        };
         let selection = &targeting.selection;
-        let target = selection
-            .guid
-            .and_then(|g| objects.entity(g))
-            .filter(|&e| Some(e) != me_entity)
-            .and_then(|e| views.get(e).ok());
+        let target = if getter {
+            None
+        } else {
+            selection
+                .guid
+                .and_then(|g| objects.entity(g))
+                .filter(|&e| Some(e) != me_entity)
+                .and_then(|e| views.get(e).ok())
+        };
         let cast_ctx = targeting.context();
         let range_leg = RangeLeg {
             // The context's caster carries the ranged-slot item the scale reads.
@@ -926,12 +934,15 @@ impl ActionWalk<'_, '_> {
             (bar, pet.filter(|_| held))
         });
 
-        let mut fresh: HashMap<u32, ActionState> = HashMap::new();
-        for (&slot, button) in slots
-            .buttons
-            .iter()
-            .filter(|(&slot, _)| only.is_none_or(|o| o == slot))
-        {
+        let mut fresh: HashMap<u32, ActionState> =
+            HashMap::with_capacity(if only.is_some() { 1 } else { slots.buttons.len() });
+        let single = only.and_then(|s| slots.buttons.get(&s).map(|b| (s, b)));
+        let iter_all = if only.is_none() {
+            Some(slots.buttons.iter().map(|(&s, b)| (s, b)))
+        } else {
+            None
+        };
+        for (slot, button) in single.into_iter().chain(iter_all.into_iter().flatten()) {
             let action = u32::from(slot) + 1;
             let mut st = ActionState::default();
             let (kind, id) = match resolve_through_macro(button.kind, button.action, bound) {
@@ -1001,24 +1012,27 @@ impl ActionWalk<'_, '_> {
                     st.profession =
                         profession(button.action, d, skill_lines.as_deref(), race_class);
                     // The usable walk (`0x6e3d60`); only its power gate sets `notEnoughMana`.
-                    if let (Some(store), Some(sp)) = (me, spells.as_deref()) {
-                        let ctx = usable::UsableCtx {
-                            store,
-                            target: selection.guid.zip(target),
-                            rel: relations.get(),
-                            cooldowns,
-                            stacks: &stacks,
-                            spell_mods,
-                            control_lost,
-                            skill_lines: skill_catalog,
-                            sub_classes,
-                        };
-                        let (u, oom) =
-                            usable::spell_usable(button.action, d, sp, &ctx, objects, items);
-                        st.usable = u;
-                        st.not_enough_mana = oom;
-                    } else {
-                        st.usable = true;
+                    // Skipped for `getter: true` (`ActionStateNow`), which never reads `usable`.
+                    if !getter {
+                        if let (Some(store), Some(sp)) = (me, spells.as_deref()) {
+                            let ctx = usable::UsableCtx {
+                                store,
+                                target: selection.guid.zip(target),
+                                rel: relations.get(),
+                                cooldowns,
+                                stacks: &stacks,
+                                spell_mods,
+                                control_lost,
+                                skill_lines: skill_catalog,
+                                sub_classes,
+                            };
+                            let (u, oom) =
+                                usable::spell_usable(button.action, d, sp, &ctx, objects, items);
+                            st.usable = u;
+                            st.not_enough_mana = oom;
+                        } else {
+                            st.usable = true;
+                        }
                     }
                     let range = range_answers(d, spells.as_deref(), &range_leg);
                     (st.has_range, st.in_range) = range;
@@ -1058,29 +1072,31 @@ impl ActionWalk<'_, '_> {
                     // `0x4e5050`'s item arm runs the count, `IsItemOnCooldown` and the on-use spell
                     // through the same `0x6e3d60` walk. With no player the reference answers (0, 0)
                     // (`0x4e5080`), the default state.
-                    if let Some(store) = me {
-                        let ctx = usable::UsableCtx {
-                            store,
-                            target: selection.guid.zip(target),
-                            rel: relations.get(),
-                            cooldowns,
-                            stacks: &stacks,
-                            spell_mods,
-                            control_lost,
-                            skill_lines: skill_catalog,
-                            sub_classes,
-                        };
-                        let (u, oom) = usable::item_usable(
-                            button.action,
-                            use_spell.as_ref(),
-                            count > 0,
-                            &ctx,
-                            spells.as_deref(),
-                            objects,
-                            items,
-                        );
-                        st.usable = u;
-                        st.not_enough_mana = oom;
+                    if !getter {
+                        if let Some(store) = me {
+                            let ctx = usable::UsableCtx {
+                                store,
+                                target: selection.guid.zip(target),
+                                rel: relations.get(),
+                                cooldowns,
+                                stacks: &stacks,
+                                spell_mods,
+                                control_lost,
+                                skill_lines: skill_catalog,
+                                sub_classes,
+                            };
+                            let (u, oom) = usable::item_usable(
+                                button.action,
+                                use_spell.as_ref(),
+                                count > 0,
+                                &ctx,
+                                spells.as_deref(),
+                                objects,
+                                items,
+                            );
+                            st.usable = u;
+                            st.not_enough_mana = oom;
+                        }
                     }
                     if let Some(u) = use_spell {
                         let d = spells.as_ref().and_then(|s| s.catalog.get(u.spell_id));
