@@ -211,16 +211,20 @@ pub(crate) fn dispatch(world: &mut World, events: Vec<SessionEvent>) {
     let handlers = world.remove_resource::<NetHandlers>().unwrap_or_default();
     let ends = world.remove_resource::<PacketEnds>();
     let ends_slice = ends.as_ref().map_or(&[][..], |e| e.0.as_slice());
+    let mut lanes_clean = true;
     if !crate::lanes::flush(world) {
         crate::lanes::span_starts(world);
+        lanes_clean = crate::ui_script::ingame_ui_up_in(world);
     }
     crate::lanes::at_packets(|| {
         let mut packet_at: Option<crate::lanes::Stamp> = None;
         for ev in events {
             let last = ends_its_packet(&ev);
+            let pure_move = last && packet_at.is_none() && is_pure_move(&ev);
             if !ends_slice.is_empty() && packet_at.is_none() {
                 packet_at = Some(crate::lanes::stamp());
             }
+            let mark_before = crate::lanes::mark();
             handlers.run(world, ev);
             if last {
                 if let Some(at) = packet_at.take() {
@@ -228,7 +232,11 @@ pub(crate) fn dispatch(world: &mut World, events: Vec<SessionEvent>) {
                         end(world, at);
                     }
                 }
-                crate::lanes::flush(world);
+                if pure_move && lanes_clean && crate::lanes::mark() == mark_before {
+                    continue;
+                }
+                let flushed = crate::lanes::flush(world);
+                lanes_clean = flushed || crate::ui_script::ingame_ui_up_in(world);
             }
         }
         if let Some(at) = packet_at.take() {
@@ -241,6 +249,18 @@ pub(crate) fn dispatch(world: &mut World, events: Vec<SessionEvent>) {
         world.insert_resource(ends);
     }
     world.insert_resource(handlers);
+}
+
+/// Single-event pure-movement packets that never write cooldown origin logs; when no lane was
+/// stamped during their handler (`lanes::mark()` unchanged) and lanes were already clean, the
+/// 35-lane `lanes::flush` scan is a guaranteed no-op.
+fn is_pure_move(ev: &SessionEvent) -> bool {
+    matches!(
+        ev,
+        SessionEvent::UnitMove { .. }
+            | SessionEvent::MonsterMove { .. }
+            | SessionEvent::MoveTimeSkipped { .. }
+    )
 }
 
 /// Whether `ev` is the last event its packet decodes to (`benilla_protocol::decode`): an update

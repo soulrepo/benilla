@@ -99,9 +99,15 @@ impl AuraNodes {
         self.started = now;
     }
 
-    fn tick(&mut self, now: f32) -> f32 {
+    #[inline]
+    fn eval_at(&self, now: f32) -> f32 {
         let t = (now - self.started) / AURA_ALPHA_FADE_SECS;
-        self.current = fade_alpha(self.from, self.to, t);
+        fade_alpha(self.from, self.to, t)
+    }
+
+    #[cfg(test)]
+    fn tick(&mut self, now: f32) -> f32 {
+        self.current = self.eval_at(now);
         self.current
     }
 
@@ -149,7 +155,7 @@ pub(crate) fn apply_aura_tint(
         (Entity, &benilla_world::rig_palette::RigSkin),
         Added<benilla_world::rig_palette::RigSkin>,
     >,
-    changed_auras: Query<(), Changed<AuraNodes>>,
+    changed_auras: Query<(Entity, &AuraNodes), Changed<AuraNodes>>,
     changed_parents: Query<(), Changed<benilla_world::model_fade::ParentModel>>,
     mut removed_auras: RemovedComponents<AuraNodes>,
     mut removed_parents: RemovedComponents<benilla_world::model_fade::ParentModel>,
@@ -158,14 +164,27 @@ pub(crate) fn apply_aura_tint(
         Option<&benilla_world::model_fade::ParentModel>,
     )>,
     mut tints: ResMut<benilla_world::instance_tint::InstanceTints>,
+    mut last_tints: Local<bevy::ecs::entity::EntityHashMap<Option<[u8; 3]>>>,
     mut probe_logged: Local<bool>,
 ) {
     let probe = tint_probe();
-    let any_removed =
-        removed_auras.read().next().is_some() | removed_parents.read().next().is_some();
+    let mut aura_tint_changed = false;
+    for (e, n) in &changed_auras {
+        let cur = n.head_tint();
+        if last_tints.insert(e, cur) != Some(cur) {
+            aura_tint_changed = true;
+        }
+    }
+    let mut removed_tint = false;
+    for e in removed_auras.read() {
+        if last_tints.remove(&e).flatten().is_some() {
+            removed_tint = true;
+        }
+    }
+    let any_removed = removed_tint || removed_parents.read().next().is_some();
     let full_scan = probe.is_some()
         || any_removed
-        || !changed_auras.is_empty()
+        || aura_tint_changed
         || !changed_parents.is_empty();
     let mut painted = 0usize;
     if full_scan {
@@ -534,6 +553,7 @@ type AuraParts<'w, 's> = Query<
 /// alpha × the batch's animated colour alpha × its appear/despawn ramp, recomputed from state so a
 /// rerun cannot compound. A cutout or opaque batch ignores instance alpha, so a translucent unit's
 /// parts move to their blend material, keyed on the instance alpha alone.
+#[allow(clippy::type_complexity)]
 pub(crate) fn apply_aura_alpha(
     time: Res<Time>,
     mut commands: Commands,
@@ -557,10 +577,20 @@ pub(crate) fn apply_aura_alpha(
     let now = time.elapsed_secs();
     walked_alpha.clear();
     for (root, mut n, declared) in &mut roots {
-        if n.as_ref().is_settled_opaque() && declared.is_some_and(|d| d.0 == 1.0) {
+        let n_ref = n.as_ref();
+        if n_ref.is_settled_opaque() && declared.is_some_and(|d| d.0 == 1.0) {
             continue;
         }
-        let alpha = n.tick(now);
+        let next = n_ref.eval_at(now);
+        // Only deref-mut `AuraNodes` when `current` actually moves, so a settled translucent unit
+        // (stealth, ghost, `CreatureModelAlpha < 255`) does not trip `Changed<AuraNodes>` every
+        // frame.
+        let alpha = if next != n_ref.current {
+            n.current = next;
+            next
+        } else {
+            n_ref.current
+        };
         // Declared to the engine's composed model alpha (`model_fade::ModelFade`) before the
         // settled-opaque early-out, so the ramp's arrival at 1.0 is declared too.
         if declared.is_none_or(|d| d.0 != alpha) {
@@ -568,8 +598,9 @@ pub(crate) fn apply_aura_alpha(
                 .entity(root)
                 .insert(benilla_world::model_fade::ModelFade(alpha));
         }
-        let translucent = n.translucent();
-        if !translucent && !n.authoring {
+        let translucent = alpha < 1.0 - ALPHA_EPS;
+        let was_authoring = n.as_ref().authoring;
+        if !translucent && !was_authoring {
             continue; // settled opaque: not ours, nothing to release
         }
         // The walked set tells the card pass which anchors are this unit's.
@@ -588,7 +619,9 @@ pub(crate) fn apply_aura_alpha(
             walked_alpha.insert(anchor, alpha);
         }
         // A frame written at opaque was the release; the latch drops after it.
-        n.authoring = translucent;
+        if was_authoring != translucent {
+            n.authoring = translucent;
+        }
     }
     if !walked_alpha.is_empty() {
         author_cards(&walked_alpha, &mut cards);

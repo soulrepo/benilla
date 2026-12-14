@@ -81,15 +81,11 @@ pub(crate) struct Scene<'w, 's> {
     index: ResMut<'w, GuidIndex>,
     self_guid: Res<'w, SelfGuid>,
     real: Res<'w, Time<Real>>,
-    /// The movement clock a relayed move is due by at its arrival (`@0x618dd2`).
-    move_tick: Option<Res<'w, super::MoveTick>>,
     transforms: Query<'w, 's, &'static mut Transform>,
     movers: Query<'w, 's, (), With<ActiveMover>>,
     stores: Query<'w, 's, &'static mut ObjectStore>,
     countdowns: Query<'w, 's, &'static mut crate::items::Countdowns>,
     remote: Query<'w, 's, &'static mut RemoteMotion>,
-    /// Whose mover holds a spline, which forces a relayed move's apply (`0x618c43`).
-    paths: Query<'w, 's, (), HoldsSpline>,
     modes: Query<'w, 's, &'static mut UnitMoveModes>,
     xp_awarded: Query<'w, 's, (), With<crate::ui_chat::combat::watch::XpAwarded>>,
     client_controlled: Query<'w, 's, (), With<super::ClientControlled>>,
@@ -114,8 +110,6 @@ pub(crate) struct Scene<'w, 's> {
     /// packet's end; absent in a harness without targets.
     deselect: Option<ResMut<'w, crate::target::OwedSelects>>,
     speed_changes: MessageWriter<'w, SpeedChangeMessage>,
-    self_moves: MessageWriter<'w, super::SelfMoveMessage>,
-    hard_landings: MessageWriter<'w, crate::creature_anim::HardLanding>,
     names: Res<'w, NameCache>,
     items: ResMut<'w, Items>,
     go_templates: ResMut<'w, GameObjectTemplates>,
@@ -612,13 +606,58 @@ fn replay_enchant_times(
 }
 
 /// An observed mover skipped time: only its relay chain moves, as the reference's handler does
+/// Lean parameter bundle for [`on_unit_move`], avoiding fetching the 75-param [`Scene`] on
+/// every high-frequency `MSG_MOVE_*` packet.
+#[derive(SystemParam)]
+struct UnitMoveScene<'w, 's> {
+    commands: Commands<'w, 's>,
+    index: Res<'w, GuidIndex>,
+    self_guid: Res<'w, SelfGuid>,
+    real: Res<'w, Time<Real>>,
+    move_tick: Option<Res<'w, super::MoveTick>>,
+    transforms: Query<'w, 's, &'static mut Transform>,
+    stores: Query<'w, 's, &'static mut ObjectStore>,
+    remote: Query<'w, 's, &'static mut RemoteMotion>,
+    paths: Query<'w, 's, (), HoldsSpline>,
+    modes: Query<'w, 's, &'static UnitMoveModes>,
+    speeds: Query<'w, 's, &'static UnitSpeeds>,
+    hard_landings: MessageWriter<'w, crate::creature_anim::HardLanding>,
+    self_moves: MessageWriter<'w, super::SelfMoveMessage>,
+}
+
+/// Lean parameter bundle for [`on_monster_move`], avoiding fetching the 75-param [`Scene`] on
+/// every NPC/creature spline packet.
+#[derive(SystemParam)]
+struct MonsterMoveScene<'w, 's> {
+    commands: Commands<'w, 's>,
+    index: Res<'w, GuidIndex>,
+    transforms: Query<'w, 's, &'static mut Transform>,
+    movers: Query<'w, 's, (), With<ActiveMover>>,
+    stores: Query<'w, 's, &'static ObjectStore>,
+    remote: Query<'w, 's, &'static mut RemoteMotion>,
+    modes: Query<'w, 's, &'static UnitMoveModes>,
+    riders: Query<'w, 's, &'static mut crate::transport::TransportRider>,
+    speeds: Query<'w, 's, &'static UnitSpeeds>,
+    nets: Query<'w, 's, &'static NetEntity>,
+    player: Option<Res<'w, crate::player::Player>>,
+    mover: Option<ResMut<'w, super::MoverClaim>>,
+    follow: Option<ResMut<'w, crate::player::FollowState>>,
+    approach: Option<ResMut<'w, crate::player::Approach>>,
+    call_autorun: Option<ResMut<'w, crate::player::CallAutorun>>,
+    field_notices: ResMut<'w, crate::field_watch::NoticeLane>,
+}
+
 /// (`0x603b40` → `0x61ab90`, `[CMovement+0xac] += lag`); an unknown guid is dropped, as there.
-fn on_move_time_skipped(In(ev): In<SessionEvent>, mut sc: Scene) {
+fn on_move_time_skipped(
+    In(ev): In<SessionEvent>,
+    index: Res<GuidIndex>,
+    mut remote: Query<&mut RemoteMotion>,
+) {
     if let SessionEvent::MoveTimeSkipped { guid, lag_ms } = ev {
-        let Some(&e) = sc.index.0.get(&guid) else {
+        let Some(&e) = index.0.get(&guid) else {
             return;
         };
-        if let Ok(mut m) = sc.remote.get_mut(e) {
+        if let Ok(mut m) = remote.get_mut(e) {
             m.relay.skip_time(lag_ms);
         }
     }
@@ -626,7 +665,7 @@ fn on_move_time_skipped(In(ev): In<SessionEvent>, mut sc: Scene) {
 
 /// A relayed `MSG_MOVE_*` ([`unit_move`]); `world`, absent in an app with no world, is what a due
 /// arrival's catch-up resolves against.
-fn on_unit_move(In(ev): In<SessionEvent>, mut sc: Scene, world: Option<MoverWorld>) {
+fn on_unit_move(In(ev): In<SessionEvent>, mut sc: UnitMoveScene, world: Option<MoverWorld>) {
     if let SessionEvent::UnitMove {
         guid,
         position,
@@ -674,7 +713,7 @@ fn on_unit_move(In(ev): In<SessionEvent>, mut sc: Scene, world: Option<MoverWorl
     }
 }
 
-fn on_monster_move(In(ev): In<SessionEvent>, mut sc: Scene) {
+fn on_monster_move(In(ev): In<SessionEvent>, mut sc: MonsterMoveScene) {
     if let SessionEvent::MonsterMove {
         guid,
         transport,
@@ -692,7 +731,13 @@ fn on_monster_move(In(ev): In<SessionEvent>, mut sc: Scene) {
         // `0x61aa70`; a stop through `0x618750`), then refuses the path on the root bit, its
         // own (`0x6187c2`) or a granted one's. Nothing of it writes the replay chain (bit 31,
         // `+0xa8`, `+0xac`, the ring), so the relays after the path time on from it.
-        let mut rooted = modes_of(guid, &sc.index, &sc.modes).rooted();
+        let mut rooted = sc
+            .index
+            .0
+            .get(&guid)
+            .and_then(|&e| sc.modes.get(e).ok().copied())
+            .unwrap_or_default()
+            .rooted();
         if let Some(e) = sc.index.0.get(&guid).copied() {
             if let Ok(mut rm) = sc.remote.get_mut(e) {
                 for queued in std::mem::take(&mut rm.pending) {
@@ -1374,8 +1419,8 @@ fn unit_move(
     remote_motion: &mut Query<&mut RemoteMotion>,
     transforms: &mut Query<&mut Transform>,
     stores: &Query<&mut ObjectStore>,
-    speeds: &Query<&mut UnitSpeeds>,
-    modes: &Query<&mut UnitMoveModes>,
+    speeds: &Query<&UnitSpeeds>,
+    modes: &Query<&UnitMoveModes>,
     world: Option<&MoverWorld>,
     landings: &mut MessageWriter<crate::creature_anim::HardLanding>,
     self_moves: &mut MessageWriter<crate::net::SelfMoveMessage>,

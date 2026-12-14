@@ -199,6 +199,9 @@ struct ViewReader(SystemState<Option<CastState<'static, 'static>>>);
 
 /// The live view, `None` in a harness without the cast state.
 fn live_view(world: &mut World) -> Option<CastView> {
+    if let Some(view) = CastState::try_view_from_world(world) {
+        return Some(view);
+    }
     world
         .try_resource_scope::<ViewReader, _>(|world, mut reader| {
             reader.0.get(world).as_ref().map(CastState::view)

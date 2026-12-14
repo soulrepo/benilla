@@ -402,6 +402,38 @@ impl CastState<'_, '_> {
         let fields = &self.stores.get(entity).ok()?.0;
         fields.is_item().then(|| fields.object_entry()).flatten()
     }
+
+    /// Direct read-only [`CastView`] off `&World` without `SystemState::get` or removing a
+    /// resource, returning `None` when the fast path cannot resolve `SelfPlayer` (e.g. a minimal
+    /// test harness without `SelfGuid`/`GuidIndex`) so callers can fall back to `ViewReader`.
+    pub(crate) fn try_view_from_world(world: &World) -> Option<CastView> {
+        let pending = world.get_resource::<PendingCast>()?;
+        let queued_melee = world.get_resource::<QueuedMeleeSpell>()?;
+        let targeting = world.get_resource::<SpellTargeting>()?;
+        let auto_repeat = world.get_resource::<AutoRepeatActive>()?;
+        let index = world.get_resource::<GuidIndex>()?;
+        let self_guid = world.get_resource::<crate::net::SelfGuid>()?.0?;
+        let me = *index.0.get(&self_guid)?;
+        if !world.entity(me).contains::<crate::net::SelfPlayer>() {
+            return None;
+        }
+        let me_store = world.get::<crate::net::ObjectStore>(me);
+        let item = inflight_item(pending, queued_melee, targeting).and_then(|guid| {
+            let e = *index.0.get(&guid)?;
+            let fields = &world.get::<crate::net::ObjectStore>(e)?.0;
+            fields.is_item().then(|| fields.object_entry()).flatten()
+        });
+        Some(CastView {
+            slot: inflight(pending, queued_melee, targeting).map(Inflight::spell_id),
+            targeting: targeting.spell(),
+            auto_repeat: auto_repeat.0,
+            attacking: world
+                .get_resource::<crate::creature_anim::UnitEdits>()
+                .is_some_and(|edits| edits.attacking(me)),
+            form: me_store.map_or(0, |s| s.0.unit_shapeshift_form()),
+            item,
+        })
+    }
 }
 
 /// Slack past the named channel end, so a lost `MSG_CHANNEL_UPDATE(0)` cannot pin the ring on.

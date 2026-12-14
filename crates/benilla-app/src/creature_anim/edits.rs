@@ -195,6 +195,9 @@ type Queued = (UnitEdit, Option<crate::lanes::Stamp>);
 /// pass's order ([`crate::vm_pass::shared_sinks`]) or inside the net drain.
 #[derive(Resource, Default)]
 pub(crate) struct UnitEdits {
+    /// Lock-free hint set whenever `queue` or `world_runs` receives an item so `apply_unit_edits`
+    /// and `flush_unit_edits` skip two mutex locks on empty net events / idle frames.
+    non_empty: std::sync::atomic::AtomicBool,
     queue: Mutex<Vec<Queued>>,
     /// Every unit's [`Precast`] as applied, kept by the component's hooks.
     precasts: Mutex<EntityHashMap<Precast>>,
@@ -217,12 +220,16 @@ impl UnitEdits {
     pub(crate) fn push(&self, edit: UnitEdit) {
         let at = edit.runs_a_tail().then(crate::lanes::stamp);
         self.queue().push((edit, at));
+        self.non_empty
+            .store(true, std::sync::atomic::Ordering::Release);
     }
 
     /// Queue `run` against the world, after the unit edits: a console command that writes engine
     /// state no host lends ([`crate::console::ConsoleHandler`]).
     pub(crate) fn push_world(&self, run: WorldRun) {
         self.runs().push(run);
+        self.non_empty
+            .store(true, std::sync::atomic::Ordering::Release);
     }
 
     fn runs(&self) -> MutexGuard<'_, Vec<WorldRun>> {
@@ -242,9 +249,11 @@ impl UnitEdits {
             .unwrap_or_else(PoisonError::into_inner)
             .get(&entity)
             .copied();
-        for (unit, change) in self.queue().iter().filter_map(|(e, _)| e.precast_change()) {
-            if unit == entity {
-                held = change.after(held).0;
+        if self.non_empty.load(std::sync::atomic::Ordering::Acquire) {
+            for (unit, change) in self.queue().iter().filter_map(|(e, _)| e.precast_change()) {
+                if unit == entity {
+                    held = change.after(held).0;
+                }
             }
         }
         held
@@ -261,11 +270,15 @@ impl UnitEdits {
             .unwrap_or_else(PoisonError::into_inner)
             .get(&entity)
             .copied();
-        for (edit, _) in self.queue().iter() {
-            match *edit {
-                UnitEdit::StartAttack { entity: e, target } if e == entity => held = Some(target),
-                UnitEdit::EndAttack(e) if e == entity => held = None,
-                _ => {}
+        if self.non_empty.load(std::sync::atomic::Ordering::Acquire) {
+            for (edit, _) in self.queue().iter() {
+                match *edit {
+                    UnitEdit::StartAttack { entity: e, target } if e == entity => {
+                        held = Some(target);
+                    }
+                    UnitEdit::EndAttack(e) if e == entity => held = None,
+                    _ => {}
+                }
             }
         }
         held
@@ -317,6 +330,12 @@ pub(crate) fn apply_unit_edits(world: &mut World) {
     let Some(queued) = world.get_resource::<UnitEdits>() else {
         return;
     };
+    if !queued
+        .non_empty
+        .swap(false, std::sync::atomic::Ordering::AcqRel)
+    {
+        return;
+    }
     let edits = {
         let mut q = queued.queue();
         if q.is_empty() {
@@ -344,6 +363,12 @@ pub(crate) fn apply_unit_edits(world: &mut World) {
 /// The pass's end: the queue as one command, so it applies at the sync point ahead of the systems
 /// ordered after the pass, the readers of what it changes.
 pub(crate) fn flush_unit_edits(queued: Res<UnitEdits>, mut commands: Commands) {
+    if !queued
+        .non_empty
+        .swap(false, std::sync::atomic::Ordering::AcqRel)
+    {
+        return;
+    }
     let edits = std::mem::take(&mut *queued.queue());
     let runs = std::mem::take(&mut *queued.runs());
     if !edits.is_empty() || !runs.is_empty() {
