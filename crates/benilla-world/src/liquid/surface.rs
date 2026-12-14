@@ -7,6 +7,8 @@
 use std::collections::HashMap;
 
 use bevy::asset::RenderAssetUsages;
+use bevy::camera::primitives::MeshAabb;
+use bevy::camera::visibility::NoAutoAabb;
 use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::pbr::ExtendedMaterial;
 use bevy::prelude::*;
@@ -158,36 +160,35 @@ pub(crate) fn spawn_liquids<'a>(
         };
         let info = wet_footprint(lq, &Transform::IDENTITY, LiquidSource::AdtChunk);
         let foam = !lq.kind.is_fullbright(); // white surf is a water thing
-        entities.push(
-            commands
-                .spawn((
-                    Mesh3d(meshes.add(liquid_bevy_mesh(lq, None))),
-                    MeshMaterial3d(material),
-                    Transform::IDENTITY,
-                    LiquidSurface,
-                    // Exterior scene: the ADT liquid producer `0x683ab0` is called only from the
-                    // per-window populate `0x682fa0`, like ADT terrain (`0x683bf0`) and doodads
-                    // (`0x683700`), one entity per MCNK layer. The exterior cull is its only
-                    // `Visibility` writer.
-                    crate::exterior_cull::ExteriorScene,
-                    info,
-                    LiquidSoundSource {
-                        nibble: lq.sound_nibble,
-                    },
-                ))
-                .id(),
-        );
+        let mesh = liquid_bevy_mesh(lq, None);
+        let aabb = mesh.compute_aabb();
+        let mut surface = commands.spawn((
+            Mesh3d(meshes.add(mesh)),
+            MeshMaterial3d(material),
+            Transform::IDENTITY,
+            NoAutoAabb,
+            LiquidSurface,
+            // Exterior scene: the ADT liquid producer `0x683ab0` is called only from the
+            // per-window populate `0x682fa0`, like ADT terrain (`0x683bf0`) and doodads
+            // (`0x683700`), one entity per MCNK layer. The exterior cull is its only
+            // `Visibility` writer.
+            crate::exterior_cull::ExteriorScene,
+            info,
+            LiquidSoundSource {
+                nibble: lq.sound_nibble,
+            },
+        ));
+        if let Some(aabb) = aabb {
+            surface.insert(aabb);
+        }
         if foam {
-            commands
-                .entity(*entities.last().expect("just pushed"))
-                .insert(FoamPatch);
+            surface.insert(FoamPatch);
         }
         // The waterline for the camera sweep under `cameraWaterCollision`; nothing else queries it.
         if let Some(collider) = liquid_collider(lq) {
-            commands
-                .entity(*entities.last().expect("just pushed"))
-                .insert((collider, RigidBody::Static, liquid_layers()));
+            surface.insert((collider, RigidBody::Static, liquid_layers()));
         }
+        entities.push(surface.id());
     }
 }
 
@@ -275,37 +276,35 @@ pub(crate) fn spawn_wmo_liquids<'a>(
                 lq.kind, lq.sound_nibble
             );
         }
-        let surface = commands
-            .spawn((
-                Mesh3d(meshes.add(liquid_bevy_mesh(lq, body_color))),
-                MeshMaterial3d(material),
-                transform,
-                LiquidSurface,
-                // Bit 30 is the interior-fog lane (`liquid.wgsl`'s `room_fog`), written each frame
-                // by the `Visibility` authority off the pool's room; spawned clear.
-                bevy::mesh::MeshTag(0),
-                // Every kind, the lava and slime hum too.
-                LiquidSoundSource {
-                    nibble: lq.sound_nibble,
-                },
-            ))
-            .id();
-        // Every kind carries the swim grid, so lava and slime swim; their damage is not modelled.
-        commands.entity(surface).insert(wet_footprint(
-            lq,
-            &transform,
-            LiquidSource::WmoGroup(pool),
+        let mesh = liquid_bevy_mesh(lq, body_color);
+        let aabb = mesh.compute_aabb();
+        let mut surface = commands.spawn((
+            Mesh3d(meshes.add(mesh)),
+            MeshMaterial3d(material),
+            transform,
+            NoAutoAabb,
+            LiquidSurface,
+            // Bit 30 is the interior-fog lane (`liquid.wgsl`'s `room_fog`), written each frame
+            // by the `Visibility` authority off the pool's room; spawned clear.
+            bevy::mesh::MeshTag(0),
+            // Every kind, the lava and slime hum too.
+            LiquidSoundSource {
+                nibble: lq.sound_nibble,
+            },
+            // Every kind carries the swim grid, so lava and slime swim; their damage is not modelled.
+            wet_footprint(lq, &transform, LiquidSource::WmoGroup(pool)),
         ));
+        if let Some(aabb) = aabb {
+            surface.insert(aabb);
+        }
         if !lq.kind.is_fullbright() {
-            commands.entity(surface).insert(FoamPatch);
+            surface.insert(FoamPatch);
         }
         // The camera's waterline, model-local under the entity's placement `transform`.
         if let Some(collider) = liquid_collider(lq) {
-            commands
-                .entity(surface)
-                .insert((collider, RigidBody::Static, liquid_layers()));
+            surface.insert((collider, RigidBody::Static, liquid_layers()));
         }
-        entities.push(surface);
+        entities.push(surface.id());
     }
 }
 

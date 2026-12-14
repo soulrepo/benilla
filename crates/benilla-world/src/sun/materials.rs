@@ -33,6 +33,14 @@ pub struct CelestialExt {
 }
 
 impl MaterialExtension for CelestialExt {
+    fn enable_prepass() -> bool {
+        false
+    }
+
+    fn enable_shadows() -> bool {
+        false
+    }
+
     /// The shared sky vertex stage, the far-depth pin ([`crate::sky_order`]).
     fn vertex_shader() -> ShaderRef {
         SKY_VERTEX_SHADER.into()
@@ -65,6 +73,14 @@ pub type StarMaterial = ExtendedMaterial<StandardMaterial, StarExt>;
 pub struct StarExt {}
 
 impl MaterialExtension for StarExt {
+    fn enable_prepass() -> bool {
+        false
+    }
+
+    fn enable_shadows() -> bool {
+        false
+    }
+
     /// The shared sky vertex stage, the far-depth pin ([`crate::sky_order`]).
     fn vertex_shader() -> ShaderRef {
         SKY_VERTEX_SHADER.into()

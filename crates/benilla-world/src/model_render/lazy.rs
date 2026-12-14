@@ -193,13 +193,22 @@ pub(super) fn realize_bound(
                 p.purge(*id);
             }
         }
-        // Check `is_empty()` before dereferencing `ResMut<Assets<WowModelMaterial>>` so steady
-        // frames with no parked materials neither dirty the store nor scan bound entities.
+        // Avoid dereferencing `ResMut<Assets<WowModelMaterial>>` mutably unless a visible binding
+        // actually hits a parked entry, so steady frames with thousands of off-screen parked
+        // materials never spuriously mark `Assets<WowModelMaterial>` changed.
         if !p.is_empty() {
-            p.realize_visible(
-                &mut materials,
-                bound.iter().map(|(m, v)| (m.0.id(), v.map(|v| v.get()))),
-            );
+            for (m, v) in &bound {
+                if v.is_some_and(|v| !v.get()) {
+                    continue;
+                }
+                let id = m.0.id();
+                if !p.0.contains_key(&id) || materials.contains(id) {
+                    continue;
+                }
+                if let Some(asset) = p.0.remove(&id) {
+                    let _ = materials.insert(id, asset);
+                }
+            }
         }
     });
 }

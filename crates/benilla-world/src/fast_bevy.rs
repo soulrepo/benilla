@@ -18,6 +18,10 @@
 //!    `ViewVisibility == false` entities from `MeshesToReextractNextFrame` before extraction so
 //!    behind-camera deferred materials do not spin every frame (when they enter the frustum,
 //!    `Changed<ViewVisibility>` re-extracts them and `lazy::realize_bound` materializes them).
+//! 6. **Unused indirect-draw parameter upload** (`install_fast_render_schedules`): when
+//!    `WOW_INDIRECT` is unset (every camera carries `NoIndirectDrawing`), removes Bevy's
+//!    `write_indirect_parameters_buffers` and `clear_indirect_parameters_buffers` from `Render`
+//!    so Bevy does not spawn dozens of empty `ComputeTaskPool` tasks every frame.
 //!
 //! `WOW_STOCK_BEVY_CORE=1` opts out and leaves Bevy's stock systems intact.
 
@@ -29,7 +33,7 @@ use bevy::camera::visibility::{
 use bevy::ecs::batching::BatchingStrategy;
 use bevy::ecs::schedule::{ScheduleCleanupPolicy, ScheduleLabel};
 use bevy::prelude::*;
-use bevy::render::{Extract, ExtractSchedule, Render, RenderApp, RenderSystems};
+use bevy::render::{Extract, ExtractSchedule, Render, RenderApp, RenderStartup, RenderSystems};
 use bevy::transform::TransformSystems;
 use bevy::utils::{Parallel, TypeIdMap};
 
@@ -72,6 +76,9 @@ impl Plugin for FastBevyPlugin {
                         .in_set(RenderSystems::PrepareResources)
                         .after(bevy::pbr::prepare_clusters),
                 );
+            if std::env::var_os("WOW_INDIRECT").is_none() {
+                render_app.add_systems(RenderStartup, install_fast_render_schedules);
+            }
         }
     }
 
@@ -87,6 +94,24 @@ impl Plugin for FastBevyPlugin {
         };
         app.world_mut().insert_resource(targets);
     }
+}
+
+/// Removes indirect-draw parameter upload/clear systems from `Render` when `WOW_INDIRECT` is
+/// unset (`NoIndirectDrawing` is required on every `Camera`), avoiding 56+ empty
+/// `ComputeTaskPool::scope` tasks per frame.
+fn install_fast_render_schedules(world: &mut World) {
+    let _ = world.try_schedule_scope(Render, |world, schedule| {
+        let _ = schedule.remove_systems_in_set(
+            bevy::render::batching::gpu_preprocessing::write_indirect_parameters_buffers,
+            world,
+            ScheduleCleanupPolicy::RemoveSystemsOnly,
+        );
+        let _ = schedule.remove_systems_in_set(
+            bevy::render::batching::gpu_preprocessing::clear_indirect_parameters_buffers,
+            world,
+            ScheduleCleanupPolicy::RemoveSystemsOnly,
+        );
+    });
 }
 
 fn install_fast_bevy_schedules(world: &mut World) {

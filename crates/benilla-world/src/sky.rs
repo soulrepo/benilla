@@ -58,6 +58,14 @@ pub struct SkyExt {
 }
 
 impl MaterialExtension for SkyExt {
+    fn enable_prepass() -> bool {
+        false
+    }
+
+    fn enable_shadows() -> bool {
+        false
+    }
+
     /// The shared sky vertex stage, which pins depth to the far plane ([`crate::sky_order`]).
     fn vertex_shader() -> ShaderRef {
         crate::sky_order::SKY_VERTEX_SHADER.into()

@@ -66,6 +66,14 @@ pub fn tuned_default_plugins(primary_window: Window) -> PluginGroupBuilder {
         //
         // M2/WMO/ADT load through our own `mpq://` loaders; there is no glTF.
         .disable::<bevy::gltf::GltfPlugin>()
+        // No prepass or deferred PBR lighting: Benilla uses forward gamma-space WoW lighting via
+        // `SharedLightBuffer` and none of its cameras carry `DepthPrepass`/`NormalPrepass`/
+        // `DeferredPrepass`.
+        .set(bevy::pbr::PbrPlugin {
+            prepass_enabled: false,
+            add_default_deferred_lighting_plugin: false,
+            ..default()
+        })
         // No bevy AA: no Fxaa/TAA/SMAA/CAS component anywhere (MSAA is core render, unaffected).
         .disable::<bevy::anti_alias::AntiAliasPlugin>()
         // No gamepad input; 1.12's bindings are keyboard/mouse.

@@ -8,6 +8,7 @@ use std::time::Instant;
 
 use benilla_assets::{chunks_to_mesh, AdtTile};
 use bevy::camera::primitives::MeshAabb;
+use bevy::camera::visibility::NoAutoAabb;
 use bevy::prelude::*;
 
 use super::TerrainStreamer;
@@ -106,6 +107,7 @@ pub(super) fn furnish_tile_cells(
                     Mesh3d(handle),
                     MeshMaterial3d(material.clone()),
                     Transform::IDENTITY, // cell meshes are in absolute world coords
+                    NoAutoAabb,
                     // Exterior scene: from inside a WMO a cell draws only through a portal window
                     // (`0x683bf0`, fed only by the per-window walk `0x682fa0`).
                     crate::exterior_cull::ExteriorScene,

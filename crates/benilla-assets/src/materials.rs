@@ -140,6 +140,14 @@ pub struct WowModelExt {
 }
 
 impl MaterialExtension for WowModelExt {
+    fn enable_prepass() -> bool {
+        false
+    }
+
+    fn enable_shadows() -> bool {
+        false
+    }
+
     /// Bevy's mesh vertex plus the point-light term, per vertex like the reference's FFP.
     fn vertex_shader() -> ShaderRef {
         "embedded://benilla_assets/shaders/wow_model.wgsl".into()
@@ -342,6 +350,14 @@ pub struct WdlExt {
 }
 
 impl MaterialExtension for WdlExt {
+    fn enable_prepass() -> bool {
+        false
+    }
+
+    fn enable_shadows() -> bool {
+        false
+    }
+
     fn vertex_shader() -> ShaderRef {
         "embedded://benilla_assets/shaders/wdl.wgsl".into()
     }
@@ -384,6 +400,14 @@ pub struct LiquidExt {
 }
 
 impl MaterialExtension for LiquidExt {
+    fn enable_prepass() -> bool {
+        false
+    }
+
+    fn enable_shadows() -> bool {
+        false
+    }
+
     fn vertex_shader() -> ShaderRef {
         "embedded://benilla_assets/shaders/liquid.wgsl".into()
     }
@@ -434,6 +458,14 @@ pub struct TerrainExtension {
 }
 
 impl MaterialExtension for TerrainExtension {
+    fn enable_prepass() -> bool {
+        false
+    }
+
+    fn enable_shadows() -> bool {
+        false
+    }
+
     // The sun specular is per vertex (the reference's light flush `0x59c820`).
     fn vertex_shader() -> ShaderRef {
         "embedded://benilla_assets/shaders/terrain.wgsl".into()

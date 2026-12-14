@@ -5,6 +5,8 @@
 use std::collections::HashMap;
 
 use bevy::asset::RenderAssetUsages;
+use bevy::camera::primitives::MeshAabb;
+use bevy::camera::visibility::NoAutoAabb;
 use bevy::image::Image;
 use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::prelude::*;
@@ -351,7 +353,7 @@ fn build_chunk_clutter(
             }
             let mut mesh = Mesh::new(
                 PrimitiveTopology::TriangleList,
-                RenderAssetUsages::default(),
+                RenderAssetUsages::RENDER_WORLD,
             );
             mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
             mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uvs);
@@ -359,6 +361,7 @@ fn build_chunk_clutter(
             // The MCSH tint, under the `VERTEX_COLORS` def the shader's clutter path reads.
             mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, colors);
             mesh.insert_indices(Indices::U32(indices));
+            let aabb = mesh.compute_aabb();
             let mesh = meshes.add(mesh);
             // The detail-doodad pass owns the render state, never the batch: the reference sets one
             // for every tuft (`0x6b2b80`: alpha blend, ALPHAREF `detailDoodadAlpha`, cull off,
@@ -375,16 +378,17 @@ fn build_chunk_clutter(
                 images,
                 materials,
             );
-            out.push(
-                commands
-                    .spawn((
-                        Mesh3d(mesh),
-                        MeshMaterial3d(material),
-                        Transform::IDENTITY,
-                        crate::model_render::NeverWaterBlend,
-                    ))
-                    .id(),
-            );
+            let mut entity = commands.spawn((
+                Mesh3d(mesh),
+                MeshMaterial3d(material),
+                Transform::IDENTITY,
+                NoAutoAabb,
+                crate::model_render::NeverWaterBlend,
+            ));
+            if let Some(aabb) = aabb {
+                entity.insert(aabb);
+            }
+            out.push(entity.id());
         }
     }
     if !out.is_empty() {

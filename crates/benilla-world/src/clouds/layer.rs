@@ -37,6 +37,14 @@ pub struct CloudExt {
 }
 
 impl MaterialExtension for CloudExt {
+    fn enable_prepass() -> bool {
+        false
+    }
+
+    fn enable_shadows() -> bool {
+        false
+    }
+
     /// The shared sky vertex stage, which pins every sky vertex to the far depth.
     fn vertex_shader() -> ShaderRef {
         SKY_VERTEX_SHADER.into()

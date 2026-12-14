@@ -6,6 +6,8 @@
 use std::collections::HashMap;
 
 use bevy::asset::RenderAssetUsages;
+use bevy::camera::primitives::MeshAabb;
+use bevy::camera::visibility::NoAutoAabb;
 use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::pbr::ExtendedMaterial;
 use bevy::prelude::*;
@@ -196,24 +198,28 @@ fn stream_wdl(
         let n = positions.len();
         let mut mesh = Mesh::new(
             PrimitiveTopology::TriangleList,
-            RenderAssetUsages::default(),
+            RenderAssetUsages::RENDER_WORLD,
         );
         mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
         mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, vec![[0.0, 1.0, 0.0]; n]);
         mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, vec![[0.0, 0.0]; n]);
         mesh.insert_indices(Indices::U32(tile.indices));
-        let e = commands
-            .spawn((
-                Mesh3d(meshes.add(mesh)),
-                MeshMaterial3d(streamer.material.clone()),
-                Transform::IDENTITY,
-                WdlTile,
-                // Exterior scene: the reference's far walk `0x683040` shares the per-window
-                // populate `0x682fa0`, so a sealed room hides the horizon (`crate::exterior_cull`).
-                // One ring tile is one object, the reference's far-tier granularity.
-                crate::exterior_cull::ExteriorScene,
-            ))
-            .id();
+        let aabb = mesh.compute_aabb();
+        let mut tile_entity = commands.spawn((
+            Mesh3d(meshes.add(mesh)),
+            MeshMaterial3d(streamer.material.clone()),
+            Transform::IDENTITY,
+            NoAutoAabb,
+            WdlTile,
+            // Exterior scene: the reference's far walk `0x683040` shares the per-window
+            // populate `0x682fa0`, so a sealed room hides the horizon (`crate::exterior_cull`).
+            // One ring tile is one object, the reference's far-tier granularity.
+            crate::exterior_cull::ExteriorScene,
+        ));
+        if let Some(aabb) = aabb {
+            tile_entity.insert(aabb);
+        }
+        let e = tile_entity.id();
         streamer.loaded.insert(coords, e);
     }
 }
