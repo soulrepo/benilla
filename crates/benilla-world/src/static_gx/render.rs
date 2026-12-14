@@ -19,7 +19,8 @@ use bevy::render::extract_resource::{ExtractResource, ExtractResourcePlugin};
 use bevy::render::mesh::allocator::MeshAllocator;
 use bevy::render::render_asset::RenderAssets;
 use bevy::render::render_graph::{
-    NodeRunError, RenderGraphContext, RenderGraphExt, ViewNode, ViewNodeRunner,
+    Node, NodeRunError, RenderGraph, RenderGraphContext, RenderLabel, RenderSubGraph, ViewNode,
+    ViewNodeRunner,
 };
 use bevy::render::render_phase::{TrackedRenderPass, ViewBinnedRenderPhases};
 use bevy::render::render_resource::binding_types::{
@@ -955,6 +956,27 @@ impl ViewNode for WorldMainOpaquePass3dNode {
     }
 }
 
+/// Swap the [`Node`] implementation inside an existing render-graph [`NodeState`] without
+/// discarding its incoming/outgoing edges (`RenderGraph::add_node` overwrites `NodeState` with
+/// empty edges, which would detach `Node3d::MainOpaquePass` from `StartMainPass` and let it run
+/// before `EarlyGpuPreprocess`).
+fn replace_sub_graph_node<N: Node>(
+    graph: &mut RenderGraph,
+    sub_graph: impl RenderSubGraph,
+    label: impl RenderLabel,
+    node: N,
+) {
+    let label = label.intern();
+    if let Some(sub) = graph.get_sub_graph_mut(sub_graph) {
+        if let Ok(state) = sub.get_node_state_mut(label) {
+            state.node = Box::new(node);
+            state.type_name = std::any::type_name::<N>();
+        } else {
+            sub.add_node(label, node);
+        }
+    }
+}
+
 /// Wire the render half (called by the plugin only when armed).
 pub(super) fn build(app: &mut App) {
     // The shader registers in `crate::shaders`: `embedded_asset!` prefixes by the calling file.
@@ -978,13 +1000,13 @@ pub(super) fn build(app: &mut App) {
                 prepare_static_gx.in_set(RenderSystems::PrepareResources),
                 prepare_view_bind.in_set(RenderSystems::PrepareBindGroups),
             ),
-        )
-        // Replace Bevy's opaque 3D node under its own label so all edges survive while folding
-        // `StaticGx` directly into `main_opaque_pass_3d` (one pass, no CommandBuffer split).
-        .add_render_graph_node::<ViewNodeRunner<WorldMainOpaquePass3dNode>>(
-            Core3d,
-            Node3d::MainOpaquePass,
         );
+    // Replace Bevy's opaque 3D node in place so every incoming and outgoing edge
+    // (`StartMainPass -> MainOpaquePass -> MainTransmissivePass`, `EarlyGpuPreprocess`, etc.)
+    // survives while folding `StaticGx` directly into `main_opaque_pass_3d`.
+    let node = ViewNodeRunner::<WorldMainOpaquePass3dNode>::from_world(render_app.world_mut());
+    let mut graph = render_app.world_mut().resource_mut::<RenderGraph>();
+    replace_sub_graph_node(&mut graph, Core3d, Node3d::MainOpaquePass, node);
 }
 
 /// Copy the collector's published half into the extractable resource.
@@ -1080,5 +1102,38 @@ mod tests {
         assert_eq!(runs.len(), 2);
         assert_eq!(runs[0].index_range, 0..3);
         assert_eq!(runs[1].index_range, 6..12);
+    }
+
+    #[test]
+    fn replacing_main_opaque_pass_preserves_graph_edges() {
+        use bevy::render::render_graph::EmptyNode;
+        let mut graph = RenderGraph::default();
+        let mut core_3d = RenderGraph::default();
+        core_3d.add_node(Node3d::StartMainPass, EmptyNode);
+        core_3d.add_node(Node3d::MainOpaquePass, EmptyNode);
+        core_3d.add_node(Node3d::MainTransmissivePass, EmptyNode);
+        core_3d.add_node_edges((
+            Node3d::StartMainPass,
+            Node3d::MainOpaquePass,
+            Node3d::MainTransmissivePass,
+        ));
+        graph.add_sub_graph(Core3d, core_3d);
+
+        let mut world = World::new();
+        let replacement = ViewNodeRunner::<WorldMainOpaquePass3dNode>::from_world(&mut world);
+        replace_sub_graph_node(&mut graph, Core3d, Node3d::MainOpaquePass, replacement);
+
+        let sub = graph.get_sub_graph(Core3d).unwrap();
+        let state = sub.get_node_state(Node3d::MainOpaquePass).unwrap();
+        assert_eq!(
+            state.edges.input_edges().len(),
+            1,
+            "incoming edge from StartMainPass must survive node replacement"
+        );
+        assert_eq!(
+            state.edges.output_edges().len(),
+            1,
+            "outgoing edge to MainTransmissivePass must survive node replacement"
+        );
     }
 }

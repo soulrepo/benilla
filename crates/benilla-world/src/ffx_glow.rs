@@ -1237,13 +1237,22 @@ impl Plugin for FfxGlowPlugin {
                     FfxGlowLabel,
                     Node3d::Bloom,
                 ),
-            )
-            // Bevy's transparent 2D node, replaced under its own label so the edges survive; the
-            // opaque node (`benilla_app::opaque2d`) skips when empty, leaving this pass the clear.
-            .add_render_graph_node::<ViewNodeRunner<FfxTransparent2dNode>>(
-                Core2d,
-                Node2d::MainTransparentPass,
             );
+        // Replace Bevy's transparent 2D node in place (`RenderGraph::add_node` overwrites
+        // `NodeState` with empty edges), so all incoming/outgoing Core2d edges survive.
+        let node = ViewNodeRunner::<FfxTransparent2dNode>::from_world(render_app.world_mut());
+        if let Some(sub) = render_app
+            .world_mut()
+            .resource_mut::<bevy::render::render_graph::RenderGraph>()
+            .get_sub_graph_mut(Core2d)
+        {
+            if let Ok(state) = sub.get_node_state_mut(Node2d::MainTransparentPass) {
+                state.node = Box::new(node);
+                state.type_name = std::any::type_name::<ViewNodeRunner<FfxTransparent2dNode>>();
+            } else {
+                sub.add_node(Node2d::MainTransparentPass, node);
+            }
+        }
     }
 }
 

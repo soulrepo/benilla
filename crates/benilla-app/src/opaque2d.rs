@@ -1,8 +1,9 @@
 //! Bevy's 2D opaque pass, skipped when both its phases are empty, which on our cameras they always
 //! are (UI quads are transparent, Bevy UI and egui draw in their own nodes). The first pass to
 //! touch the view target clears it, so the transparent pass after it takes the clear.
-//! Registered under Bevy's own label: `add_node` is a map insert, so it replaces the node and the
-//! edges keyed by label carry over.
+//! Registered under Bevy's own label by swapping `NodeState::node` in place so all existing
+//! incoming/outgoing edges stay intact (`RenderGraph::add_node` creates a fresh `NodeState` with
+//! empty edges).
 
 use bevy::core_pipeline::core_2d::graph::{Core2d, Node2d};
 use bevy::core_pipeline::core_2d::{AlphaMask2d, Opaque2d};
@@ -10,9 +11,7 @@ use bevy::ecs::query::QueryItem;
 use bevy::prelude::*;
 use bevy::render::camera::ExtractedCamera;
 use bevy::render::diagnostic::RecordDiagnostics;
-use bevy::render::render_graph::{
-    NodeRunError, RenderGraphContext, RenderGraphExt, ViewNode, ViewNodeRunner,
-};
+use bevy::render::render_graph::{NodeRunError, RenderGraphContext, ViewNode, ViewNodeRunner};
 use bevy::render::render_phase::{TrackedRenderPass, ViewBinnedRenderPhases};
 use bevy::render::render_resource::{CommandEncoderDescriptor, RenderPassDescriptor, StoreOp};
 use bevy::render::renderer::RenderContext;
@@ -104,9 +103,18 @@ impl Plugin for SkipEmptyOpaque2dPlugin {
         let Some(render_app) = app.get_sub_app_mut(RenderApp) else {
             return;
         };
-        render_app.add_render_graph_node::<ViewNodeRunner<SkipEmptyOpaque2dNode>>(
-            Core2d,
-            Node2d::MainOpaquePass,
-        );
+        let node = ViewNodeRunner::<SkipEmptyOpaque2dNode>::from_world(render_app.world_mut());
+        if let Some(sub) = render_app
+            .world_mut()
+            .resource_mut::<bevy::render::render_graph::RenderGraph>()
+            .get_sub_graph_mut(Core2d)
+        {
+            if let Ok(state) = sub.get_node_state_mut(Node2d::MainOpaquePass) {
+                state.node = Box::new(node);
+                state.type_name = std::any::type_name::<ViewNodeRunner<SkipEmptyOpaque2dNode>>();
+            } else {
+                sub.add_node(Node2d::MainOpaquePass, node);
+            }
+        }
     }
 }
