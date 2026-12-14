@@ -1476,6 +1476,10 @@ impl StatusBarState {
     /// 1 down when HORIZONTAL (`0x78340e`-`0x78341e`), 0 to 1 across and 0 to the fill down when
     /// VERTICAL (`0x78342f`-`0x783436`), so a vertical bar shows the top of its art. Otherwise it
     /// answers `None` and the texture keeps whatever coordinates it holds.
+    pub fn has_pending_fill(&self) -> bool {
+        self.fill_dirty && self.bar.is_some() && self.range_valid && self.has_value
+    }
+
     pub fn take_fill(&mut self) -> Option<[f32; 4]> {
         if !(self.fill_dirty && self.bar.is_some() && self.range_valid && self.has_value) {
             return None;

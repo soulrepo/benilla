@@ -17,9 +17,26 @@ use crate::widget::{ButtonState, ChildWalk, FrameHandle, FrameKind};
 /// then dispatch the transition (`0x7757fb`/`0x7758bb`), which gates itself, so `Show()` on a
 /// frame already shown but not visible still runs.
 pub(super) fn set_shown(lua: &Lua, h: FrameHandle, shown: bool) {
-    match model_mut(lua).arena.frame_mut(h) {
-        Some(f) => f.shown = shown,
-        None => return,
+    {
+        let mut model = model_mut(lua);
+        let Some(f) = model.arena.frame(h) else {
+            return;
+        };
+        if f.shown == shown && f.kind != FrameKind::GameTooltip {
+            // Non-tooltip frames with an unchanged shown bit whose transition gate would reject
+            // immediately are complete no-ops; skip `frame_mut` so `PaintCache` stays clean.
+            let noop = if shown {
+                !model.arena.show_gate(h)
+            } else {
+                !f.effective_visible
+            };
+            if noop {
+                return;
+            }
+        }
+        if let Some(f) = model.arena.frame_mut_untracked(h) {
+            f.shown = shown;
+        }
     }
     if shown {
         show(lua, h);

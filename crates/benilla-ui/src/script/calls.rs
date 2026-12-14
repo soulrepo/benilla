@@ -965,6 +965,11 @@ impl UiScript {
         }
     }
 
+    /// Whether [`Self::keep_calls`] is active on this VM (harness mode).
+    pub fn keeps_calls(&self) -> bool {
+        self.model_ref().kept_calls.is_some()
+    }
+
     /// Take every call [`Self::keep_calls`] kept, in call order.
     pub fn take_script_calls(&mut self) -> Vec<ScriptCall> {
         self.model_mut()

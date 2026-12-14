@@ -1,5 +1,4 @@
-use std::collections::HashMap;
-
+use crate::fast_map::FastHashMap;
 use crate::layout::{self, Anchor, LayoutInput, Rect};
 use crate::widget::{FrameHandle, RegionHandle};
 
@@ -29,8 +28,8 @@ fn hold_clear(hold: &mut [u8], id: u32, bits: u8) {
 
 /// Node `id`'s anchors: a frame's layout input's, a region's own.
 pub(crate) fn node_anchors(
-    layout_inputs: &HashMap<FrameHandle, LayoutInput>,
-    region_data: &HashMap<RegionHandle, RegionData>,
+    layout_inputs: &FastHashMap<FrameHandle, LayoutInput>,
+    region_data: &super::model::DirtyRegionMap,
     id_to_frame: &IdMap<FrameHandle>,
     id_to_region: &IdMap<RegionHandle>,
     id: u32,
@@ -696,8 +695,8 @@ fn deferral_state(model: &Model) -> (Vec<FrameHandle>, Vec<RegionHandle>) {
 /// and `regions`, in id order.
 fn first_rect_diff(
     model: &Model,
-    frames: &HashMap<FrameHandle, Rect>,
-    regions: &HashMap<RegionHandle, Rect>,
+    frames: &FastHashMap<FrameHandle, Rect>,
+    regions: &FastHashMap<RegionHandle, Rect>,
 ) -> Option<u32> {
     let mut ids: Vec<u32> = Vec::new();
     for (h, r) in &model.frame_rects {
@@ -855,8 +854,8 @@ impl PreambleProf {
 /// loses its rect had no `ApplyRect` and fires nothing.
 fn queue_size_changes(
     watched: &[(FrameHandle, Option<Rect>)],
-    resolved: &HashMap<FrameHandle, Rect>,
-    frame_to_id: &HashMap<FrameHandle, u32>,
+    resolved: &FastHashMap<FrameHandle, Rect>,
+    frame_to_id: &FastHashMap<FrameHandle, u32>,
     eps: f64,
     out: &mut Vec<(u32, f32, f32)>,
 ) {
@@ -950,8 +949,8 @@ impl UiScript {
         let report = |id: u32| format!("id {id}, inputs now: {}", node_inputs(model, id));
         let graph = graph.map(|(id, why)| format!("{why} ({})", report(id)));
         if let Some(id) = first_rect_diff(model, &before.0, &before.1) {
-            let rect = |frames: &HashMap<FrameHandle, Rect>,
-                        regions: &HashMap<RegionHandle, Rect>| {
+            let rect = |frames: &FastHashMap<FrameHandle, Rect>,
+                        regions: &FastHashMap<RegionHandle, Rect>| {
                 match (model.id_to_frame.get(&id), model.id_to_region.get(&id)) {
                     (Some(h), _) => frames.get(h).copied(),
                     (_, Some(rh)) => regions.get(rh).copied(),
@@ -1063,6 +1062,7 @@ impl UiScript {
             layout_touched,
             layout_verify_recheck,
             layout_solves,
+            mouse_rect_gen,
             layout_last_scope,
             layout_rounds,
             pending_size_changed,
@@ -1077,6 +1077,9 @@ impl UiScript {
             layout_chain,
             next_id,
             region_to_id,
+            paint_dirty_frames,
+            paint_dirty_regions,
+            paint_full_dirty,
             ..
         } = model;
         let mut full_scope = false;
@@ -1167,13 +1170,15 @@ impl UiScript {
         // owner's scale moved, which the cascade invalidates (`0x76ad06`).
         let fail_loose = |rh: RegionHandle,
                           arena: &crate::widget::WidgetArena,
-                          region_resolved: &mut HashMap<RegionHandle, Rect>,
-                          region_kept: &mut HashMap<RegionHandle, Rect>| {
+                          region_resolved: &mut FastHashMap<RegionHandle, Rect>,
+                          region_kept: &mut FastHashMap<RegionHandle, Rect>,
+                          paint_dirty_regions: &mut Vec<RegionHandle>| {
             let Some(r) = arena.region(rh) else { return };
             if region_data.get(&rh).is_some_and(|d| !d.anchors.is_empty()) {
                 return;
             }
             if let Some(rect) = region_resolved.remove(&rh) {
+                paint_dirty_regions.push(rh);
                 if !matches!(r.kind, crate::widget::RegionKind::FontString) {
                     region_kept.insert(rh, rect);
                 }
@@ -1181,19 +1186,19 @@ impl UiScript {
         };
         for &id in &pending {
             if let Some(&rh) = id_to_region.get(&id) {
-                fail_loose(rh, arena, region_resolved, region_kept);
+                fail_loose(rh, arena, region_resolved, region_kept, paint_dirty_regions);
             }
         }
         for &id in &forced {
             if let Some(&rh) = id_to_region.get(&id) {
-                fail_loose(rh, arena, region_resolved, region_kept);
+                fail_loose(rh, arena, region_resolved, region_kept, paint_dirty_regions);
             }
         }
         for &id in &scaled {
             if let Some(f) = id_to_frame.get(&id).and_then(|&h| arena.frame(h)) {
                 // Whatever each region's deferral (`0x7683a2`–`0x7683c3`).
                 for &rh in &f.regions {
-                    fail_loose(rh, arena, region_resolved, region_kept);
+                    fail_loose(rh, arena, region_resolved, region_kept, paint_dirty_regions);
                 }
             }
         }
@@ -1472,15 +1477,27 @@ impl UiScript {
                     Some(r) => {
                         if resolved.get(&h) != Some(&r) {
                             resolved.insert(h, r);
+                            *mouse_rect_gen = mouse_rect_gen.wrapping_add(1);
+                            paint_dirty_frames.push(h);
                             changed = true;
                             // The rect store's callback runs `0x764a20` (`0x76b648`).
                             if let Some(f) = arena.frame(h) {
                                 *rects_moved |= 1 << f.strata.index();
+                                if matches!(f.kind_state, crate::widget::KindState::Scroll(_)) {
+                                    *paint_full_dirty = true;
+                                }
                             }
                         }
                     }
                     None => {
                         if resolved.remove(&h).is_some() {
+                            *mouse_rect_gen = mouse_rect_gen.wrapping_add(1);
+                            paint_dirty_frames.push(h);
+                            if arena.frame(h).is_some_and(|f| {
+                                matches!(f.kind_state, crate::widget::KindState::Scroll(_))
+                            }) {
+                                *paint_full_dirty = true;
+                            }
                             changed = true;
                         }
                     }
@@ -1523,11 +1540,13 @@ impl UiScript {
                             solver.set_external(region_id, kept);
                             if region_resolved.get(&rh) != Some(&kept) {
                                 region_resolved.insert(rh, kept);
+                                paint_dirty_regions.push(rh);
                                 changed = true;
                             }
                         }
                         None => {
                             if region_resolved.remove(&rh).is_some() {
+                                paint_dirty_regions.push(rh);
                                 changed = true;
                             }
                         }
@@ -1586,6 +1605,7 @@ impl UiScript {
                     // FontString's draw lose the rect; a Texture keeps the quad its last good
                     // resolve wrote (`0x770670`), as its emit checks only its texture (`0x7706e0`).
                     if let Some(last) = region_resolved.remove(&rh) {
+                        paint_dirty_regions.push(rh);
                         changed = true;
                         if !is_fontstring {
                             region_kept.insert(rh, last);
@@ -1603,9 +1623,12 @@ impl UiScript {
                 solver.set_external(region_id, rect);
                 if region_resolved.get(&rh) != Some(&rect) {
                     region_resolved.insert(rh, rect);
+                    paint_dirty_regions.push(rh);
                     changed = true;
                 }
-                region_kept.remove(&rh);
+                if region_kept.remove(&rh).is_some() {
+                    paint_dirty_regions.push(rh);
+                }
             }
 
             if let Some(t) = t_reg {
@@ -1632,7 +1655,10 @@ impl UiScript {
                     continue;
                 }
                 scope.mark(t, MARK_PULLED);
-                if let Some(f) = id_to_frame.get(&t).and_then(|&h| arena.frame_mut(h)) {
+                if let Some(f) = id_to_frame
+                    .get(&t)
+                    .and_then(|&h| arena.frame_mut_untracked(h))
+                {
                     f.layout_deferred = false;
                 } else if let Some(r) = id_to_region.get(&t).and_then(|&rh| arena.region_mut(rh)) {
                     r.layout_deferred = false;
@@ -1658,7 +1684,7 @@ impl UiScript {
                     MARK_INVALID | if f & HOLD_FORCE != 0 { MARK_FORCED } else { 0 },
                 );
                 if let Some(&rh) = id_to_region.get(&t) {
-                    fail_loose(rh, arena, region_resolved, region_kept);
+                    fail_loose(rh, arena, region_resolved, region_kept, paint_dirty_regions);
                 }
                 changed = true;
             }
@@ -1748,6 +1774,7 @@ impl UiScript {
     /// Derive the layout graph from scratch: the roster, the reverse edges, the per-node hashes and
     /// the tier-2 fingerprint. Runs only when the ledger cannot vouch for the cache.
     fn derive_layout_graph(model: &mut Model, pre: &mut PreambleProf) -> InputFingerprint {
+        model.paint_full_dirty = true;
         model.layout_derives = model.layout_derives.wrapping_add(1);
         let space = model.layout_space();
         let Model {
@@ -2048,6 +2075,9 @@ impl UiScript {
     /// [`UiScript::resolve`], answer with [`UiScript::set_measured_text`], and resolve again.
     pub fn fontstrings_needing_measure(&mut self) -> Vec<MeasureRequest> {
         let mut model = self.model_mut();
+        if matches!(&model.measure_dirty, Some(v) if v.is_empty()) && !layout_verify_enabled() {
+            return Vec::new();
+        }
         // Every FontString with text, sized or not: `GetStringWidth` answers the natural width.
         // The ledger (`Model::touch_measure`) re-arms empty, so a second ask this frame sees only
         // the writes since the first; `None` walks every region.

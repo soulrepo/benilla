@@ -449,7 +449,11 @@ impl super::UiScript {
     /// Every occupied slot as the VM holds it, the cursor verbs' writes included, keyed by Lua
     /// action id: what the slots' `ACTIONBAR_SLOT_CHANGED` handlers last read.
     pub fn action_slots(&self) -> std::collections::HashMap<u32, ActionSlot> {
-        self.model_ref().actions.clone()
+        self.model_ref()
+            .actions
+            .iter()
+            .map(|(&k, v)| (k, v.clone()))
+            .collect()
     }
 
     /// One slot as the VM holds it.
