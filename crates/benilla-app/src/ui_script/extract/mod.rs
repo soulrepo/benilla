@@ -404,7 +404,7 @@ fn verify_splice(
     let mut check: Vec<UiQuad> = Vec::with_capacity(quads.quads.len());
     let mut spans: Vec<u32> = Vec::with_capacity(prev.extracted.len());
     let (mut links, mut slot) = (Vec::new(), None);
-    for eq in prev.extracted.iter().cloned() {
+    for eq in &prev.extracted {
         convert_entry(
             eq,
             s,
@@ -911,7 +911,7 @@ pub(super) fn paint_script(
                         for &j in dirty {
                             let at = prev.splice_scratch.len();
                             convert_entry(
-                                entries[j].clone(),
+                                &entries[j],
                                 s,
                                 w,
                                 h,
@@ -1043,7 +1043,7 @@ pub(super) fn paint_script(
                             for &j in &prev.align_changed {
                                 let at = prev.splice_scratch.len();
                                 convert_entry(
-                                    entries[j].clone(),
+                                    &entries[j],
                                     s,
                                     w,
                                     h,
@@ -1440,7 +1440,7 @@ pub(super) fn paint_script(
             for &j in &prev.align_changed {
                 let at = prev.splice_scratch.len();
                 convert_entry(
-                    extracted[j].clone(),
+                    &extracted[j],
                     s,
                     w,
                     h,
@@ -1607,7 +1607,7 @@ pub(super) fn paint_script(
         booths.panes.0.clear();
         booths.character.reset(script.session());
         let mut spans: Vec<u32> = Vec::with_capacity(prev.extracted.len());
-        for eq in extracted.drain(..) {
+        for eq in &extracted {
             convert_entry(
                 eq,
                 s,
@@ -1731,7 +1731,7 @@ pub(super) fn paint_script(
 /// the minimap slot, booth pane aspects and tile requests. The full pass and the splice both call
 /// this; keep [`splice_simple`] in step with each arm's side effects.
 fn convert_entry(
-    eq: benilla_ui::script::ExtractedQuad,
+    eq: &benilla_ui::script::ExtractedQuad,
     s: f32,
     // The window in logical px: `h` flips y, `w` gives model tiles the screen diagonal.
     w: f32,
@@ -1763,18 +1763,18 @@ fn convert_entry(
     // WoW UI space is y-up from the bottom-left: scale ×s, then flip through the window height.
     let rect = Rect::new(r.left * s, h - r.top * s, r.right * s, h - r.bottom * s);
     if let Some((at, r)) = ui_pick_point() {
-        report_ui_pick(&eq, rect, at, r);
+        report_ui_pick(eq, rect, at, r);
     }
     // The ScrollFrame clip, converted like `rect`.
     let clip = eq
         .clip
         .map(|c| Rect::new(c.left * s, h - c.top * s, c.right * s, h - c.bottom * s));
-    match eq.content {
+    match &eq.content {
         // A frame draws nothing itself; its regions carry the visuals. A movie's picture was
         // placed above.
         QuadContent::Frame | QuadContent::Movie { .. } => {}
         // The `<Minimap>` content hole, parked for the minimap renderer to fill at this `z`.
-        QuadContent::Minimap { zoom, inside_zoom } => {
+        &QuadContent::Minimap { zoom, inside_zoom } => {
             *minimap_slot = Some(crate::minimap::MinimapSlot {
                 rect,
                 z: eq.z,
@@ -1803,6 +1803,29 @@ fn convert_entry(
             fog,
             ffx,
         } => {
+            let (
+                handle,
+                character,
+                depth_fill,
+                facing,
+                model_scale,
+                position,
+                own_alpha,
+                light,
+                fog,
+                ffx,
+            ) = (
+                *handle,
+                *character,
+                *depth_fill,
+                *facing,
+                *model_scale,
+                *position,
+                *own_alpha,
+                *light,
+                *fog,
+                *ffx,
+            );
             use crate::portrait::PortraitSource;
             // A `ModelFFX`'s scene draws once, at its own bucket's ARTWORK callback (`0x46fa90`
             // overrides the paint registration `0x76d160`), so every UI region paints over it.
@@ -1899,7 +1922,7 @@ fn convert_entry(
                         position: units.position,
                         root_scale: units.root_scale,
                         root_pos: units.root_pos,
-                        camera,
+                        camera: camera.clone(),
                         light,
                         fog,
                         icon: icon.clone(),
@@ -1939,9 +1962,19 @@ fn convert_entry(
             rotation,
             desaturated,
         } => {
+            let (color, gradient, blend, tex_coords, wrap, circular, rotation, desaturated) = (
+                *color,
+                *gradient,
+                *blend,
+                *tex_coords,
+                *wrap,
+                *circular,
+                *rotation,
+                *desaturated,
+            );
             // A live unit portrait (`SetPortraitTexture(region, unit)`): the model bake, a 2D
             // stand-in for a unit the client does not hold, or no image, which draws nothing.
-            if let Some(token) = &portrait_unit {
+            if let Some(token) = portrait_unit.as_ref() {
                 use crate::portrait::PortraitSource;
                 // The aspect, published before the readiness check as in the model-pane arm; a
                 // round slot's row only marks it drawn, which gates the `"targettarget"` cost.
@@ -2088,7 +2121,7 @@ fn convert_entry(
             });
         }
         // Its brightness strip: the grey ramp tinted `rgb(h, s, 1)`.
-        QuadContent::ColorValue { hue, sat } => {
+        &QuadContent::ColorValue { hue, sat } => {
             let Some(assets) = assets.as_mut() else {
                 return;
             };
@@ -2124,29 +2157,29 @@ fn convert_entry(
             link_owner,
         } => {
             // No atlas (no client data, or an unreadable font) draws no text.
-            let (Some(atlas), Some(text)) = (font_atlas.as_deref_mut(), text) else {
+            let (Some(atlas), Some(text)) = (font_atlas.as_deref_mut(), text.as_deref()) else {
                 return;
             };
             text::emit(
                 atlas,
-                &text,
+                text,
                 text::TextStyle {
-                    color,
-                    justify_h,
-                    justify_v,
-                    font,
-                    font_height,
-                    text_height,
-                    shadow,
-                    outline,
-                    monochrome,
-                    spacing,
-                    alpha_gradient,
-                    world_seat,
-                    edit_line,
-                    non_space_wrap,
-                    max_lines,
-                    link_owner,
+                    color: *color,
+                    justify_h: *justify_h,
+                    justify_v: *justify_v,
+                    font: font.as_deref(),
+                    font_height: *font_height,
+                    text_height: *text_height,
+                    shadow: *shadow,
+                    outline: *outline,
+                    monochrome: *monochrome,
+                    spacing: *spacing,
+                    alpha_gradient: *alpha_gradient,
+                    world_seat: *world_seat,
+                    edit_line: *edit_line,
+                    non_space_wrap: *non_space_wrap,
+                    max_lines: *max_lines,
+                    link_owner: *link_owner,
                 },
                 text::TextHost {
                     z: eq.z,
@@ -2968,8 +3001,8 @@ mod extract_gate_tests {
         let cost = app.world().resource::<crate::ui_script::UiFrameCost>();
         assert_eq!(
             (cost.spliced, cost.dropped),
-            (0, 1),
-            "the clear rides the splice (stitch branch drops the omitted empty texture)"
+            (1, 0),
+            "the clear rides the incremental tombstone splice (1 -> 0 quads via stitch branch)"
         );
         let quads = app.world().resource::<UiQuads>();
         assert!(quads.dirty, "a vanished quad is a real change");

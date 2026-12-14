@@ -54,17 +54,26 @@ impl UiScript {
         // Materialize the lazy text region, so an empty, just-focused box has a caret home.
         let rh = super::ensure_text_region(self.lua(), h)?;
         let mut model = self.model_mut();
-        let Some(KindState::EditBox(eb)) = model.arena.frame_mut(h).map(|f| &mut f.kind_state)
-        else {
+        let needs_empty_init = match model.arena.frame(h).map(|f| &f.kind_state) {
+            Some(KindState::EditBox(eb)) => {
+                eb.display().is_empty() && (eb.advances.len() != 1 || eb.rows.len() != 1)
+            }
+            _ => return None,
+        };
+        if needs_empty_init {
+            if let Some(KindState::EditBox(eb)) =
+                model.arena.frame_mut_untracked(h).map(|f| &mut f.kind_state)
+            {
+                eb.advances = vec![0.0];
+                eb.rows = vec![0];
+            }
+        }
+        let Some(KindState::EditBox(eb)) = model.arena.frame(h).map(|f| &f.kind_state) else {
             return None;
         };
         let display = eb.display();
         if !display.is_empty() && eb.advances.len() != display.len() + 1 {
             return None;
-        }
-        if display.is_empty() {
-            eb.advances = vec![0.0];
-            eb.rows = vec![0];
         }
         // The text region holds the display from the window's start; a multi-line box's window
         // starts at 0.

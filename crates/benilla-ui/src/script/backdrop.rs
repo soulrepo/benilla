@@ -580,17 +580,31 @@ pub(crate) fn set_color(
     let Some(inst) = backdrops.get_mut(&fh) else {
         return;
     };
+    let update_piece = |region_data: &mut super::model::DirtyRegionMap, rh: RegionHandle| {
+        let Some(d) = region_data.get(&rh) else {
+            return;
+        };
+        if d.gradient.is_none()
+            && (d.vertex_color == Some(color)
+                || (d.vertex_color.is_none()
+                    && color.a >= 0xfe
+                    && (color.r, color.g, color.b) == (255, 255, 255)))
+        {
+            return;
+        }
+        if let Some(d) = region_data.get_mut(&rh) {
+            d.set_vertex_color(Some(color));
+        }
+    };
     if border {
         inst.spec.border_color = color;
         for rh in inst.edges() {
-            if let Some(d) = region_data.get_mut(&rh) {
-                d.set_vertex_color(Some(color));
-            }
+            update_piece(region_data, rh);
         }
     } else {
         inst.spec.bg_color = color;
-        if let Some(d) = inst.bg().and_then(|rh| region_data.get_mut(&rh)) {
-            d.set_vertex_color(Some(color));
+        if let Some(rh) = inst.bg() {
+            update_piece(region_data, rh);
         }
     }
 }

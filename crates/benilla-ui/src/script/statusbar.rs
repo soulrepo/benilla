@@ -468,7 +468,11 @@ pub(super) fn set_health(
     max: f32,
     health: f32,
 ) -> [Option<f32>; 2] {
-    match model.arena.frame_mut(bar).map(|f| &mut f.kind_state) {
+    match model
+        .arena
+        .frame_mut_untracked(bar)
+        .map(|f| &mut f.kind_state)
+    {
         Some(KindState::StatusBar(sb)) => [sb.set_min_max(0.0, max), sb.set_value(health)],
         _ => [None, None],
     }

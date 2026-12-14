@@ -140,7 +140,7 @@ pub(super) fn on_visibility(lua: &mlua::Lua, h: FrameHandle, visible: bool) {
 pub(super) fn fire_scroll_changes(lua: &mlua::Lua, h: FrameHandle) {
     let (n, id) = {
         let mut model = lua.app_data_mut::<Model>().expect("model app_data");
-        let n = match model.arena.frame_mut(h).map(|f| &mut f.kind_state) {
+        let n = match model.arena.frame_mut_untracked(h).map(|f| &mut f.kind_state) {
             Some(KindState::ScrollingMessage(smf)) => std::mem::take(&mut smf.scroll_changes),
             _ => return,
         };

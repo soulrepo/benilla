@@ -528,7 +528,11 @@ impl UiScript {
         for write in [BarWrite::Range(max), BarWrite::Value(health)] {
             let fired = {
                 let mut model = lua.app_data_mut::<Model>().expect("model app_data");
-                match model.arena.frame_mut(bar).map(|f| &mut f.kind_state) {
+                match model
+                    .arena
+                    .frame_mut_untracked(bar)
+                    .map(|f| &mut f.kind_state)
+                {
                     Some(KindState::StatusBar(sb)) => match write {
                         BarWrite::Range(max) => sb.set_min_max(0.0, max),
                         BarWrite::Value(v) => sb.set_value(v),

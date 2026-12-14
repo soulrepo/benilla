@@ -181,7 +181,11 @@ fn due(lua: &Lua, owner: FrameHandle, list: &[Span]) -> bool {
         model.frame_rect(owner)
     }
     .map(|r| (r.right - r.left, r.top - r.bottom));
-    let flagged = match model.arena.frame_mut(owner).map(|f| &mut f.kind_state) {
+    let flagged = match model
+        .arena
+        .frame_mut_untracked(owner)
+        .map(|f| &mut f.kind_state)
+    {
         Some(KindState::ScrollingMessage(smf)) => std::mem::take(&mut smf.links_dirty),
         _ => model
             .simple_html

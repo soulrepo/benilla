@@ -22,7 +22,6 @@ fn extract_verify_enabled() -> bool {
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct PaintStructuralKey {
     paint_order_mutations: u64,
-    texels_clock: u64,
     minimap_zoom: u32,
     minimap_inside_zoom: u32,
     has_movies: bool,
@@ -36,7 +35,6 @@ impl PaintStructuralKey {
     fn of(model: &Model) -> Self {
         Self {
             paint_order_mutations: model.arena.paint_order_mutations(),
-            texels_clock: model.texels.clock(),
             minimap_zoom: model.minimap.zoom,
             minimap_inside_zoom: model.minimap.inside_zoom,
             has_movies: model.has_movies(),
@@ -61,6 +59,15 @@ struct CachedTarget {
     batch_rank: Option<u64>,
 }
 
+/// Range of `PaintCache::entries` emitted by a `MessageFrame` or `ScrollingMessageFrame`,
+/// allowing fading lines to update in place while their emitted line count stays constant.
+#[derive(Clone)]
+struct CachedMessageRange {
+    range: std::ops::Range<usize>,
+    zkey: order::ZKey,
+    clip: Option<Rect>,
+}
+
 /// Incremental paint-only extract cache kept on [`Model`] so steady or lightly-dirty frames avoid
 /// walking all ~4,000 visible UI entries and copying their strings every frame.
 #[derive(Clone, Default)]
@@ -70,10 +77,13 @@ pub(crate) struct PaintCache {
     last_mouseover: Option<FrameHandle>,
     pub(crate) entries: Vec<ExtractedQuad>,
     target_meta: FastHashMap<ZTarget, CachedTarget>,
+    message_ranges: FastHashMap<FrameHandle, CachedMessageRange>,
     pub(crate) dirty_indices: Vec<usize>,
     dirty_frames_scratch: Vec<FrameHandle>,
     dirty_regions_scratch: Vec<RegionHandle>,
     dirty_targets_scratch: FastHashSet<ZTarget>,
+    dirty_msg_frames_scratch: Vec<FrameHandle>,
+    msg_lines_scratch: Vec<ExtractedQuad>,
 }
 
 enum SingleTarget {
@@ -849,31 +859,59 @@ impl UiScript {
                 return true;
             }
             cache.dirty_targets_scratch.clear();
+            cache.dirty_msg_frames_scratch.clear();
             let mut need_full = false;
             for &fh in &cache.dirty_frames_scratch {
                 if let Some(f) = model.arena.frame(fh) {
                     if !f.effective_visible
                         && !cache.target_meta.contains_key(&ZTarget::Frame(fh))
+                        && !cache.message_ranges.contains_key(&fh)
                         && f.regions
                             .iter()
                             .all(|&rh| !cache.target_meta.contains_key(&ZTarget::Region(rh)))
                     {
                         continue;
                     }
-                    if matches!(
-                        f.kind_state,
+                    match f.kind_state {
+                        crate::widget::KindState::Scroll(_) => {
+                            need_full = true;
+                            break;
+                        }
                         crate::widget::KindState::Message(_)
-                            | crate::widget::KindState::ScrollingMessage(_)
-                            | crate::widget::KindState::Scroll(_)
-                    ) {
-                        need_full = true;
-                        break;
+                        | crate::widget::KindState::ScrollingMessage(_) => {
+                            if cache.message_ranges.contains_key(&fh) {
+                                cache.dirty_msg_frames_scratch.push(fh);
+                                for &rh in &f.regions {
+                                    cache.dirty_targets_scratch.insert(ZTarget::Region(rh));
+                                }
+                            } else {
+                                // Only force full rebuild if this message frame actually has lines now.
+                                let has_lines = match &f.kind_state {
+                                    crate::widget::KindState::Message(mf) => !mf.lines.is_empty(),
+                                    crate::widget::KindState::ScrollingMessage(smf) => {
+                                        !smf.lines.is_empty()
+                                    }
+                                    _ => false,
+                                };
+                                if has_lines {
+                                    need_full = true;
+                                    break;
+                                }
+                                for &rh in &f.regions {
+                                    cache.dirty_targets_scratch.insert(ZTarget::Region(rh));
+                                }
+                            }
+                        }
+                        _ => {
+                            cache.dirty_targets_scratch.insert(ZTarget::Frame(fh));
+                            for &rh in &f.regions {
+                                cache.dirty_targets_scratch.insert(ZTarget::Region(rh));
+                            }
+                        }
                     }
-                    cache.dirty_targets_scratch.insert(ZTarget::Frame(fh));
-                    for &rh in &f.regions {
-                        cache.dirty_targets_scratch.insert(ZTarget::Region(rh));
-                    }
-                } else if cache.target_meta.contains_key(&ZTarget::Frame(fh)) {
+                } else if cache.target_meta.contains_key(&ZTarget::Frame(fh))
+                    || cache.message_ranges.contains_key(&fh)
+                {
                     need_full = true;
                     break;
                 }
@@ -889,6 +927,51 @@ impl UiScript {
                                     cache.dirty_targets_scratch.insert(ZTarget::Region(sib));
                                 }
                             }
+                        }
+                    }
+                }
+            }
+            if !need_full && cache.dirty_targets_scratch.len() <= 256 {
+                // Incremental `MessageFrame` / `ScrollingMessageFrame` fade updates: while the
+                // emitted line count stays equal to the cached range, diff and update in place.
+                for &fh in &cache.dirty_msg_frames_scratch {
+                    let Some(mr) = cache.message_ranges.get(&fh) else {
+                        need_full = true;
+                        break;
+                    };
+                    let Some(f) = model.arena.frame(fh) else {
+                        need_full = true;
+                        break;
+                    };
+                    cache.msg_lines_scratch.clear();
+                    if f.effective_visible {
+                        if let Some(fr) = model.frame_rect(fh) {
+                            let paint = super::layout::FramePaint {
+                                alpha: crate::color::alpha_f32(f.alpha),
+                                scale: f.effective_scale,
+                            };
+                            let mut sink = QuadSink::new(&mut cache.msg_lines_scratch);
+                            Self::emit_message_lines(
+                                &model,
+                                fh,
+                                fr,
+                                mr.zkey.raw(),
+                                paint,
+                                mr.clip,
+                                &mut sink,
+                            );
+                            let _ = sink.finish();
+                        }
+                    }
+                    if cache.msg_lines_scratch.len() != mr.range.len() {
+                        need_full = true;
+                        break;
+                    }
+                    for (offset, line) in cache.msg_lines_scratch.drain(..).enumerate() {
+                        let idx = mr.range.start + offset;
+                        if cache.entries[idx] != line {
+                            cache.entries[idx] = line;
+                            cache.dirty_indices.push(idx);
                         }
                     }
                 }
@@ -916,6 +999,23 @@ impl UiScript {
                                 quad.z = cache.entries[meta.idx].z;
                                 if cache.entries[meta.idx] != quad {
                                     cache.entries[meta.idx] = quad;
+                                    cache.dirty_indices.push(meta.idx);
+                                }
+                            }
+                            SingleTarget::Omitted => {
+                                // Keep a zero-quad `QuadContent::Frame` tombstone in place so
+                                // toggling highlight / flash / empty text back on stays O(1)
+                                // instead of forcing a full 4,000-entry extract rebuild.
+                                if !matches!(cache.entries[meta.idx].content, QuadContent::Frame) {
+                                    cache.entries[meta.idx] = ExtractedQuad {
+                                        target,
+                                        z: cache.entries[meta.idx].z,
+                                        rect: None,
+                                        alpha: 0.0,
+                                        scale: 1.0,
+                                        content: QuadContent::Frame,
+                                        clip: None,
+                                    };
                                     cache.dirty_indices.push(meta.idx);
                                 }
                             }
@@ -968,13 +1068,20 @@ impl UiScript {
             }
         }
 
-        // Full rebuild into `cache.entries` and `cache.target_meta`.
+        // Full rebuild into `cache.entries`, `cache.target_meta`, and `cache.message_ranges`.
         drop(model);
         let mut entries = std::mem::take(&mut cache.entries);
         let mut target_meta = std::mem::take(&mut cache.target_meta);
-        self.extract_inner_with_meta(&mut entries, true, Some(&mut target_meta));
+        let mut message_ranges = std::mem::take(&mut cache.message_ranges);
+        self.extract_inner_with_meta(
+            &mut entries,
+            true,
+            Some(&mut target_meta),
+            Some(&mut message_ranges),
+        );
         cache.entries = entries;
         cache.target_meta = target_meta;
+        cache.message_ranges = message_ranges;
         cache.valid = true;
         cache.key = Some(key);
         self.model_mut().paint_cache = cache;
@@ -985,26 +1092,34 @@ impl UiScript {
         let mut check = Vec::new();
         self.extract_inner(&mut check, true);
         let model = self.model_ref();
-        let cached = &model.paint_cache.entries;
-        if cached != &check {
-            let diff = cached
+        // Incremental `Omitted` tombstones (`QuadContent::Frame`) emit zero screen quads and are
+        // skipped when comparing against a fresh full paint-only extract.
+        let cached_live: Vec<&ExtractedQuad> = model
+            .paint_cache
+            .entries
+            .iter()
+            .filter(|q| !matches!(q.content, QuadContent::Frame))
+            .collect();
+        let check_refs: Vec<&ExtractedQuad> = check.iter().collect();
+        if cached_live != check_refs {
+            let diff = cached_live
                 .iter()
-                .zip(&check)
+                .zip(&check_refs)
                 .position(|(a, b)| a != b)
-                .unwrap_or(cached.len().min(check.len()));
+                .unwrap_or(cached_live.len().min(check_refs.len()));
             panic!(
-                "WOW_EXTRACT_VERIFY: incremental PaintCache diverged from full extract at entry \
-                 {diff} (cached len {}, full len {}):\n  cached={:?}\n  full  ={:?}",
-                cached.len(),
-                check.len(),
-                cached.get(diff),
-                check.get(diff),
+                "WOW_EXTRACT_VERIFY: incremental PaintCache diverged from full extract at live \
+                 entry {diff} (cached live {}, full {}):\n  cached={:?}\n  full  ={:?}",
+                cached_live.len(),
+                check_refs.len(),
+                cached_live.get(diff),
+                check_refs.get(diff),
             );
         }
     }
 
     fn extract_inner(&self, out: &mut Vec<ExtractedQuad>, paint_only: bool) {
-        self.extract_inner_with_meta(out, paint_only, None);
+        self.extract_inner_with_meta(out, paint_only, None, None);
     }
 
     fn extract_inner_with_meta(
@@ -1012,12 +1127,16 @@ impl UiScript {
         out: &mut Vec<ExtractedQuad>,
         paint_only: bool,
         mut target_meta: Option<&mut FastHashMap<ZTarget, CachedTarget>>,
+        mut message_ranges: Option<&mut FastHashMap<FrameHandle, CachedMessageRange>>,
     ) {
         // The files set since the last draw take their stamps: this draw forces them.
         self.model_mut().texels.flush();
         let model = self.model_ref();
         if let Some(meta) = target_meta.as_deref_mut() {
             meta.clear();
+        }
+        if let Some(mr) = message_ranges.as_deref_mut() {
+            mr.clear();
         }
         let (list, scopes) = if paint_only {
             order::paint_traversal_with_scopes(&model.arena)
@@ -1104,6 +1223,7 @@ impl UiScript {
                                         frame.map_or(1.0, |f| crate::color::alpha_f32(f.alpha));
                                     let scale = frame.map(|f| f.effective_scale).unwrap_or(1.0);
                                     let paint = super::layout::FramePaint { alpha, scale };
+                                    let start = sink.len();
                                     Self::emit_message_lines(
                                         &model,
                                         fh,
@@ -1113,6 +1233,19 @@ impl UiScript {
                                         clip,
                                         &mut sink,
                                     );
+                                    let end = sink.len();
+                                    if end > start {
+                                        if let Some(mr) = message_ranges.as_deref_mut() {
+                                            mr.insert(
+                                                fh,
+                                                CachedMessageRange {
+                                                    range: start..end,
+                                                    zkey,
+                                                    clip,
+                                                },
+                                            );
+                                        }
+                                    }
                                 }
                             }
                             continue;

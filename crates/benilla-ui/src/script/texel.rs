@@ -117,11 +117,6 @@ pub(crate) struct Texels {
 const MISSING_FILL: Rgba8 = Rgba8::rgba(0, 255, 0, 255);
 
 impl Texels {
-    /// Current stamp counter; bumps only when a new texture stamp is handed out.
-    pub(crate) fn clock(&self) -> u64 {
-        self.clock
-    }
-
     /// Point `slot` at `set`'s texture: the same texture keeps its entry and stamp, another one is
     /// found or made, and the old one loses a holder. `missing` answers whether the install lacks a
     /// file (the host's texture probe).
