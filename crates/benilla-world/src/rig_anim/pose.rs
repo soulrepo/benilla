@@ -39,10 +39,25 @@ pub struct RigPose {
     pub(crate) needs_world_walk: bool,
     /// Consumer anchors by bone, children of [`Self::joints_root`], re-seated by the compose pass.
     pub anchors: Vec<(u16, Entity)>,
+    /// Last composed model affine per anchor in [`Self::anchors`]: skips `to_scale_rotation_translation`
+    /// when an anchor's bone matrix did not change.
+    pub(crate) last_anchor_models: Vec<Option<Affine3A>>,
     /// Pre-decomposed anchor transforms written in parallel by `compose_rig_models`.
     pub(crate) anchor_transforms: Vec<(Entity, Transform)>,
     /// `locals` changed since the last world pass; starts raised so the bind pose is written.
     pub pose_dirty: bool,
+    /// True when every bone's parent precedes it (`parents[i] < i`), enabling partial-prefix
+    /// [`Self::compose`] starting at [`Self::compose_from`].
+    pub(crate) all_parent_sorted: bool,
+    /// Earliest bone index dirtied since the last [`Self::compose`]; defaults to `0` so direct
+    /// external `pose_dirty = true` writes always compose from bone 0.
+    pub(crate) compose_from: u16,
+    /// Last single-clip `(clip_idx, mask)` evaluated on this rig; allows skipping constant bones
+    /// on consecutive frames of the same clip when [`Self::post_touched`] is false.
+    pub(crate) last_single_clip: Option<(usize, u64)>,
+    /// Set by `PosePost` writers (`apply_global_sequences`, `apply_body_twist`) whenever they
+    /// mutate `locals`, ensuring the next evaluation restores any constant channels they touched.
+    pub post_touched: bool,
     /// Distance-LOD rate gate: when set for this frame, pose evaluation, global sequences, and
     /// model compose skip this rig while its clocks keep advancing.
     pub lod_skip: bool,
@@ -80,9 +95,13 @@ pub struct RigPose {
     pub(crate) model_version: u32,
     /// Bumped each time `finalize_rig_worlds` refreshes this rig's world pose or `last_root_affine`.
     pub(crate) world_version: u32,
-    /// Cached `(ibp_asset_id, all_pure_translation)` so `finalize_rig_worlds` avoids scanning all
-    /// ~150 inverse-bind-pose matrices every frame.
-    pub(crate) ibp_pure_t_cache: Option<(AssetId<bevy::mesh::skinning::SkinnedMeshInverseBindposes>, bool)>,
+    /// Cached `(ibp_asset_id, Some(pivots))` when all inverse bind poses are pure translations
+    /// (reading 16-byte `Vec3A` pivots instead of 64-byte `Mat4`s in `finalize_rig_worlds`), or
+    /// `None` when any matrix has rotation/scale.
+    pub(crate) ibp_pivots_cache: Option<(
+        AssetId<bevy::mesh::skinning::SkinnedMeshInverseBindposes>,
+        Option<Vec<bevy::math::Vec3A>>,
+    )>,
 }
 
 impl RigPose {
@@ -93,11 +112,16 @@ impl RigPose {
             .iter()
             .map(|j| Transform::from_translation(j.local_translation))
             .collect();
+        let parents: Vec<i16> = skeleton.joints.iter().map(|j| j.parent).collect();
+        let all_parent_sorted = parents
+            .iter()
+            .enumerate()
+            .all(|(i, &p)| p < 0 || (p as usize) < i);
         let mut rig = Self {
             joints_root,
             model: vec![Affine3A::IDENTITY; locals.len()],
             locals,
-            parents: skeleton.joints.iter().map(|j| j.parent).collect(),
+            parents,
             kinds: skeleton.joints.iter().map(|j| j.billboard).collect(),
             arms: skeleton.joints.iter().map(|j| j.parent_arm).collect(),
             binds: skeleton
@@ -115,8 +139,13 @@ impl RigPose {
                     )
             }),
             anchors: Vec::new(),
+            last_anchor_models: Vec::new(),
             anchor_transforms: Vec::new(),
             pose_dirty: true,
+            all_parent_sorted,
+            compose_from: 0,
+            last_single_clip: None,
+            post_touched: false,
             lod_skip: false,
             palette_scratch: Vec::new(),
             palette_origin: Vec3::ZERO,
@@ -132,10 +161,24 @@ impl RigPose {
             needs_finalize: false,
             model_version: 0,
             world_version: 0,
-            ibp_pure_t_cache: None,
+            ibp_pivots_cache: None,
         };
         rig.compose();
         rig
+    }
+
+    /// Mark a bone mutated by a `PosePost` writer (e.g. body twist) so the model compose includes
+    /// it and the next clip evaluation restores any constant channel it overwrote.
+    #[inline]
+    pub fn mark_post_bone_dirty(&mut self, bone: usize) {
+        let b = bone as u16;
+        if self.pose_dirty {
+            self.compose_from = self.compose_from.min(b);
+        } else {
+            self.compose_from = b;
+            self.pose_dirty = true;
+        }
+        self.post_touched = true;
     }
 
     /// Fold `locals` into `model`, the `flags & 0x7` arm included since the anchors are seated
@@ -143,6 +186,12 @@ impl RigPose {
     /// are parent-sorted; a malformed child whose parent follows it composes from the root.
     pub(crate) fn compose(&mut self) {
         self.model_version = self.model_version.wrapping_add(1);
+        let start = if self.all_parent_sorted {
+            (self.compose_from as usize).min(self.locals.len())
+        } else {
+            0
+        };
+        self.compose_from = 0;
         #[inline(always)]
         fn mul_local(parent: Affine3A, tf: &Transform) -> Affine3A {
             if tf.rotation == Quat::IDENTITY && tf.scale == Vec3::ONE {
@@ -169,7 +218,7 @@ impl RigPose {
             }
         }
         if !self.has_parent_arm {
-            for i in 0..self.locals.len() {
+            for i in start..self.locals.len() {
                 let tf = &self.locals[i];
                 let p = self.parents[i];
                 self.model[i] = if p >= 0 && (p as usize) < i {
@@ -180,7 +229,7 @@ impl RigPose {
             }
             return;
         }
-        for i in 0..self.locals.len() {
+        for i in start..self.locals.len() {
             let tf = &self.locals[i];
             let p = self.parents[i];
             let has_parent = p >= 0 && (p as usize) < i;
@@ -357,6 +406,7 @@ fn evaluate_rig_poses(
             }
             if active.is_empty() {
                 rig.last_eval_len = 0;
+                rig.last_single_clip = None;
                 return;
             }
             // Skip re-sampling clamped/corpse/paused rigs (including weapon-holding rigs with
@@ -364,6 +414,7 @@ fn evaluate_rig_poses(
             if active.len() <= 4 {
                 let same = rig.last_eval_len as usize == active.len()
                     && !rig.pose_dirty
+                    && !rig.post_touched
                     && active.iter().enumerate().all(|(i, a)| {
                         let w = if active.len() == 1 {
                             0
@@ -387,71 +438,126 @@ fn evaluate_rig_poses(
             } else {
                 rig.last_eval_len = 0;
             }
+            let was_dirty = rig.pose_dirty;
+            let mut min_dirty = u16::MAX;
             match active {
                 [one] => {
-                    let bones = &src.clips[one.clip].bones;
+                    let clip = &src.clips[one.clip];
+                    let same_clip =
+                        rig.last_single_clip == Some((one.clip, one.mask)) && !rig.post_touched;
+                    rig.last_single_clip = Some((one.clip, one.mask));
+                    rig.post_touched = false;
                     let mut any_changed = false;
-                    if one.mask == 0 {
-                        for pb in bones {
-                            let Some(tf) = rig.locals.get_mut(pb.bone as usize) else {
-                                continue;
-                            };
-                            if let Some(v) = pb.translation.sample(one.seek) {
-                                if tf.translation != v {
-                                    tf.translation = v;
-                                    any_changed = true;
-                                }
-                            }
-                            if let Some(v) = pb.rotation.sample(one.seek) {
-                                if tf.rotation != v {
-                                    tf.rotation = v;
-                                    any_changed = true;
-                                }
-                            }
-                            if let Some(v) = pb.scale.sample(one.seek) {
-                                if tf.scale != v {
-                                    tf.scale = v;
-                                    any_changed = true;
-                                }
+                    #[inline(always)]
+                    fn apply_bone(
+                        clip: &benilla_assets::PoseClip,
+                        pb: &benilla_assets::FlatPoseBone,
+                        seek: f32,
+                        locals: &mut [Transform],
+                        any_changed: &mut bool,
+                        min_dirty: &mut u16,
+                    ) {
+                        let Some(tf) = locals.get_mut(pb.bone as usize) else {
+                            return;
+                        };
+                        let mut touched = false;
+                        if let Some(v) = clip.sample_vec3(pb.translation, seek) {
+                            if tf.translation != v {
+                                tf.translation = v;
+                                touched = true;
                             }
                         }
+                        if let Some(v) = clip.sample_quat(pb.rotation, seek) {
+                            if tf.rotation != v {
+                                tf.rotation = v;
+                                touched = true;
+                            }
+                        }
+                        if let Some(v) = clip.sample_vec3(pb.scale, seek) {
+                            if tf.scale != v {
+                                tf.scale = v;
+                                touched = true;
+                            }
+                        }
+                        if touched {
+                            *any_changed = true;
+                            *min_dirty = (*min_dirty).min(pb.bone);
+                        }
+                    }
+                    if same_clip {
+                        if one.mask == 0 {
+                            for &idx in &clip.animated_bones {
+                                apply_bone(
+                                    clip,
+                                    &clip.bones[idx as usize],
+                                    one.seek,
+                                    &mut rig.locals,
+                                    &mut any_changed,
+                                    &mut min_dirty,
+                                );
+                            }
+                        } else {
+                            for &idx in &clip.animated_bones {
+                                let pb = &clip.bones[idx as usize];
+                                if src.bone_masks.get(pb.bone as usize).copied().unwrap_or(0)
+                                    & one.mask
+                                    != 0
+                                {
+                                    continue;
+                                }
+                                apply_bone(
+                                    clip,
+                                    pb,
+                                    one.seek,
+                                    &mut rig.locals,
+                                    &mut any_changed,
+                                    &mut min_dirty,
+                                );
+                            }
+                        }
+                    } else if one.mask == 0 {
+                        for pb in &clip.bones {
+                            apply_bone(
+                                clip,
+                                pb,
+                                one.seek,
+                                &mut rig.locals,
+                                &mut any_changed,
+                                &mut min_dirty,
+                            );
+                        }
                     } else {
-                        for pb in bones {
+                        for pb in &clip.bones {
                             if src.bone_masks.get(pb.bone as usize).copied().unwrap_or(0)
                                 & one.mask
                                 != 0
                             {
                                 continue;
                             }
-                            let Some(tf) = rig.locals.get_mut(pb.bone as usize) else {
-                                continue;
-                            };
-                            if let Some(v) = pb.translation.sample(one.seek) {
-                                if tf.translation != v {
-                                    tf.translation = v;
-                                    any_changed = true;
-                                }
-                            }
-                            if let Some(v) = pb.rotation.sample(one.seek) {
-                                if tf.rotation != v {
-                                    tf.rotation = v;
-                                    any_changed = true;
-                                }
-                            }
-                            if let Some(v) = pb.scale.sample(one.seek) {
-                                if tf.scale != v {
-                                    tf.scale = v;
-                                    any_changed = true;
-                                }
-                            }
+                            apply_bone(
+                                clip,
+                                pb,
+                                one.seek,
+                                &mut rig.locals,
+                                &mut any_changed,
+                                &mut min_dirty,
+                            );
                         }
                     }
                     if any_changed {
+                        if !was_dirty {
+                            rig.compose_from = min_dirty;
+                        }
                         rig.pose_dirty = true;
                     }
                 }
                 many => {
-                    if blend_rig(src, many, &mut rig) {
+                    rig.last_single_clip = None;
+                    rig.post_touched = false;
+                    if let Some(first_dirty) = blend_rig(src, many, &mut rig) {
+                        if !was_dirty {
+                            rig.compose_from = first_dirty;
+                        }
                         rig.pose_dirty = true;
                     }
                 }
@@ -463,9 +569,9 @@ fn evaluate_rig_poses(
 /// Fast-paths the common character case (1 unmasked base clip + 1..N single-bit masked overlays
 /// such as `hand_close`): writes the ~95% of bones masked out by every overlay directly from the
 /// base clip in a single scan while recording the ~5–15 unmasked base indices for the exact
-/// node-ordered blend, and tracks `any_changed` so constant overlays never spuriously dirty poses.
-fn blend_rig(src: &PoseSource, active: &mut [Active], rig: &mut RigPose) -> bool {
-    let mut any_changed = false;
+/// node-ordered blend, and tracks `min_dirty` so constant overlays never spuriously dirty poses.
+fn blend_rig(src: &PoseSource, active: &mut [Active], rig: &mut RigPose) -> Option<u16> {
+    let mut min_dirty = u16::MAX;
     if let Some(base_idx) = active.iter().position(|a| a.mask == 0) {
         if active
             .iter()
@@ -474,9 +580,9 @@ fn blend_rig(src: &PoseSource, active: &mut [Active], rig: &mut RigPose) -> bool
         {
             let combined_mask = active.iter().fold(0u64, |acc, a| acc | a.mask);
             if combined_mask != 0 {
-                let base_clip = active[base_idx].clip;
+                let base_clip = &src.clips[active[base_idx].clip];
                 let base_seek = active[base_idx].seek;
-                let base_bones = &src.clips[base_clip].bones;
+                let base_bones = &base_clip.bones;
                 // Collect indices of base bones touched by at least one overlay during the single
                 // pass over `base_bones`, avoiding a second full scan of ~150 base bones.
                 let mut base_unmasked_stack = [0usize; 32];
@@ -487,23 +593,27 @@ fn blend_rig(src: &PoseSource, active: &mut [Active], rig: &mut RigPose) -> bool
                     let bm = src.bone_masks.get(b).copied().unwrap_or(0);
                     if (bm & combined_mask) == combined_mask {
                         if let Some(tf) = rig.locals.get_mut(b) {
-                            if let Some(v) = pb.translation.sample(base_seek) {
+                            let mut touched = false;
+                            if let Some(v) = base_clip.sample_vec3(pb.translation, base_seek) {
                                 if tf.translation != v {
                                     tf.translation = v;
-                                    any_changed = true;
+                                    touched = true;
                                 }
                             }
-                            if let Some(v) = pb.rotation.sample(base_seek) {
+                            if let Some(v) = base_clip.sample_quat(pb.rotation, base_seek) {
                                 if tf.rotation != v {
                                     tf.rotation = v;
-                                    any_changed = true;
+                                    touched = true;
                                 }
                             }
-                            if let Some(v) = pb.scale.sample(base_seek) {
+                            if let Some(v) = base_clip.sample_vec3(pb.scale, base_seek) {
                                 if tf.scale != v {
                                     tf.scale = v;
-                                    any_changed = true;
+                                    touched = true;
                                 }
+                            }
+                            if touched {
+                                min_dirty = min_dirty.min(pb.bone);
                             }
                         }
                     } else if let Some(ref mut v) = base_unmasked_spill {
@@ -567,12 +677,25 @@ fn blend_rig(src: &PoseSource, active: &mut [Active], rig: &mut RigPose) -> bool
                                 continue;
                             }
                             base_pos += 1;
-                            fold(&mut translation, pb.translation.sample(a.seek), a.weight);
-                            fold(&mut rotation, pb.rotation.sample(a.seek), a.weight);
-                            fold(&mut scale, pb.scale.sample(a.seek), a.weight);
+                            fold(
+                                &mut translation,
+                                base_clip.sample_vec3(pb.translation, a.seek),
+                                a.weight,
+                            );
+                            fold(
+                                &mut rotation,
+                                base_clip.sample_quat(pb.rotation, a.seek),
+                                a.weight,
+                            );
+                            fold(
+                                &mut scale,
+                                base_clip.sample_vec3(pb.scale, a.seek),
+                                a.weight,
+                            );
                             continue;
                         }
-                        let bones = &src.clips[a.clip].bones;
+                        let clip = &src.clips[a.clip];
+                        let bones = &clip.bones;
                         let Some(pb) = bones.get(a.cursor).filter(|b| b.bone == bone) else {
                             continue;
                         };
@@ -592,9 +715,17 @@ fn blend_rig(src: &PoseSource, active: &mut [Active], rig: &mut RigPose) -> bool
                         if bone_mask & a.mask != 0 {
                             continue;
                         }
-                        fold(&mut translation, pb.translation.sample(a.seek), a.weight);
-                        fold(&mut rotation, pb.rotation.sample(a.seek), a.weight);
-                        fold(&mut scale, pb.scale.sample(a.seek), a.weight);
+                        fold(
+                            &mut translation,
+                            clip.sample_vec3(pb.translation, a.seek),
+                            a.weight,
+                        );
+                        fold(
+                            &mut rotation,
+                            clip.sample_quat(pb.rotation, a.seek),
+                            a.weight,
+                        );
+                        fold(&mut scale, clip.sample_vec3(pb.scale, a.seek), a.weight);
                     }
                     if translation.is_none() && rotation.is_none() && scale.is_none() {
                         continue;
@@ -602,26 +733,30 @@ fn blend_rig(src: &PoseSource, active: &mut [Active], rig: &mut RigPose) -> bool
                     let Some(tf) = rig.locals.get_mut(bone as usize) else {
                         continue;
                     };
+                    let mut touched = false;
                     if let Some((v, _)) = translation {
                         if tf.translation != v {
                             tf.translation = v;
-                            any_changed = true;
+                            touched = true;
                         }
                     }
                     if let Some((v, _)) = rotation {
                         if tf.rotation != v {
                             tf.rotation = v;
-                            any_changed = true;
+                            touched = true;
                         }
                     }
                     if let Some((v, _)) = scale {
                         if tf.scale != v {
                             tf.scale = v;
-                            any_changed = true;
+                            touched = true;
                         }
                     }
+                    if touched {
+                        min_dirty = min_dirty.min(bone);
+                    }
                 }
-                return any_changed;
+                return (min_dirty != u16::MAX).then_some(min_dirty);
             }
         }
     }
@@ -635,20 +770,25 @@ fn blend_rig(src: &PoseSource, active: &mut [Active], rig: &mut RigPose) -> bool
         let mut rotation: Option<(Quat, f32)> = None;
         let mut scale: Option<(Vec3, f32)> = None;
         for a in active.iter_mut() {
-            let Some(pb) = src.clips[a.clip]
-                .bones
-                .get(a.cursor)
-                .filter(|b| b.bone == bone)
-            else {
+            let clip = &src.clips[a.clip];
+            let Some(pb) = clip.bones.get(a.cursor).filter(|b| b.bone == bone) else {
                 continue;
             };
             a.cursor += 1;
             if bone_mask & a.mask != 0 {
                 continue; // masked out: no contribution, but the cursor advanced
             }
-            fold(&mut translation, pb.translation.sample(a.seek), a.weight);
-            fold(&mut rotation, pb.rotation.sample(a.seek), a.weight);
-            fold(&mut scale, pb.scale.sample(a.seek), a.weight);
+            fold(
+                &mut translation,
+                clip.sample_vec3(pb.translation, a.seek),
+                a.weight,
+            );
+            fold(
+                &mut rotation,
+                clip.sample_quat(pb.rotation, a.seek),
+                a.weight,
+            );
+            fold(&mut scale, clip.sample_vec3(pb.scale, a.seek), a.weight);
         }
         if translation.is_none() && rotation.is_none() && scale.is_none() {
             continue;
@@ -656,26 +796,30 @@ fn blend_rig(src: &PoseSource, active: &mut [Active], rig: &mut RigPose) -> bool
         let Some(tf) = rig.locals.get_mut(bone as usize) else {
             continue;
         };
+        let mut touched = false;
         if let Some((v, _)) = translation {
             if tf.translation != v {
                 tf.translation = v;
-                any_changed = true;
+                touched = true;
             }
         }
         if let Some((v, _)) = rotation {
             if tf.rotation != v {
                 tf.rotation = v;
-                any_changed = true;
+                touched = true;
             }
         }
         if let Some((v, _)) = scale {
             if tf.scale != v {
                 tf.scale = v;
-                any_changed = true;
+                touched = true;
             }
         }
+        if touched {
+            min_dirty = min_dirty.min(bone);
+        }
     }
-    any_changed
+    (min_dirty != u16::MAX).then_some(min_dirty)
 }
 
 /// Bevy's blend register: the first contribution lands whole, each later one at `w / total`.

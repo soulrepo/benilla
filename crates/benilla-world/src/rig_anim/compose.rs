@@ -32,7 +32,7 @@ fn compose_rig_models(
 ) {
     // Parallel with fixed small batches so 150-bone players spread evenly across threads.
     rigs.par_iter_mut()
-        .batching_strategy(bevy::ecs::batching::BatchingStrategy::fixed(16))
+        .batching_strategy(bevy::ecs::batching::BatchingStrategy::fixed(8))
         .for_each(|rig| {
         if !rig.pose_dirty || rig.lod_skip {
             return;
@@ -40,10 +40,17 @@ fn compose_rig_models(
         let rig = rig.into_inner();
         rig.compose();
         rig.anchor_transforms.clear();
-        for &(bone, anchor) in &rig.anchors {
-            let Some(m) = rig.model.get(bone as usize) else {
+        if rig.last_anchor_models.len() < rig.anchors.len() {
+            rig.last_anchor_models.resize(rig.anchors.len(), None);
+        }
+        for (i, &(bone, anchor)) in rig.anchors.iter().enumerate() {
+            let Some(&m) = rig.model.get(bone as usize) else {
                 continue;
             };
+            if rig.last_anchor_models[i] == Some(m) {
+                continue;
+            }
+            rig.last_anchor_models[i] = Some(m);
             let (scale, rotation, translation) = m.to_scale_rotation_translation();
             rig.anchor_transforms.push((
                 anchor,
@@ -350,30 +357,49 @@ pub fn finalize_rig_worlds(
                 let row_count = 3 * n;
                 rig.palette_scratch.resize(row_count, [0.0; 4]);
                 let ibp_id = skin.ibp.id();
-                let all_pure_t = match rig.ibp_pure_t_cache {
-                    Some((id, cached)) if id == ibp_id => cached,
-                    _ => {
-                        let v = ibp[..n].iter().all(|m| {
-                            m.x_axis == Vec4::X && m.y_axis == Vec4::Y && m.z_axis == Vec4::Z
-                        });
-                        rig.ibp_pure_t_cache = Some((ibp_id, v));
-                        v
-                    }
-                };
+                let cache_valid = rig
+                    .ibp_pivots_cache
+                    .as_ref()
+                    .is_some_and(|(id, piv)| *id == ibp_id && piv.as_ref().is_none_or(|v| v.len() >= n));
+                if !cache_valid {
+                    let all_pure_t = ibp[..n].iter().all(|m| {
+                        m.x_axis == Vec4::X && m.y_axis == Vec4::Y && m.z_axis == Vec4::Z
+                    });
+                    let pivots = all_pure_t.then(|| {
+                        ibp[..n]
+                            .iter()
+                            .map(|m| bevy::math::Vec3A::from(m.w_axis.truncate()))
+                            .collect()
+                    });
+                    rig.ibp_pivots_cache = Some((ibp_id, pivots));
+                }
                 let zero_root_t = root_rel_aff.translation == bevy::math::Vec3A::ZERO;
-                if all_pure_t && zero_root_t {
-                    let root_m3 = root_rel_aff.matrix3;
-                    for ((dst, &model_m), ibp_m) in rig.palette_scratch[..row_count]
-                        .chunks_exact_mut(3)
-                        .zip(&rig.model[..n])
-                        .zip(&ibp[..n])
-                    {
-                        let m3 = root_m3 * model_m.matrix3;
-                        let t = root_m3 * model_m.translation
-                            + m3 * bevy::math::Vec3A::from(ibp_m.w_axis.truncate());
-                        dst[0] = [m3.x_axis.x, m3.y_axis.x, m3.z_axis.x, t.x];
-                        dst[1] = [m3.x_axis.y, m3.y_axis.y, m3.z_axis.y, t.y];
-                        dst[2] = [m3.x_axis.z, m3.y_axis.z, m3.z_axis.z, t.z];
+                if zero_root_t {
+                    if let Some((_, Some(pivots))) = rig.ibp_pivots_cache.as_ref() {
+                        let root_m3 = root_rel_aff.matrix3;
+                        for ((dst, &model_m), &piv) in rig.palette_scratch[..row_count]
+                            .chunks_exact_mut(3)
+                            .zip(&rig.model[..n])
+                            .zip(&pivots[..n])
+                        {
+                            let m3 = root_m3 * model_m.matrix3;
+                            let t = root_m3 * model_m.translation + m3 * piv;
+                            dst[0] = [m3.x_axis.x, m3.y_axis.x, m3.z_axis.x, t.x];
+                            dst[1] = [m3.x_axis.y, m3.y_axis.y, m3.z_axis.y, t.y];
+                            dst[2] = [m3.x_axis.z, m3.y_axis.z, m3.z_axis.z, t.z];
+                        }
+                    } else {
+                        for ((dst, &model_m), ibp_m) in rig.palette_scratch[..row_count]
+                            .chunks_exact_mut(3)
+                            .zip(&rig.model[..n])
+                            .zip(&ibp[..n])
+                        {
+                            let m = mul_ibp(root_rel_aff * model_m, ibp_m);
+                            let (m3, t) = (m.matrix3, m.translation);
+                            dst[0] = [m3.x_axis.x, m3.y_axis.x, m3.z_axis.x, t.x];
+                            dst[1] = [m3.x_axis.y, m3.y_axis.y, m3.z_axis.y, t.y];
+                            dst[2] = [m3.x_axis.z, m3.y_axis.z, m3.z_axis.z, t.z];
+                        }
                     }
                 } else {
                     for ((dst, &model_m), ibp_m) in rig.palette_scratch[..row_count]
@@ -409,28 +435,33 @@ pub fn finalize_rig_worlds(
                         let row_count = 3 * n;
                         rig.palette_scratch.resize(row_count, [0.0; 4]);
                         let ibp_id = skin.ibp.id();
-                        let all_pure_t = match rig.ibp_pure_t_cache {
-                            Some((id, cached)) if id == ibp_id => cached,
-                            _ => {
-                                let v = ibp[..n].iter().all(|m| {
-                                    m.x_axis == Vec4::X
-                                        && m.y_axis == Vec4::Y
-                                        && m.z_axis == Vec4::Z
-                                });
-                                rig.ibp_pure_t_cache = Some((ibp_id, v));
-                                v
-                            }
-                        };
-                        if all_pure_t {
-                            for ((dst, world_g), ibp_m) in rig.palette_scratch[..row_count]
+                        let cache_valid = rig
+                            .ibp_pivots_cache
+                            .as_ref()
+                            .is_some_and(|(id, piv)| *id == ibp_id && piv.as_ref().is_none_or(|v| v.len() >= n));
+                        if !cache_valid {
+                            let all_pure_t = ibp[..n].iter().all(|m| {
+                                m.x_axis == Vec4::X
+                                    && m.y_axis == Vec4::Y
+                                    && m.z_axis == Vec4::Z
+                            });
+                            let pivots = all_pure_t.then(|| {
+                                ibp[..n]
+                                    .iter()
+                                    .map(|m| bevy::math::Vec3A::from(m.w_axis.truncate()))
+                                    .collect()
+                            });
+                            rig.ibp_pivots_cache = Some((ibp_id, pivots));
+                        }
+                        if let Some((_, Some(pivots))) = rig.ibp_pivots_cache.as_ref() {
+                            for ((dst, world_g), &piv) in rig.palette_scratch[..row_count]
                                 .chunks_exact_mut(3)
                                 .zip(&rig.worlds_scratch[..n])
-                                .zip(&ibp[..n])
+                                .zip(&pivots[..n])
                             {
                                 let m = world_g.affine();
                                 let m3 = m.matrix3;
-                                let t = m.translation
-                                    + m3 * bevy::math::Vec3A::from(ibp_m.w_axis.truncate());
+                                let t = m.translation + m3 * piv;
                                 dst[0] = [m3.x_axis.x, m3.y_axis.x, m3.z_axis.x, t.x];
                                 dst[1] = [m3.x_axis.y, m3.y_axis.y, m3.z_axis.y, t.y];
                                 dst[2] = [m3.x_axis.z, m3.y_axis.z, m3.z_axis.z, t.z];

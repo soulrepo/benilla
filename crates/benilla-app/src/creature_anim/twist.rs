@@ -167,7 +167,7 @@ pub(super) fn apply_body_twist(
                 if let Ok(mut rig) = rigs.get_mut(unit) {
                     if let Some(t) = rig.locals.get_mut(bone) {
                         t.rotation = out;
-                        rig.pose_dirty = true;
+                        rig.mark_post_bone_dirty(bone);
                     }
                 }
             }

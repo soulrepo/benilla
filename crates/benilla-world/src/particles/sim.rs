@@ -185,6 +185,7 @@ fn drive_child(
                 vel,
                 age: birth_age(child.def.burst(), dt, &mut child.rng),
                 life: now.lifespan,
+                inv_life: 1.0 / now.lifespan,
                 phase,
                 fresh: true,
             });
@@ -329,9 +330,10 @@ impl WaterInterleave<'_, '_> {
         self.index.is_changed()
     }
 
-    /// Any entity's WMO room verdict changed this frame.
-    pub(crate) fn rooms_changed(&self) -> bool {
-        !self.changed_rooms.is_empty()
+    /// Whether `entity`'s WMO room verdict changed this frame.
+    #[inline]
+    pub(crate) fn room_changed(&self, entity: Entity) -> bool {
+        self.changed_rooms.contains(entity)
     }
 
     /// True when no water surface's wet-footprint XY box overlaps `point_world`'s `(x, y)` column.
@@ -457,6 +459,18 @@ pub(crate) struct ParticleWorker {
     depth_scratch: DepthScratch,
 }
 
+/// Pre-collected booth camera data for [`step_emitter`], avoiding ECS query iteration and
+/// quaternion decomposition on every booth-layered emitter.
+pub(crate) struct CachedBoothCam {
+    entity: Entity,
+    pos: Vec3,
+    right: Vec3,
+    up: Vec3,
+    layers: RenderLayers,
+    is_active: bool,
+    throttled: bool,
+}
+
 /// Shared read-only frame inputs for [`step_emitter`].
 struct SimCtx<'a, 'w, 's> {
     world_cam: Entity,
@@ -479,29 +493,12 @@ struct SimCtx<'a, 'w, 's> {
     interleave: &'a WaterInterleave<'w, 's>,
     eye_submerged: bool,
     water_surfaces_changed: bool,
-    water_rooms_changed: bool,
     owners: &'a Owners<'w, 's>,
     has_ride_frames: bool,
     images: &'a Assets<Image>,
     spatial: &'a SpatialQuery<'w, 's>,
     owner_mul: &'a OwnerMultipliers<'w, 's>,
-    booth_cams: &'a Query<
-        'w,
-        's,
-        (
-            Entity,
-            &'static GlobalTransform,
-            &'static RenderLayers,
-            &'static Camera,
-            Has<super::ViewThrottled>,
-        ),
-        (
-            With<Camera3d>,
-            Without<WorldCamera>,
-            Without<ParticleEmitter>,
-            Without<ChildDraw>,
-        ),
-    >,
+    booth_cams: &'a [CachedBoothCam],
     hosts: &'a Query<'w, 's, (&'static AnimationPlayer, &'static benilla_assets::ModelAnimations)>,
 }
 
@@ -584,8 +581,12 @@ pub(super) fn simulate_particles(
     // A hosted emitter's sequence: its host's live `AnimationPlayer` slot and clip time.
     hosts: Query<(&'static AnimationPlayer, &'static benilla_assets::ModelAnimations)>,
     mut dumps: super::dumps::Dumps,
-    mut workers: Local<bevy::utils::Parallel<ParticleWorker>>,
+    mut locals: (
+        Local<Vec<CachedBoothCam>>,
+        Local<bevy::utils::Parallel<ParticleWorker>>,
+    ),
 ) {
+    let (booth_cam_cache, workers) = (&mut locals.0, &mut locals.1);
     let (time, tuning) = clock;
     let Ok((world_cam, cam_tf, frustum, camera, projection, cam_local)) = cam.single() else {
         return;
@@ -614,6 +615,20 @@ pub(super) fn simulate_particles(
     let dump_frame = dumps.depth_frame(time.elapsed_secs());
     let emit_dump = dumps.emit.due(time.elapsed_secs());
 
+    booth_cam_cache.clear();
+    for (entity, tf, layers, camera, throttled) in &booth_cams {
+        let (_, rot, _) = tf.to_scale_rotation_translation();
+        booth_cam_cache.push(CachedBoothCam {
+            entity,
+            pos: tf.translation(),
+            right: rot * Vec3::X,
+            up: rot * Vec3::Y,
+            layers: layers.clone(),
+            is_active: camera.is_active,
+            throttled,
+        });
+    }
+
     let ctx = SimCtx {
         world_cam,
         cam_tf: &cam_tf,
@@ -635,13 +650,12 @@ pub(super) fn simulate_particles(
         interleave: &interleave,
         eye_submerged: interleave.eye_submerged(),
         water_surfaces_changed: interleave.surfaces_changed(),
-        water_rooms_changed: interleave.rooms_changed(),
         owners: &owners,
         has_ride_frames: !owners.ride_holders.is_empty(),
         images: &images,
         spatial: &spatial,
         owner_mul: &owner_mul,
-        booth_cams: &booth_cams,
+        booth_cams: &booth_cam_cache,
         hosts: &hosts,
     };
 
@@ -657,7 +671,7 @@ pub(super) fn simulate_particles(
     if dump_frame.is_none() && !emit_dump {
         emitters
             .par_iter_mut()
-            .batching_strategy(bevy::ecs::batching::BatchingStrategy::fixed(32))
+            .batching_strategy(bevy::ecs::batching::BatchingStrategy::fixed(8))
             .for_each_init(
                 || workers.borrow_local_mut(),
                 |worker, item| {
@@ -718,11 +732,11 @@ fn step_emitter(
     // emitter's booth camera, else the world camera.
     let booth = layers
         .filter(|l| !l.intersects(&RenderLayers::default()))
-        .and_then(|l| ctx.booth_cams.iter().find(|(_, _, cl, ..)| cl.intersects(l)));
+        .and_then(|l| ctx.booth_cams.iter().find(|c| c.layers.intersects(l)));
     let is_booth = booth.is_some();
     // A frozen scene holds pool and age, pushes no quads, and hides model instances once.
     if scene_frozen(
-        booth.map(|(_, _, _, c, throttled)| (c.is_active, throttled)),
+        booth.map(|c| (c.is_active, c.throttled)),
         emitter.frozen,
         emitter.draining,
     ) {
@@ -740,10 +754,7 @@ fn step_emitter(
         emitter.gated = false;
     }
     let (draw_cam, e_cam_pos, e_right, e_up) = match booth {
-        Some((cam_entity, tf, ..)) => {
-            let (_, rot, _) = tf.to_scale_rotation_translation();
-            (cam_entity, tf.translation(), rot * Vec3::X, rot * Vec3::Y)
-        }
+        Some(c) => (c.entity, c.pos, c.right, c.up),
         None => (ctx.world_cam, ctx.cam_pos, ctx.cam_right, ctx.cam_up),
     };
     // The draw-set gate: the reference ticks an emitter only while its owner doodad is in the
@@ -1035,6 +1046,11 @@ fn step_emitter(
     *alpha = alpha_src.map_or(1.0, |e| ctx.owner_mul.alpha(e)) * fade_alpha;
     // The model's live translation, or the last known while the pool drains (reused as `water_gt`).
     let water_gt = match *anchor {
+        Some(a) if *owner == Some(a) && owner_gt.is_some() => {
+            let g = owner_gt.unwrap();
+            *anchor_pos = g.translation();
+            Some(g)
+        }
         Some(a) => match ctx.owners.transforms.get(a) {
             Ok(gt) => {
                 let g = *gt;
@@ -1359,6 +1375,7 @@ fn step_emitter(
                 vel,
                 age: birth_age(def.burst(), dt, rng),
                 life: now.lifespan,
+                inv_life: 1.0 / now.lifespan,
                 phase,
                 fresh: true,
             });
@@ -1449,7 +1466,7 @@ fn step_emitter(
             Some(gt) => gt.transform_point(water_bound.0),
             None => placement_pos,
         };
-        let rooms_dirty = water_model.is_some() && ctx.water_rooms_changed;
+        let rooms_dirty = water_model.is_some_and(|m| ctx.interleave.room_changed(m));
         if let Some((cached_pos, cached_eye, cached_far)) = *water_side_cache {
             if !ctx.water_surfaces_changed
                 && !rooms_dirty
@@ -1857,6 +1874,7 @@ mod tests {
             vel,
             age: 0.0,
             life: 10.0,
+            inv_life: 0.1,
             phase: 0,
             fresh: false,
         }

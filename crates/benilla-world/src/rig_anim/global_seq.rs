@@ -173,6 +173,8 @@ fn apply_global_sequences(
             }
             if any_changed {
                 rig.pose_dirty = true;
+                rig.post_touched = true;
+                rig.compose_from = 0;
             }
         });
     // Legacy joint-entity drives (effects, tests).

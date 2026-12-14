@@ -128,7 +128,7 @@ pub(super) fn particle_half(
     size_scale: f32,
 ) -> f32 {
     let noise = twinkle_noise(def.twinkle_speed, p.age, p.phase);
-    let u_age = (p.age / p.life).clamp(0.0, 1.0);
+    let u_age = (p.age * p.inv_life).clamp(0.0, 1.0);
     let scale = if def.scale_size_by_instance() {
         placement.scale.x.max(1e-4)
     } else {
@@ -293,50 +293,89 @@ pub(super) fn expand_quads(
         let u_scaled = head_base_u * scale;
         let frame_alpha = frame.alpha;
         let spin = def.spin;
-        for p in particles {
-            let u_age = (p.age / p.life).clamp(0.0, 1.0);
-            let ol = over_life.sample(u_age);
-            let mut rgba = ol.color;
-            rgba[3] *= frame_alpha;
-            let center = match model_to_world {
-                Some(m) => m.transform_point3(p.pos),
-                None => p.pos - cam_origin,
-            };
-            let (r, u) = if spin != 0.0 {
+        if spin == 0.0 {
+            for p in particles {
+                let u_age = (p.age * p.inv_life).clamp(0.0, 1.0);
+                let ol = over_life.sample(u_age);
+                let mut rgba = ol.color;
+                rgba[3] *= frame_alpha;
+                let center = match model_to_world {
+                    Some(m) => m.transform_point3(p.pos),
+                    None => p.pos - cam_origin,
+                };
+                let r = r_scaled * ol.size;
+                let u = u_scaled * ol.size;
+                let ((u0, u1), (v0, v1)) = cell_uv(ol.head_cell);
+                let c0 = center - r - u;
+                let c1 = center + r - u;
+                let c2 = center + r + u;
+                let c3 = center - r + u;
+                out.extend_from_slice(&[
+                    EffectVertex {
+                        pos: c0.to_array(),
+                        uv: [u0, v1],
+                        color: rgba,
+                    },
+                    EffectVertex {
+                        pos: c1.to_array(),
+                        uv: [u1, v1],
+                        color: rgba,
+                    },
+                    EffectVertex {
+                        pos: c2.to_array(),
+                        uv: [u1, v0],
+                        color: rgba,
+                    },
+                    EffectVertex {
+                        pos: c3.to_array(),
+                        uv: [u0, v0],
+                        color: rgba,
+                    },
+                ]);
+            }
+        } else {
+            for p in particles {
+                let u_age = (p.age * p.inv_life).clamp(0.0, 1.0);
+                let ol = over_life.sample(u_age);
+                let mut rgba = ol.color;
+                rgba[3] *= frame_alpha;
+                let center = match model_to_world {
+                    Some(m) => m.transform_point3(p.pos),
+                    None => p.pos - cam_origin,
+                };
                 let (sa, ca) = spin_angle(spin, p.age, p.phase).sin_cos();
                 let rs = r_scaled * ol.size;
                 let us = u_scaled * ol.size;
-                (rs * ca + us * sa, us * ca - rs * sa)
-            } else {
-                (r_scaled * ol.size, u_scaled * ol.size)
-            };
-            let ((u0, u1), (v0, v1)) = cell_uv(ol.head_cell);
-            let c0 = center - r - u;
-            let c1 = center + r - u;
-            let c2 = center + r + u;
-            let c3 = center - r + u;
-            out.extend_from_slice(&[
-                EffectVertex {
-                    pos: c0.to_array(),
-                    uv: [u0, v1],
-                    color: rgba,
-                },
-                EffectVertex {
-                    pos: c1.to_array(),
-                    uv: [u1, v1],
-                    color: rgba,
-                },
-                EffectVertex {
-                    pos: c2.to_array(),
-                    uv: [u1, v0],
-                    color: rgba,
-                },
-                EffectVertex {
-                    pos: c3.to_array(),
-                    uv: [u0, v0],
-                    color: rgba,
-                },
-            ]);
+                let r = rs * ca + us * sa;
+                let u = us * ca - rs * sa;
+                let ((u0, u1), (v0, v1)) = cell_uv(ol.head_cell);
+                let c0 = center - r - u;
+                let c1 = center + r - u;
+                let c2 = center + r + u;
+                let c3 = center - r + u;
+                out.extend_from_slice(&[
+                    EffectVertex {
+                        pos: c0.to_array(),
+                        uv: [u0, v1],
+                        color: rgba,
+                    },
+                    EffectVertex {
+                        pos: c1.to_array(),
+                        uv: [u1, v1],
+                        color: rgba,
+                    },
+                    EffectVertex {
+                        pos: c2.to_array(),
+                        uv: [u1, v0],
+                        color: rgba,
+                    },
+                    EffectVertex {
+                        pos: c3.to_array(),
+                        uv: [u0, v0],
+                        color: rgba,
+                    },
+                ]);
+            }
         }
         return;
     }
@@ -360,7 +399,7 @@ pub(super) fn expand_quads(
         } else {
             1.0
         };
-        let u_age = (p.age / p.life).clamp(0.0, 1.0);
+        let u_age = (p.age * p.inv_life).clamp(0.0, 1.0);
         let ol = over_life.sample(u_age);
         let (mut rgba, size) = (ol.color, ol.size);
         // The model's render alpha scales alpha alone, never RGB (`0x7b9b10`, the `0x7b9b42` fmul).
@@ -525,6 +564,7 @@ mod tests {
             vel: Vec3::ZERO,
             age: 0.0,
             life: 1.0,
+            inv_life: 1.0,
             phase: 0,
             fresh: false,
         };
@@ -573,6 +613,7 @@ mod tests {
             vel: Vec3::ZERO,
             age: 0.0,
             life: 1.0,
+            inv_life: 1.0,
             phase: 0,
             fresh: false,
         };
@@ -618,6 +659,7 @@ mod tests {
             vel: Vec3::ZERO,
             age: 0.0,
             life: 1.0,
+            inv_life: 1.0,
             phase: 0,
             fresh: false,
         }];

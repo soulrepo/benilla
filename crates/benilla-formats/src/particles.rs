@@ -108,14 +108,18 @@ pub struct OverLifeSample {
     pub tail_cell: u16,
 }
 
-/// Precomputed reciprocals for sampling one [`OverLife`] across a particle pool without per-particle
-/// divisions or unused head/tail cell sampling.
+/// Precomputed reciprocals and segment deltas for sampling one [`OverLife`] across a particle pool
+/// without per-particle divisions, subtractions, or unused head/tail cell sampling.
 #[derive(Debug, Clone, Copy)]
 pub struct OverLifeStepper<'a> {
     over_life: &'a OverLife,
     mid: f32,
     inv_mid: f32,
     inv_rest: f32,
+    c0: [[f32; 4]; 2],
+    c_delta: [[f32; 4]; 2],
+    s0: [f32; 2],
+    s_delta: [f32; 2],
     want_head: bool,
     want_tail: bool,
 }
@@ -124,51 +128,77 @@ impl<'a> OverLifeStepper<'a> {
     #[inline]
     pub fn sample(&self, u: f32) -> OverLifeSample {
         let u = u.clamp(0.0, 1.0);
-        let (k0, k1, t, seg) = if u <= self.mid {
-            (0, 1, u * self.inv_mid, 0)
+        let (seg, t) = if u <= self.mid {
+            (0usize, u * self.inv_mid)
         } else {
-            (1, 2, (u - self.mid) * self.inv_rest, 1)
+            (1usize, (u - self.mid) * self.inv_rest)
         };
         let t = t.clamp(0.0, 1.0) * 0.99 + 0.005;
-        let c0 = self.over_life.color[k0];
-        let c1 = self.over_life.color[k1];
+        let c0 = self.c0[seg];
+        let cd = self.c_delta[seg];
         let color = [
-            c0[0] + (c1[0] - c0[0]) * t,
-            c0[1] + (c1[1] - c0[1]) * t,
-            c0[2] + (c1[2] - c0[2]) * t,
-            c0[3] + (c1[3] - c0[3]) * t,
+            c0[0] + cd[0] * t,
+            c0[1] + cd[1] * t,
+            c0[2] + cd[2] * t,
+            c0[3] + cd[3] * t,
         ];
-        let size =
-            self.over_life.scale[k0] + (self.over_life.scale[k1] - self.over_life.scale[k0]) * t;
-        let rep = self.over_life.repeat[seg];
-        let ct = if rep != 1.0 { (t * rep).fract() } else { t };
+        let size = self.s0[seg] + self.s_delta[seg] * t;
+        let (head_cell, tail_cell) = if self.want_head || self.want_tail {
+            let rep = self.over_life.repeat[seg];
+            let ct = if rep != 1.0 { (t * rep).fract() } else { t };
+            (
+                if self.want_head {
+                    self.over_life.head_cells[seg].sample(ct)
+                } else {
+                    0
+                },
+                if self.want_tail {
+                    self.over_life.tail_cells[seg].sample(ct)
+                } else {
+                    0
+                },
+            )
+        } else {
+            (0, 0)
+        };
         OverLifeSample {
             color,
             size,
-            head_cell: if self.want_head {
-                self.over_life.head_cells[seg].sample(ct)
-            } else {
-                0
-            },
-            tail_cell: if self.want_tail {
-                self.over_life.tail_cells[seg].sample(ct)
-            } else {
-                0
-            },
+            head_cell,
+            tail_cell,
         }
     }
 }
 
 impl OverLife {
-    /// Precompute segment reciprocals once per emitter before sampling its live pool.
+    /// Precompute segment reciprocals and deltas once per emitter before sampling its live pool.
     #[inline]
     pub fn stepper(&self, want_head: bool, want_tail: bool) -> OverLifeStepper<'_> {
         let mid = self.mid.clamp(1e-3, 1.0);
+        let c = &self.color;
+        let s = &self.scale;
         OverLifeStepper {
             over_life: self,
             mid,
             inv_mid: 1.0 / mid,
             inv_rest: 1.0 / (1.0 - mid).max(1e-3),
+            c0: [c[0], c[1]],
+            c_delta: [
+                [
+                    c[1][0] - c[0][0],
+                    c[1][1] - c[0][1],
+                    c[1][2] - c[0][2],
+                    c[1][3] - c[0][3],
+                ],
+                [
+                    c[2][0] - c[1][0],
+                    c[2][1] - c[1][1],
+                    c[2][2] - c[1][2],
+                    c[2][3] - c[1][3],
+                ],
+            ],
+            s0: [s[0], s[1]],
+            s_delta: [s[1] - s[0], s[2] - s[1]],
             want_head,
             want_tail,
         }

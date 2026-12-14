@@ -297,8 +297,14 @@ fn advance_animations_fast(
         .for_each(advance_one);
 }
 
+/// ZST marker placed on static leaf world meshes ([`crate::model_render::StaticWorldVisPart`]
+/// with `ChildOf` and no `Children`) after their initial transform propagation so
+/// [`mark_dirty_trees_hier`] skips tens of thousands of immutable static meshes at archetype level.
+#[derive(Component)]
+struct StaticTransformSettled;
+
 /// Hierarchy-filtered dirty-tree marker: skips standalone root entities (`Without<ChildOf>,
-/// Without<Children>`), which are handled directly by [`sync_simple_transforms_fast`].
+/// Without<Children>`) and settled static leaf meshes (`Without<StaticTransformSettled>`).
 #[allow(clippy::type_complexity)]
 fn mark_dirty_trees_hier(
     changed_transforms: Query<
@@ -306,13 +312,40 @@ fn mark_dirty_trees_hier(
         (
             Or<(Changed<Transform>, Changed<ChildOf>, Added<GlobalTransform>)>,
             Or<(With<ChildOf>, With<Children>)>,
+            Without<StaticTransformSettled>,
+        ),
+    >,
+    static_leaves: Query<
+        (),
+        (
+            With<crate::model_render::StaticWorldVisPart>,
+            With<ChildOf>,
+            Without<Children>,
         ),
     >,
     mut orphaned: RemovedComponents<ChildOf>,
     mut transforms: Query<&mut TransformTreeChanged>,
     parents: Query<&ChildOf>,
+    mut commands: Commands,
 ) {
-    for entity in changed_transforms.iter().chain(orphaned.read()) {
+    for entity in changed_transforms.iter() {
+        if static_leaves.contains(entity) {
+            commands.entity(entity).insert(StaticTransformSettled);
+        }
+        let mut next = entity;
+        while let Ok(mut tree) = transforms.get_mut(next) {
+            if tree.is_changed() && !tree.is_added() {
+                break;
+            }
+            tree.set_changed();
+            if let Ok(parent) = parents.get(next).map(ChildOf::parent) {
+                next = parent;
+            } else {
+                break;
+            }
+        }
+    }
+    for entity in orphaned.read() {
         let mut next = entity;
         while let Ok(mut tree) = transforms.get_mut(next) {
             if tree.is_changed() && !tree.is_added() {
@@ -354,78 +387,49 @@ fn propagate_parent_transforms_fast(
         (Entity, Ref<Transform>, &mut GlobalTransform, &Children),
         (Without<ChildOf>, Changed<TransformTreeChanged>),
     >,
-    mut nodes: FastNodeQuery,
+    nodes: FastNodeQuery,
+    mut serial_roots: Local<Vec<Entity>>,
     mut serial_stack: Local<Vec<(Entity, GlobalTransform, bool)>>,
     par_stacks: Local<Parallel<Vec<(Entity, GlobalTransform, bool)>>>,
 ) {
     const PAR_ROOT_THRESHOLD: usize = 32;
 
-    // Count up to the threshold without scanning thousands of entries if not needed.
-    let mut dirty_roots = 0usize;
-    for _ in roots.iter() {
-        dirty_roots += 1;
-        if dirty_roots >= PAR_ROOT_THRESHOLD {
+    // Collect up to the parallel threshold in a single scan over `roots`, avoiding a second
+    // full-table scan on steady-state frames with fewer than 32 dirty roots.
+    serial_roots.clear();
+    for (root, _, _, _) in roots.iter() {
+        serial_roots.push(root);
+        if serial_roots.len() >= PAR_ROOT_THRESHOLD {
             break;
         }
     }
-    if dirty_roots == 0 {
+    if serial_roots.is_empty() {
         return;
     }
 
-    if dirty_roots < PAR_ROOT_THRESHOLD {
+    if serial_roots.len() < PAR_ROOT_THRESHOLD {
         let stack = &mut *serial_stack;
-        stack.clear();
-        for (root, transform, mut root_global, root_children) in &mut roots {
+        let nodes_ref = &nodes;
+        for &root_e in serial_roots.iter() {
+            let Ok((root, transform, mut root_global, root_children)) = roots.get_mut(root_e)
+            else {
+                continue;
+            };
+            stack.clear();
             let root_changed = root_global.set_if_neq(GlobalTransform::from(*transform));
             let root_gt = *root_global;
-            // Visit direct children of the root.
-            for child in root_children.iter() {
-                if let Ok((tf, mut gt, tree, children, child_of)) = nodes.get_mut(child) {
-                    if !root_changed && !tree.is_changed() {
-                        continue;
-                    }
-                    assert_eq!(
-                        child_of.parent(),
-                        root,
-                        "Malformed hierarchy: child's ChildOf does not match parent"
-                    );
-                    let child_changed = gt.set_if_neq(root_gt.mul_transform(*tf));
-                    if children.is_some() && (child_changed || tree.is_changed()) {
-                        stack.push((child, *gt, child_changed));
-                    }
-                }
-            }
-            // Depth-first walk of deeper descendants.
-            while let Some((parent, parent_gt, parent_changed)) = stack.pop() {
-                // Collect child entities indirectly: read Children via immutable borrow first,
-                // then mutate each child safely without unsafe code.
-                let mut child_idx = 0usize;
-                loop {
-                    let next_child = {
-                        let Ok((_, _, _, Some(children), _)) = nodes.get(parent) else {
-                            break;
-                        };
-                        children.get(child_idx).copied()
-                    };
-                    let Some(child) = next_child else {
-                        break;
-                    };
-                    child_idx += 1;
-                    if let Ok((tf, mut gt, tree, children, child_of)) = nodes.get_mut(child) {
-                        if !parent_changed && !tree.is_changed() {
-                            continue;
-                        }
-                        assert_eq!(
-                            child_of.parent(),
-                            parent,
-                            "Malformed hierarchy: child's ChildOf does not match parent"
-                        );
-                        let child_changed = gt.set_if_neq(parent_gt.mul_transform(*tf));
-                        if children.is_some() && (child_changed || tree.is_changed()) {
-                            stack.push((child, *gt, child_changed));
-                        }
-                    }
-                }
+            // SAFETY: `serial_roots` holds distinct root entities (`Without<ChildOf>`), run
+            // sequentially, and `propagate_children_unchecked` asserts `child_of.parent() == parent`
+            // before mutating each child.
+            unsafe {
+                propagate_children_unchecked(
+                    root,
+                    root_gt,
+                    root_changed,
+                    root_children,
+                    nodes_ref,
+                    stack,
+                );
             }
         }
         return;

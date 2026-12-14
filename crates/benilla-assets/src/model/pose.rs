@@ -108,7 +108,7 @@ impl<T: Animatable + Clone + PartialEq> PoseTrack<T> {
     }
 }
 
-/// One bone's channels in one clip; a bone with no channel is left out.
+/// One bone's channels in one clip, used to build a [`PoseClip`]; a bone with no channel is left out.
 #[derive(Clone)]
 pub struct PoseBone {
     pub bone: u16,
@@ -117,20 +117,181 @@ pub struct PoseBone {
     pub scale: PoseTrack<Vec3>,
 }
 
-/// One clip's keyed bones, ascending by bone index, which the evaluator's merge walk needs.
+/// Compact keyframe span inside a [`PoseClip`]'s flat contiguous arenas.
+#[derive(Clone, Copy, Default)]
+pub struct TrackSpan {
+    pub time_start: u32,
+    pub val_start: u32,
+    pub len: u32,
+}
+
+/// Compact per-bone descriptor inside [`PoseClip`] (40 bytes, zero heap pointers).
+#[derive(Clone, Copy)]
+pub struct FlatPoseBone {
+    pub bone: u16,
+    pub translation: TrackSpan,
+    pub rotation: TrackSpan,
+    pub scale: TrackSpan,
+}
+
+impl FlatPoseBone {
+    #[inline]
+    pub fn is_animated(&self) -> bool {
+        self.translation.len > 1 || self.rotation.len > 1 || self.scale.len > 1
+    }
+}
+
+/// One clip's keyed bones stored in flat contiguous arenas, ascending by bone index, eliminating
+/// per-bone `Vec` pointer chasing during pose evaluation.
 #[derive(Clone, Default)]
 pub struct PoseClip {
-    pub bones: Vec<PoseBone>,
+    pub bones: Vec<FlatPoseBone>,
+    /// Indices into [`Self::bones`] that have at least one multi-key animated channel (`len > 1`).
+    pub animated_bones: Vec<u16>,
+    times: Vec<f32>,
+    vec3s: Vec<Vec3>,
+    quats: Vec<Quat>,
+}
+
+#[inline]
+fn sample_flat<T: Animatable + Copy + PartialEq>(
+    times: &[f32],
+    values: &[T],
+    span: TrackSpan,
+    t: f32,
+) -> Option<T> {
+    let len = span.len as usize;
+    if len == 0 {
+        return None;
+    }
+    let vs = span.val_start as usize;
+    if len == 1 {
+        return Some(values[vs]);
+    }
+    let ts = span.time_start as usize;
+    let times = &times[ts..ts + len];
+    let values = &values[vs..vs + len];
+    if t <= times[0] {
+        return Some(values[0]);
+    }
+    let last = len - 1;
+    if t >= times[last] {
+        return Some(values[last]);
+    }
+    if len == 2 {
+        let a = values[0];
+        let b = values[1];
+        if a == b {
+            return Some(a);
+        }
+        let s = (t - times[0]) / (times[1] - times[0]);
+        return Some(T::interpolate(&a, &b, s));
+    }
+    let i = if len <= 8 {
+        let mut idx = 1;
+        while idx < len && times[idx] < t {
+            idx += 1;
+        }
+        idx
+    } else {
+        times.partition_point(|&pt| pt < t)
+    };
+    if i == 0 {
+        return Some(values[0]);
+    }
+    if times[i] == t {
+        return Some(values[i]);
+    }
+    let a = values[i - 1];
+    let b = values[i];
+    if a == b {
+        return Some(a);
+    }
+    let s = (t - times[i - 1]) / (times[i] - times[i - 1]);
+    Some(T::interpolate(&a, &b, s))
 }
 
 impl PoseClip {
+    fn push_vec3_track(&mut self, track: PoseTrack<Vec3>) -> TrackSpan {
+        let len = track.values.len() as u32;
+        if len == 0 {
+            return TrackSpan::default();
+        }
+        let val_start = self.vec3s.len() as u32;
+        self.vec3s.extend_from_slice(&track.values);
+        let time_start = if len > 1 {
+            let s = self.times.len() as u32;
+            self.times.extend_from_slice(&track.times);
+            s
+        } else {
+            0
+        };
+        TrackSpan {
+            time_start,
+            val_start,
+            len,
+        }
+    }
+
+    fn push_quat_track(&mut self, track: PoseTrack<Quat>) -> TrackSpan {
+        let len = track.values.len() as u32;
+        if len == 0 {
+            return TrackSpan::default();
+        }
+        let val_start = self.quats.len() as u32;
+        self.quats.extend_from_slice(&track.values);
+        let time_start = if len > 1 {
+            let s = self.times.len() as u32;
+            self.times.extend_from_slice(&track.times);
+            s
+        } else {
+            0
+        };
+        TrackSpan {
+            time_start,
+            val_start,
+            len,
+        }
+    }
+
     /// Insert a bone in bone order, skipping one with no channel.
     pub fn push(&mut self, bone: PoseBone) {
         if bone.translation.is_empty() && bone.rotation.is_empty() && bone.scale.is_empty() {
             return;
         }
-        let at = self.bones.partition_point(|b| b.bone <= bone.bone);
-        self.bones.insert(at, bone);
+        let translation = self.push_vec3_track(bone.translation);
+        let rotation = self.push_quat_track(bone.rotation);
+        let scale = self.push_vec3_track(bone.scale);
+        let flat = FlatPoseBone {
+            bone: bone.bone,
+            translation,
+            rotation,
+            scale,
+        };
+        let at = self.bones.partition_point(|b| b.bone <= flat.bone);
+        let shifted = at < self.bones.len();
+        self.bones.insert(at, flat);
+        if shifted {
+            for idx in &mut self.animated_bones {
+                if usize::from(*idx) >= at {
+                    *idx += 1;
+                }
+            }
+        }
+        if flat.is_animated() {
+            let anim_pos = self.animated_bones.partition_point(|&i| usize::from(i) < at);
+            self.animated_bones.insert(anim_pos, at as u16);
+        }
+    }
+
+    #[inline]
+    pub fn sample_vec3(&self, span: TrackSpan, t: f32) -> Option<Vec3> {
+        sample_flat(&self.times, &self.vec3s, span, t)
+    }
+
+    #[inline]
+    pub fn sample_quat(&self, span: TrackSpan, t: f32) -> Option<Quat> {
+        sample_flat(&self.times, &self.quats, span, t)
     }
 }
 

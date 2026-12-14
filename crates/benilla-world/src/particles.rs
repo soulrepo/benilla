@@ -76,6 +76,8 @@ struct Particle {
     /// The emitter's lifespan channel sampled at birth (it animates: Frost Nova's runs 0.47 to
     /// 0.80 s). The particle dies at `age >= life`, and its over-life ramps normalize by it.
     life: f32,
+    /// Precomputed `1.0 / life` so per-frame quad expansion multiplies instead of dividing.
+    inv_life: f32,
     /// A random twinkle-table phase; the reference hashes the particle's pointer to the same end.
     phase: u32,
     /// `particle+0xd` bit 1: the first integrate skips the follow-delta add (`0x7b2680`).
