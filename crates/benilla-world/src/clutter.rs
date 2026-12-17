@@ -384,6 +384,7 @@ fn build_chunk_clutter(
                 Transform::IDENTITY,
                 NoAutoAabb,
                 crate::model_render::NeverWaterBlend,
+                crate::fast_bevy::StaticTransformLeaf,
             ));
             if let Some(aabb) = aabb {
                 entity.insert(aabb);

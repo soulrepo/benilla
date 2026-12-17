@@ -331,9 +331,16 @@ fn advance_animations_fast(
         .for_each(advance_one);
 }
 
-/// ZST marker placed on static leaf world meshes ([`crate::model_render::StaticWorldVisPart`]
-/// with `ChildOf` and no `Children`) after their initial transform propagation so
-/// [`mark_dirty_trees_hier`] skips tens of thousands of immutable static meshes at archetype level.
+/// ZST marker for static hierarchy leaf entities whose own `Transform` and `ChildOf` never change
+/// after spawn (clutter tufts, terrain cells, zfill/straddle twins); settled into
+/// [`StaticTransformSettled`] after their initial propagation while still inheriting parent moves.
+#[derive(Component)]
+pub(crate) struct StaticTransformLeaf;
+
+/// ZST marker placed on static leaf world meshes ([`crate::model_render::StaticWorldVisPart`] or
+/// [`StaticTransformLeaf`] with `ChildOf` and no `Children`) after their initial transform
+/// propagation so [`mark_dirty_trees_hier`] skips tens of thousands of immutable static meshes at
+/// archetype level.
 #[derive(Component)]
 struct StaticTransformSettled;
 
@@ -352,7 +359,10 @@ fn mark_dirty_trees_hier(
     static_leaves: Query<
         (),
         (
-            With<crate::model_render::StaticWorldVisPart>,
+            Or<(
+                With<crate::model_render::StaticWorldVisPart>,
+                With<StaticTransformLeaf>,
+            )>,
             With<ChildOf>,
             Without<Children>,
         ),
@@ -1159,6 +1169,38 @@ mod tests {
                 .max_supported_mode
                 == GpuPreprocessingMode::None,
             "None must stay None"
+        );
+    }
+
+    #[test]
+    fn static_transform_leaf_settles_and_still_inherits_parent_moves() {
+        let mut app = transform_app();
+        let parent = app.world_mut().spawn(Transform::from_xyz(5.0, 0.0, 0.0)).id();
+        let leaf = app
+            .world_mut()
+            .spawn((
+                Transform::from_xyz(0.0, 2.0, 0.0),
+                ChildOf(parent),
+                StaticTransformLeaf,
+            ))
+            .id();
+        app.update();
+
+        assert!(
+            app.world().get::<StaticTransformSettled>(leaf).is_some(),
+            "StaticTransformLeaf must settle after initial propagation"
+        );
+        assert_eq!(
+            app.world().get::<GlobalTransform>(leaf).unwrap().translation(),
+            Vec3::new(5.0, 2.0, 0.0)
+        );
+
+        // Moving the parent still updates the settled leaf's GlobalTransform.
+        app.world_mut().get_mut::<Transform>(parent).unwrap().translation.x = 12.0;
+        app.update();
+        assert_eq!(
+            app.world().get::<GlobalTransform>(leaf).unwrap().translation(),
+            Vec3::new(12.0, 2.0, 0.0)
         );
     }
 }

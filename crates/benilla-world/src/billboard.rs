@@ -12,8 +12,11 @@
 
 use benilla_assets::BillboardInfo;
 use benilla_formats::{BillboardKind, BoneScaleAnim};
+use bevy::camera::primitives::{Aabb, Frustum, Sphere};
+use bevy::camera::visibility::{RenderLayers, VisibilitySystems};
 use bevy::math::{Affine3A, Mat3A, Vec3A};
 use bevy::mesh::MeshTag;
+use bevy::platform::collections::HashSet;
 use bevy::prelude::*;
 
 use crate::view::WorldCamera;
@@ -32,6 +35,9 @@ pub struct BillboardCard {
     kind: BillboardKind,
     /// The bone's global-sequence scale loop (a lamppost glow's breathe), times [`Self::scale`].
     scale_anim: Option<BoneScaleAnim>,
+    /// Conservative upper bound on [`Self::scale_anim`] across all keys (`1.0` when static), for
+    /// frustum-culling off-screen cards without sampling the track.
+    max_pulse: f32,
     /// The arm time, negated so a wrapping add subtracts: [`Self::seq_translation`] samples at
     /// `elapsed − arm_ms`, re-armed per play like the reference's sequence tracks.
     arm_neg_ms: u32,
@@ -42,6 +48,8 @@ pub struct BillboardCard {
     /// The bone's armed first-sequence translation loop (a quest marker's bob, Bevy axes), added
     /// at the pivot and turned by [`Self::placement_rot`]. Only the marker spawn site arms one.
     seq_translation: Option<BoneScaleAnim>,
+    /// Conservative upper bound on [`Self::seq_translation`] offset length (`0.0` when static).
+    max_bob: f32,
     /// The placement's rotation, so the bob offset (model-local) points where the instance points.
     placement_rot: Quat,
     /// The entity this card follows, re-seated from it every frame and despawned with it (a unit
@@ -54,18 +62,39 @@ pub struct BillboardCard {
     mesh_pivot: Vec3,
 }
 
+fn max_scale_extent(anim: Option<&BoneScaleAnim>) -> f32 {
+    anim.map_or(1.0, |a| {
+        a.keys
+            .iter()
+            .fold(1.0_f32, |m, &(_, s)| {
+                m.max(s[0].abs()).max(s[1].abs()).max(s[2].abs())
+            })
+    })
+}
+
+fn max_translation_extent(anim: Option<&BoneScaleAnim>) -> f32 {
+    anim.map_or(0.0, |a| {
+        a.keys
+            .iter()
+            .fold(0.0_f32, |m, &(_, t)| m.max(Vec3::from_array(t).length()))
+    })
+}
+
 impl BillboardCard {
     /// A card for a submesh's [`BillboardInfo`] at a fixed instance `placement`.
     pub fn new(info: &BillboardInfo, placement: Transform) -> Self {
         let world_pivot = placement.transform_point(info.pivot);
+        let max_pulse = max_scale_extent(info.scale_anim.as_ref());
         Self {
             world_pivot,
             scale: placement.scale,
             kind: info.kind,
             scale_anim: info.scale_anim.clone(),
+            max_pulse,
             arm_neg_ms: 0,
             gseq_attach_ms: None,
             seq_translation: None,
+            max_bob: 0.0,
             placement_rot: placement.rotation,
             follow: None,
             local_pivot: info.pivot,
@@ -87,6 +116,7 @@ impl BillboardCard {
         let mut card = Self::following(info, joint);
         card.local_pivot = Vec3::ZERO;
         card.scale_anim = None;
+        card.max_pulse = 1.0;
         card
     }
 
@@ -99,9 +129,11 @@ impl BillboardCard {
             scale: Vec3::ONE,
             kind,
             scale_anim: None,
+            max_pulse: 1.0,
             arm_neg_ms: 0,
             gseq_attach_ms: None,
             seq_translation: None,
+            max_bob: 0.0,
             placement_rot: Quat::IDENTITY,
             follow: Some(owner),
             local_pivot: pivot,
@@ -122,6 +154,7 @@ impl BillboardCard {
         if anim.is_some() {
             self.arm_neg_ms = arm_ms.wrapping_neg();
         }
+        self.max_bob = max_translation_extent(anim.as_ref());
         self.seq_translation = anim;
     }
 
@@ -306,14 +339,18 @@ pub fn billboard_joint_palette(
     parked: Query<Has<crate::rig_anim::AnimParked>>,
     mut joints: Query<(&Transform, &mut GlobalTransform), Without<WorldCamera>>,
     children: Query<&Children>,
+    mut rig_roots: Local<HashSet<Entity>>,
+    mut replaced: Local<Vec<Option<GlobalTransform>>>,
+    mut joint_set: Local<HashSet<Entity>>,
+    mut stack: Local<Vec<(Entity, GlobalTransform)>>,
 ) {
     let Ok(cam_tf) = cam.single() else {
         return;
     };
     let (fwd, right, up) = (*cam_tf.forward(), *cam_tf.right(), *cam_tf.up());
     // Every rig root: the walk's do-not-enter set.
-    let rig_roots: bevy::platform::collections::HashSet<Entity> =
-        hosts.iter().map(|r| r.root).collect();
+    rig_roots.clear();
+    rig_roots.extend(hosts.iter().map(|r| r.root));
     for rig in hosts
         .iter()
         .filter(|r| !parked.get(r.root).unwrap_or(false))
@@ -324,7 +361,8 @@ pub fn billboard_joint_palette(
             .map(|(_, g)| g.affine())
             .unwrap_or_default();
         let n = rig.joints.len();
-        let mut replaced: Vec<Option<GlobalTransform>> = vec![None; n];
+        replaced.clear();
+        replaced.resize(n, None);
         for i in 0..n {
             let pidx = usize::try_from(rig.parents[i]).ok().filter(|&p| p < i);
             let parent_new = pidx.and_then(|p| replaced[p]);
@@ -369,13 +407,13 @@ pub fn billboard_joint_palette(
         }
         // Rigid children under a rewritten joint (held items, the nocked arrow) were propagated
         // before the rewrite: re-compose them, skipping joints, which the loop above owns.
-        let joint_set: bevy::platform::collections::HashSet<Entity> =
-            rig.joints.iter().copied().collect();
-        let mut stack: Vec<(Entity, GlobalTransform)> = Vec::new();
+        joint_set.clear();
+        joint_set.extend(rig.joints.iter().copied());
+        stack.clear();
         for (&joint, g) in rig
             .joints
             .iter()
-            .zip(&replaced)
+            .zip(replaced.iter())
             .filter_map(|(j, r)| r.map(|g| (j, g)))
         {
             if let Ok(cs) = children.get(joint) {
@@ -412,7 +450,14 @@ pub struct BillboardPlace;
 pub(crate) fn face_billboards(
     mut commands: Commands,
     time: Res<Time>,
-    cam: Query<(Ref<GlobalTransform>, Option<Ref<Transform>>), With<WorldCamera>>,
+    cam: Query<
+        (
+            Ref<GlobalTransform>,
+            Option<Ref<Transform>>,
+            Option<Ref<Frustum>>,
+        ),
+        With<WorldCamera>,
+    >,
     owners: Query<Ref<GlobalTransform>, (Without<WorldCamera>, Without<BillboardCard>)>,
     mut cards: Query<
         (
@@ -421,21 +466,49 @@ pub(crate) fn face_billboards(
             &mut Transform,
             &mut GlobalTransform,
             Ref<Visibility>,
+            Option<&Aabb>,
+            Option<&RenderLayers>,
             // Read for the trace probe below (the tag's low bits are the card's render alpha).
             Option<&bevy::mesh::MeshTag>,
         ),
         Without<WorldCamera>,
     >,
 ) {
-    let Ok((cam_tf, cam_local)) = cam.single() else {
+    let Ok((cam_tf, cam_local, cam_frustum)) = cam.single() else {
         return;
     };
-    // A teleport frame moves the seat's local before propagation, so either change counts.
-    let cam_moved = cam_tf.is_changed() || cam_local.as_ref().is_some_and(|l| l.is_changed());
+    // A teleport frame moves the seat's local before propagation, so either change counts; a
+    // frustum change (FOV/projection resize) also re-evaluates cards entering the view.
+    let cam_moved = cam_tf.is_changed()
+        || cam_local.as_ref().is_some_and(|l| l.is_changed())
+        || cam_frustum.as_ref().is_some_and(|f| f.is_changed());
+    let frustum = cam_frustum.as_deref();
+    let world_layer = RenderLayers::layer(0);
     let (fwd, right, up) = (*cam_tf.forward(), *cam_tf.right(), *cam_tf.up());
     let spherical_rot = billboard_basis(BillboardKind::Spherical, Quat::IDENTITY, fwd, right, up);
     let elapsed_ms = time.elapsed().as_millis() as u32;
-    for (entity, mut card, mut tf, mut global, vis, tag) in &mut cards {
+    let card_in_frustum = |card: &BillboardCard, aabb: Option<&Aabb>, layers: Option<&RenderLayers>| {
+        let Some(frustum) = frustum else {
+            return true;
+        };
+        let Some(aabb) = aabb else {
+            return true; // `frame_following` emitter anchors have no mesh/Aabb
+        };
+        if layers.is_some_and(|l| !l.intersects(&world_layer)) {
+            return true; // portrait/UI-model booths render on non-world layers
+        }
+        let max_s = card.scale.abs().max_element();
+        let radius = (aabb.center.length() + aabb.half_extents.length()) * max_s * card.max_pulse
+            + card.max_bob * max_s;
+        frustum.intersects_sphere(
+            &Sphere {
+                center: card.world_pivot.into(),
+                radius,
+            },
+            false,
+        )
+    };
+    for (entity, mut card, mut tf, mut global, vis, aabb, layers, tag) in &mut cards {
         let vis_changed = vis.is_changed();
         // Skip already-initialized hidden cards (distance/PVS-culled) so their scale/bob tracks
         // don't dirty `Transform`/`GlobalTransform` every frame; still reap vanished owners.
@@ -449,9 +522,10 @@ pub(crate) fn face_billboards(
         }
         // A track-less card is a pure function of the camera and its owner, so it is skipped
         // when neither moved, unless it has never been placed (no attach stamp yet) or just unhid.
+        let initialized = card.gseq_attach_ms.is_some();
         let tracked = card.scale_anim.is_some()
             || card.seq_translation.is_some()
-            || card.gseq_attach_ms.is_none()
+            || !initialized
             || vis_changed;
         if let Some(owner) = card.follow {
             match owners.get(owner) {
@@ -460,9 +534,12 @@ pub(crate) fn face_billboards(
                     if !tracked && !cam_moved && !owner_changed {
                         continue;
                     }
-                    if owner_changed || vis_changed || card.gseq_attach_ms.is_none() {
+                    if owner_changed || vis_changed || !initialized {
                         let pivot = card.local_pivot;
                         card.re_place(gt.compute_transform(), pivot);
+                    }
+                    if initialized && !card_in_frustum(&card, aabb, layers) {
+                        continue;
                     }
                     // The `card` trace (`WOW_MOVE_TRACE`, ~2 Hz): each following card's place,
                     // scale and alpha, the three causes of an invisible card. `enabled_for`, so
@@ -484,8 +561,13 @@ pub(crate) fn face_billboards(
                     continue;
                 }
             }
-        } else if !tracked && !cam_moved {
-            continue;
+        } else {
+            if !tracked && !cam_moved {
+                continue;
+            }
+            if initialized && !card_in_frustum(&card, aabb, layers) {
+                continue;
+            }
         }
         // The gseq attach anchor, stamped on the first placement pass (`CM2Model+0x68`).
         // Read via `Deref` first so steady frames never trip `Changed<BillboardCard>`.
@@ -546,7 +628,9 @@ impl Plugin for BillboardPlugin {
                 // The collapsed-rig world pass, between the joint rewrite and the card facing:
                 // cards on a unit's billboard-bone anchor read the replaced frame.
                 crate::rig_anim::finalize_rig_worlds,
-                face_billboards,
+                // Read this frame's frustum so off-frustum cards skip scale/bob/facing writes
+                // without 1-frame pop-in when rotating back into view.
+                face_billboards.after(VisibilitySystems::UpdateFrusta),
             )
                 .chain()
                 .in_set(BillboardPlace),
@@ -1305,5 +1389,108 @@ mod tests {
             Vec3::new(0.0, 1.0, 0.0),
             "the middle key's offset, at the pivot"
         );
+    }
+
+    /// An initialized world-layer billboard outside the camera's frustum skips scale-track writes,
+    /// while a booth card on another `RenderLayers` and a `frame_following` emitter anchor (no
+    /// `Aabb`) keep updating; turning the camera back immediately updates the world card.
+    #[test]
+    fn off_frustum_world_cards_skip_until_visible_while_booth_and_anchors_update() {
+        let mut app = App::new();
+        app.init_resource::<Time>();
+        app.add_systems(Update, face_billboards);
+        let proj = Projection::Perspective(PerspectiveProjection::default());
+        let cam_gt = GlobalTransform::from(Transform::IDENTITY); // looking down -Z
+        let cam = app
+            .world_mut()
+            .spawn((
+                crate::view::WorldCamera,
+                cam_gt,
+                proj.compute_frustum(&cam_gt),
+            ))
+            .id();
+
+        let pulse = BoneScaleAnim {
+            duration_ms: 1000,
+            interp: true,
+            keys: vec![(0, [1.0; 3]), (500, [2.0; 3]), (1000, [1.0; 3])],
+        };
+        let info = BillboardInfo {
+            bone: 0,
+            pivot: Vec3::ZERO,
+            kind: BillboardKind::Spherical,
+            scale_anim: Some(pulse),
+            seq_translations: vec![],
+        };
+        // Behind the camera (+Z): outside the -Z frustum.
+        let behind = Transform::from_xyz(0.0, 0.0, 20.0);
+        let world_card = app
+            .world_mut()
+            .spawn((
+                BillboardCard::new(&info, behind),
+                Transform::IDENTITY,
+                Aabb::from_min_max(Vec3::splat(-0.5), Vec3::splat(0.5)),
+            ))
+            .id();
+        let booth_card = app
+            .world_mut()
+            .spawn((
+                BillboardCard::new(&info, behind),
+                Transform::IDENTITY,
+                Aabb::from_min_max(Vec3::splat(-0.5), Vec3::splat(0.5)),
+                RenderLayers::layer(3),
+            ))
+            .id();
+        let owner = app
+            .world_mut()
+            .spawn(GlobalTransform::from(behind))
+            .id();
+        let emitter_anchor = app
+            .world_mut()
+            .spawn((
+                BillboardCard::frame_following(BillboardKind::Spherical, Vec3::ZERO, owner),
+                Transform::IDENTITY,
+            ))
+            .id();
+
+        // Frame 1: all cards initialize at t=0.
+        app.update();
+        let world_scale_t0 = app.world().get::<Transform>(world_card).unwrap().scale;
+        assert!((world_scale_t0 - Vec3::ONE).length() < 1e-4);
+
+        // Frame 2: t=500ms (pulse peaks at 2.0); behind-camera world card skips, booth updates.
+        app.world_mut()
+            .resource_mut::<Time>()
+            .advance_by(std::time::Duration::from_millis(500));
+        app.update();
+        assert!(
+            (app.world().get::<Transform>(world_card).unwrap().scale - Vec3::ONE).length() < 1e-4,
+            "off-frustum world card must not dirty Transform while outside the frustum"
+        );
+        assert!(
+            (app.world().get::<Transform>(booth_card).unwrap().scale - Vec3::splat(2.0)).length()
+                < 1e-4,
+            "non-world-layer booth card must not be culled by WorldCamera's frustum"
+        );
+
+        // Frame 3: rotate camera 180 deg to look at +Z; world card AND emitter anchor update now.
+        let turned_gt = GlobalTransform::from(Transform::IDENTITY.looking_to(Vec3::Z, Vec3::Y));
+        *app.world_mut().get_mut::<GlobalTransform>(cam).unwrap() = turned_gt;
+        *app.world_mut().get_mut::<Frustum>(cam).unwrap() = proj.compute_frustum(&turned_gt);
+        app.update();
+        assert!(
+            (app.world().get::<Transform>(world_card).unwrap().scale - Vec3::splat(2.0)).length()
+                < 1e-4,
+            "world card must update immediately on the frame it enters the frustum"
+        );
+        let anchor_rot = app.world().get::<Transform>(emitter_anchor).unwrap().rotation;
+        let expected_rot = billboard_basis(
+            BillboardKind::Spherical,
+            Quat::IDENTITY,
+            *turned_gt.forward(),
+            *turned_gt.right(),
+            *turned_gt.up(),
+        );
+        assert!(anchor_rot.angle_between(expected_rot) < 1e-4);
     }
 }

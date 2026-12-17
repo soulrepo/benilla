@@ -372,6 +372,7 @@ pub(crate) fn sync_straddle_twins(
                     Transform::IDENTITY,
                     StraddleTwinOf(part),
                     ChildOf(part),
+                    crate::fast_bevy::StaticTransformLeaf,
                 ));
                 // The twin culls exactly as its batch does.
                 if let Some(aabb) = aabb {

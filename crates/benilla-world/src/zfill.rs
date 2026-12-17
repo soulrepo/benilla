@@ -74,6 +74,7 @@ pub(crate) fn sync_zfill_twins(
                     Transform::IDENTITY,
                     ZfillTwinOf(part),
                     ChildOf(part),
+                    crate::fast_bevy::StaticTransformLeaf,
                 ));
                 if let Some(layers) = layers {
                     twin.insert(layers.clone());
