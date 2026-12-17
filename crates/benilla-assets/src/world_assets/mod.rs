@@ -10,7 +10,7 @@ use bevy::image::Image;
 use bevy::prelude::*;
 use bevy::render::render_resource::{Buffer, Face};
 
-use crate::materials::{WowModelExt, WowModelMaterial, VANILLA_ALPHA_KEY_REF};
+use crate::materials::{WowModelBase, WowModelExt, WowModelMaterial, VANILLA_ALPHA_KEY_REF};
 use crate::SpatialCache;
 use benilla_formats::{
     blp_to_rgba, makes_device_texture, tga_texture_size, tga_to_rgba, Chain, ModelBlend,
@@ -1000,15 +1000,14 @@ impl WorldAssets {
         // Single-sided unless the M2's 0x04 flag is set, as in the reference.
         let cull_mode = if two_sided { None } else { Some(Face::Back) };
         let base = match resolved {
-            Some((_, image)) => StandardMaterial {
+            Some((_, image)) => WowModelBase {
                 base_color_texture: Some(image),
                 alpha_mode,
-                double_sided: two_sided,
                 cull_mode,
                 ..default()
             },
             // No texture: an untextured white draw, the reference's disabled stage (`0x59d020`).
-            None => StandardMaterial {
+            None => WowModelBase {
                 base_color: Color::WHITE,
                 ..default()
             },

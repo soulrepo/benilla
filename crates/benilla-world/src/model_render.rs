@@ -1,5 +1,6 @@
-//! The `WowModelMaterial` build for every M2 and WMO instance: a `StandardMaterial` base for
-//! texture, alpha and cull plus the `WowModelExt` shading, deduped so a shared look is one draw.
+//! The `WowModelMaterial` build for every M2 and WMO instance: a lean [`WowModelBase`] for
+//! texture, alpha, cull and depth bias plus the `WowModelExt` shading, deduped so a shared look is
+//! one draw.
 
 use benilla_formats::{ModelBlend, WmoBatchClass};
 use bevy::asset::AssetId;
@@ -8,7 +9,9 @@ use bevy::pbr::ExtendedMaterial;
 use bevy::prelude::*;
 use bevy::render::render_resource::{Buffer, Face};
 
-use benilla_assets::materials::{WowModelExt, WowModelMaterial, VANILLA_ALPHA_KEY_REF};
+use benilla_assets::materials::{
+    WowModelBase, WowModelExt, WowModelMaterial, VANILLA_ALPHA_KEY_REF,
+};
 
 mod batch;
 pub mod lazy;
@@ -229,10 +232,9 @@ pub fn model_material(
         (f32::from(batch_order) * BATCH_ORDER_SORT_EPS).min(BATCH_ORDER_SORT_CAP)
     };
     let base = match texture {
-        Some(image) => StandardMaterial {
+        Some(image) => WowModelBase {
             base_color_texture: Some(image),
             alpha_mode,
-            double_sided: two_sided,
             cull_mode,
             depth_bias,
             ..default()
@@ -240,10 +242,9 @@ pub fn model_material(
         // No texture: the reference disables the texture stage and draws the flat vertex colour,
         // a white modulate whose alpha test passes everywhere (`0x59baa0`). Blend and cull still
         // apply, so an untextured fade twin keeps its alpha path.
-        None => StandardMaterial {
+        None => WowModelBase {
             base_color: Color::WHITE,
             alpha_mode,
-            double_sided: two_sided,
             cull_mode,
             depth_bias,
             ..default()
@@ -450,12 +451,11 @@ pub fn zfill_material(
         return h;
     }
     let cull_mode = if two_sided { None } else { Some(Face::Back) };
-    let base = StandardMaterial {
+    let base = WowModelBase {
         base_color_texture: texture,
         // Blend for the transparent pass's sort; `specialize` turns blend and colour writes off.
         alpha_mode: AlphaMode::Blend,
         depth_bias: ZFILL_SORT_BIAS,
-        double_sided: two_sided,
         cull_mode,
         ..default()
     };
