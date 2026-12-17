@@ -18,10 +18,12 @@
 //!    `ViewVisibility == false` entities from `MeshesToReextractNextFrame` before extraction so
 //!    behind-camera deferred materials do not spin every frame (when they enter the frustum,
 //!    `Changed<ViewVisibility>` re-extracts them and `lazy::realize_bound` materializes them).
-//! 6. **Unused indirect-draw parameter upload** (`install_fast_render_schedules`): when
-//!    `WOW_INDIRECT` is unset (every camera carries `NoIndirectDrawing`), removes Bevy's
-//!    `write_indirect_parameters_buffers` and `clear_indirect_parameters_buffers` from `Render`
-//!    so Bevy does not spawn dozens of empty `ComputeTaskPool` tasks every frame.
+//! 6. **Unused indirect-draw preprocessing & parameter upload** (`install_fast_render_schedules`):
+//!    when `WOW_INDIRECT` is unset (every camera carries `NoIndirectDrawing`), caps
+//!    `GpuPreprocessingSupport::max_supported_mode` to `PreprocessingOnly` (shrinking per-draw
+//!    `PreprocessPipelines::pipelines_are_loaded` from 12 pipeline-cache checks to 2 and skipping
+//!    unused culling compute pipelines) and removes `write_indirect_parameters_buffers` /
+//!    `clear_indirect_parameters_buffers` from `Render`.
 //!
 //! `WOW_STOCK_BEVY_CORE=1` opts out and leaves Bevy's stock systems intact.
 
@@ -96,10 +98,17 @@ impl Plugin for FastBevyPlugin {
     }
 }
 
-/// Removes indirect-draw parameter upload/clear systems from `Render` when `WOW_INDIRECT` is
-/// unset (`NoIndirectDrawing` is required on every `Camera`), avoiding 56+ empty
-/// `ComputeTaskPool::scope` tasks per frame.
+/// When `WOW_INDIRECT` is unset (`NoIndirectDrawing` is on every `Camera`), caps
+/// `GpuPreprocessingSupport` to `PreprocessingOnly` (cutting `pipelines_are_loaded` from 12
+/// pipeline-cache checks per draw call to 2 and skipping unused culling compute pipelines) and
+/// removes indirect-draw parameter upload/clear systems from `Render`.
 fn install_fast_render_schedules(world: &mut World) {
+    use bevy::render::batching::gpu_preprocessing::{
+        GpuPreprocessingMode, GpuPreprocessingSupport,
+    };
+    if let Some(mut support) = world.get_resource_mut::<GpuPreprocessingSupport>() {
+        support.max_supported_mode = support.min(GpuPreprocessingMode::PreprocessingOnly);
+    }
     let _ = world.try_schedule_scope(Render, |world, schedule| {
         let _ = schedule.remove_systems_in_set(
             bevy::render::batching::gpu_preprocessing::write_indirect_parameters_buffers,
@@ -1120,5 +1129,36 @@ mod tests {
                 assert_eq!(af.is_finished(), as_.is_finished());
             }
         }
+    }
+
+    #[test]
+    fn install_fast_render_schedules_caps_gpu_preprocessing_to_preprocessing_only() {
+        use bevy::render::batching::gpu_preprocessing::{
+            GpuPreprocessingMode, GpuPreprocessingSupport,
+        };
+
+        let mut world = World::new();
+        world.insert_resource(GpuPreprocessingSupport {
+            max_supported_mode: GpuPreprocessingMode::Culling,
+        });
+        install_fast_render_schedules(&mut world);
+        assert!(
+            world.resource::<GpuPreprocessingSupport>().max_supported_mode
+                == GpuPreprocessingMode::PreprocessingOnly,
+            "Culling must cap to PreprocessingOnly when WOW_INDIRECT is unset"
+        );
+
+        let mut none_world = World::new();
+        none_world.insert_resource(GpuPreprocessingSupport {
+            max_supported_mode: GpuPreprocessingMode::None,
+        });
+        install_fast_render_schedules(&mut none_world);
+        assert!(
+            none_world
+                .resource::<GpuPreprocessingSupport>()
+                .max_supported_mode
+                == GpuPreprocessingMode::None,
+            "None must stay None"
+        );
     }
 }

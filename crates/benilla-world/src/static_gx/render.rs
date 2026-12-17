@@ -871,8 +871,8 @@ fn draw_static_gx<'w>(
 
 /// Replaces Bevy's `MainOpaquePass3dNode` under `Node3d::MainOpaquePass`: draws `StaticGx` first
 /// (as early-Z occluders for terrain) then `Opaque3d` and `AlphaMask3d` inside a single render
-/// pass on the shared `CommandEncoder`, eliminating both the extra full-res `static_gx` render
-/// pass and per-view CommandBuffer splits (including on small portrait/UI booths).
+/// pass on a parallel command-buffer generation task, eliminating the extra full-res `static_gx`
+/// render pass while encoding in parallel with `MainTransparentPass3dNode`.
 #[derive(Default)]
 struct WorldMainOpaquePass3dNode;
 
@@ -919,39 +919,50 @@ impl ViewNode for WorldMainOpaquePass3dNode {
         let color_attachments = [Some(target.get_color_attachment())];
         let depth_stencil_attachment = Some(depth.get_attachment(StoreOp::Store));
         let view_entity = graph.view_entity();
+        let draw_gx = static_gx_view.is_some();
 
-        let mut render_pass = render_context.begin_tracked_render_pass(RenderPassDescriptor {
-            label: Some("main_opaque_pass_3d"),
-            color_attachments: &color_attachments,
-            depth_stencil_attachment,
-            timestamp_writes: None,
-            occlusion_query_set: None,
+        render_context.add_command_buffer_generation_task(move |render_device| {
+            let mut command_encoder =
+                render_device.create_command_encoder(&CommandEncoderDescriptor {
+                    label: Some("main_opaque_pass_3d_command_encoder"),
+                });
+
+            let render_pass = command_encoder.begin_render_pass(&RenderPassDescriptor {
+                label: Some("main_opaque_pass_3d"),
+                color_attachments: &color_attachments,
+                depth_stencil_attachment,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            let mut render_pass = TrackedRenderPass::new(&render_device, render_pass);
+            let pass_span = diagnostics.pass_span(&mut render_pass, "main_opaque_pass_3d");
+
+            if let Some(viewport) =
+                Viewport::from_viewport_and_override(camera.viewport.as_ref(), resolution_override)
+            {
+                render_pass.set_camera_viewport(&viewport);
+            }
+
+            if draw_gx {
+                draw_static_gx(&mut render_pass, view_uniform_offset, world);
+            }
+
+            if !opaque_phase.is_empty() {
+                if let Err(err) = opaque_phase.render(&mut render_pass, world, view_entity) {
+                    error!("Error encountered while rendering the opaque phase {err:?}");
+                }
+            }
+
+            if !alpha_mask_phase.is_empty() {
+                if let Err(err) = alpha_mask_phase.render(&mut render_pass, world, view_entity) {
+                    error!("Error encountered while rendering the alpha mask phase {err:?}");
+                }
+            }
+
+            pass_span.end(&mut render_pass);
+            drop(render_pass);
+            command_encoder.finish()
         });
-        let pass_span = diagnostics.pass_span(&mut render_pass, "main_opaque_pass_3d");
-
-        if let Some(viewport) =
-            Viewport::from_viewport_and_override(camera.viewport.as_ref(), resolution_override)
-        {
-            render_pass.set_camera_viewport(&viewport);
-        }
-
-        if static_gx_view.is_some() {
-            draw_static_gx(&mut render_pass, view_uniform_offset, world);
-        }
-
-        if !opaque_phase.is_empty() {
-            if let Err(err) = opaque_phase.render(&mut render_pass, world, view_entity) {
-                error!("Error encountered while rendering the opaque phase {err:?}");
-            }
-        }
-
-        if !alpha_mask_phase.is_empty() {
-            if let Err(err) = alpha_mask_phase.render(&mut render_pass, world, view_entity) {
-                error!("Error encountered while rendering the alpha mask phase {err:?}");
-            }
-        }
-
-        pass_span.end(&mut render_pass);
         Ok(())
     }
 }
