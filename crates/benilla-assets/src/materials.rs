@@ -8,12 +8,12 @@ use bevy::image::Image;
 use bevy::mesh::MeshVertexBufferLayoutRef;
 use bevy::pbr::{
     ExtendedMaterial, MaterialExtension, MaterialExtensionKey, MaterialExtensionPipeline,
-    MeshPipelineKey,
+    MaterialPipeline, MaterialPipelineKey, MeshPipelineKey,
 };
 use bevy::prelude::*;
 use bevy::render::render_resource::{
     AsBindGroup, BlendComponent, BlendFactor, BlendOperation, BlendState, Buffer, ColorWrites,
-    CompareFunction, RenderPipelineDescriptor, SpecializedMeshPipelineError,
+    CompareFunction, Face, RenderPipelineDescriptor, ShaderType, SpecializedMeshPipelineError,
 };
 use bevy::shader::ShaderRef;
 
@@ -37,9 +37,129 @@ pub const VANILLA_ALPHA_KEY_REF: f32 = 224.0 / 255.0;
 /// `StandardMaterial` plus the per-tile layer-blend extension.
 pub type TerrainMaterial = ExtendedMaterial<StandardMaterial, TerrainExtension>;
 
+/// Minimal base material for [`WowModelMaterial`]: carries only the stage-0 base texture, base
+/// color, alpha mode, culling and depth bias that `wow_model.wgsl` actually uses (1 texture +
+/// 1 sampler + 32-byte uniform, vs `StandardMaterial`'s 6 textures + 6 samplers + 160-byte
+/// PBR uniform). Cutting the 5 unused PBR textures eliminates 3.5× redundant texture tracking in
+/// `wgpu_core` per bind group on every world-model draw.
+#[derive(Asset, AsBindGroup, Clone, TypePath)]
+#[bind_group_data(WowModelBaseKey)]
+#[uniform(0, WowModelBaseUniform)]
+pub struct WowModelBase {
+    /// Linear base color tint (always [`Color::WHITE`] on world models).
+    pub base_color: Color,
+    /// Stage-0 diffuse texture; `None` binds Bevy's 1×1 white fallback, skipped by `params.z`.
+    #[texture(1, visibility(fragment))]
+    #[sampler(2, visibility(fragment))]
+    pub base_color_texture: Option<Handle<Image>>,
+    pub alpha_mode: AlphaMode,
+    pub cull_mode: Option<Face>,
+    pub depth_bias: f32,
+}
+
+impl Default for WowModelBase {
+    fn default() -> Self {
+        Self {
+            base_color: Color::WHITE,
+            base_color_texture: None,
+            alpha_mode: AlphaMode::Opaque,
+            cull_mode: Some(Face::Back),
+            depth_bias: 0.0,
+        }
+    }
+}
+
+/// GPU uniform packed for [`WowModelBase`] at `@group(#{MATERIAL_BIND_GROUP}) @binding(0)`.
+#[derive(Clone, Default, ShaderType)]
+pub struct WowModelBaseUniform {
+    pub base_color: Vec4,
+    /// `x` = alpha-mask cutoff, `y` = 1 if `AlphaMode::Mask(_)`, `z` = 1 if `base_color_texture`
+    /// is bound, `w` = 1 if `AlphaMode::Opaque`.
+    pub params: Vec4,
+}
+
+impl From<&WowModelBase> for WowModelBaseUniform {
+    fn from(m: &WowModelBase) -> Self {
+        let (cutoff, is_mask, is_opaque) = match m.alpha_mode {
+            AlphaMode::Mask(c) => (c, 1.0, 0.0),
+            AlphaMode::Opaque => (0.0, 0.0, 1.0),
+            _ => (0.0, 0.0, 0.0),
+        };
+        Self {
+            base_color: LinearRgba::from(m.base_color).to_vec4(),
+            params: Vec4::new(
+                cutoff,
+                is_mask,
+                if m.base_color_texture.is_some() {
+                    1.0
+                } else {
+                    0.0
+                },
+                is_opaque,
+            ),
+        }
+    }
+}
+
+/// Pipeline specialization key for [`WowModelBase`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct WowModelBaseKey {
+    cull_mode: Option<Face>,
+    depth_bias: i32,
+}
+
+impl From<&WowModelBase> for WowModelBaseKey {
+    fn from(m: &WowModelBase) -> Self {
+        Self {
+            cull_mode: m.cull_mode,
+            depth_bias: m.depth_bias as i32,
+        }
+    }
+}
+
+impl Material for WowModelBase {
+    #[inline]
+    fn alpha_mode(&self) -> AlphaMode {
+        self.alpha_mode
+    }
+
+    #[inline]
+    fn depth_bias(&self) -> f32 {
+        self.depth_bias
+    }
+
+    fn enable_prepass() -> bool {
+        false
+    }
+
+    fn enable_shadows() -> bool {
+        false
+    }
+
+    fn specialize(
+        _pipeline: &MaterialPipeline,
+        descriptor: &mut RenderPipelineDescriptor,
+        _layout: &MeshVertexBufferLayoutRef,
+        key: MaterialPipelineKey<Self>,
+    ) -> Result<(), SpecializedMeshPipelineError> {
+        descriptor.primitive.cull_mode = match (
+            key.bind_group_data.cull_mode,
+            key.mesh_key.contains(MeshPipelineKey::INVERT_CULLING),
+        ) {
+            (Some(Face::Front), false) | (Some(Face::Back), true) => Some(Face::Front),
+            (Some(Face::Back), false) | (Some(Face::Front), true) => Some(Face::Back),
+            (None, _) => None,
+        };
+        if let Some(depth_stencil) = descriptor.depth_stencil.as_mut() {
+            depth_stencil.bias.constant = key.bind_group_data.depth_bias;
+        }
+        Ok(())
+    }
+}
+
 /// World models (doodads, WMOs, creatures, GameObjects) lit in gamma space like terrain, not by
-/// PBR; `StandardMaterial` carries only the texture, alpha mode and culling.
-pub type WowModelMaterial = ExtendedMaterial<StandardMaterial, WowModelExt>;
+/// PBR; [`WowModelBase`] carries only the texture, alpha mode, culling and depth bias.
+pub type WowModelMaterial = ExtendedMaterial<WowModelBase, WowModelExt>;
 
 /// Pipeline-specialization key for [`WowModelExt`]: the depth and blend states Bevy's `AlphaMode`
 /// cannot express. `fade` (`model_flags.y`) is the M2 doodad fade twin and `clutter`
@@ -223,8 +343,8 @@ impl MaterialExtension for WowModelExt {
                 ds.depth_compare = CompareFunction::Always;
             }
         }
-        // A sort bias is not a raster bias: the base `StandardMaterial::specialize` also packs it
-        // into `depth_stencil.bias.constant`, where the far side's −4e4 would clip coplanar layers.
+        // A sort bias is not a raster bias: the base `WowModelBase::specialize` also packs it into
+        // `depth_stencil.bias.constant`, where the far side's −4e4 would clip coplanar layers.
         if key.bind_group_data.far_side {
             if let Some(ds) = descriptor.depth_stencil.as_mut() {
                 ds.bias.constant = 0;
@@ -597,8 +717,9 @@ mod tests {
             "the SH lobe clamps before `c28` multiplies it again"
         );
         assert!(
-            src.contains("vo.color = vec4<f32>(1.0, 1.0, 1.0, in.color.a);"),
-            "Bevy folds the vertex colour into the texel again, outside the clamp"
+            !fragment.contains("pbr_input_from_standard_material")
+                && fragment.contains("base_color.a *= in.color.a;"),
+            "the fragment must fold only vertex alpha into the texel, never vertex RGB outside the clamp"
         );
         assert!(
             fragment
@@ -1370,5 +1491,39 @@ mod tests {
         );
         // The tail and the shortfall are deep-end only.
         assert_eq!(at(0), shallow, "row 0 is the shallow endpoint verbatim");
+    }
+
+    /// `WowModelBase` packs the stage-0 texture flag, alpha-mask cutoff and opaque mode into its
+    /// 32-byte uniform and keeps culling and depth bias in its pipeline key, without `StandardMaterial`'s
+    /// five unread PBR textures.
+    #[test]
+    fn wow_model_base_uniform_and_key_match_alpha_modes() {
+        use super::{WowModelBase, WowModelBaseKey, WowModelBaseUniform};
+        use bevy::prelude::{AlphaMode, Color, Handle, Image};
+        use bevy::render::render_resource::Face;
+
+        let untextured = WowModelBase::default();
+        let u = WowModelBaseUniform::from(&untextured);
+        assert_eq!(u.base_color, bevy::math::Vec4::ONE);
+        assert_eq!(u.params, bevy::math::Vec4::new(0.0, 0.0, 0.0, 1.0));
+
+        let masked = WowModelBase {
+            base_color: Color::WHITE,
+            base_color_texture: Some(Handle::<Image>::default()),
+            alpha_mode: AlphaMode::Mask(super::VANILLA_ALPHA_KEY_REF),
+            cull_mode: None,
+            depth_bias: -8.0,
+        };
+        let u_mask = WowModelBaseUniform::from(&masked);
+        assert_eq!(
+            u_mask.params,
+            bevy::math::Vec4::new(super::VANILLA_ALPHA_KEY_REF, 1.0, 1.0, 0.0)
+        );
+        let k_mask = WowModelBaseKey::from(&masked);
+        let k_default = WowModelBaseKey::from(&untextured);
+        assert_ne!(k_mask, k_default);
+        assert_eq!(k_default.cull_mode, Some(Face::Back));
+        assert_eq!(k_mask.cull_mode, None);
+        assert_eq!(k_mask.depth_bias, -8);
     }
 }
