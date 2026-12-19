@@ -211,7 +211,7 @@ impl UiScript {
                     if region.map(|r| r.kind) == Some(crate::widget::RegionKind::Title) {
                         continue;
                     }
-                    // Hidden (the VisibleRegion bit): no quad; tested before the clone below.
+                    // Hidden (the VisibleRegion bit): no quad.
                     let data_ref = model.region_data.get(&rh);
                     if data_ref.is_some_and(|d| d.hidden) {
                         continue;

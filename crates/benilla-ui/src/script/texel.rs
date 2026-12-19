@@ -17,8 +17,8 @@ use std::collections::HashMap;
 use crate::color::Rgba8;
 
 /// A region's texture slot: the file or solid fill it shows, and its texture's place in [`Texels`].
-/// Only [`Texels::set`] and [`Texels::release`] write it, so every holder is counted. A clone (the
-/// extract's working copy) carries the id uncounted, which is sound while the original holds it.
+/// Only [`Texels::set`] and [`Texels::release`] write it, so every holder is counted. A clone
+/// carries the id uncounted, which is sound while the original holds it.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct TexSlot {
     path: Option<String>,
