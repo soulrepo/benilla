@@ -66,27 +66,76 @@ pub(crate) fn plugin(app: &mut App) {
         Last,
         (
             publish_cover,
-            publish_compile_burst,
-            record_warmed_views,
-            census_view_classes,
+            publish_compile_burst.run_if(warm_pass_running),
+            record_warmed_views.run_if(warm_pass_running),
+            census_view_classes.run_if(census_view_classes_due),
         ),
     );
     // Before Present, so the loading screen reads this frame's gate.
     app.add_systems(
         Update,
-        run_warm_pass.before(benilla_world::schedule::WorldStage::Present),
+        run_warm_pass
+            .before(benilla_world::schedule::WorldStage::Present)
+            .run_if(warm_pass_needed),
     );
     // Both warm writers push into streams cleared at the top of their sets, so they run after.
-    app.add_systems(PostUpdate, warm_effect_lane.after(begin_effect_frame));
+    app.add_systems(
+        PostUpdate,
+        warm_effect_lane
+            .after(begin_effect_frame)
+            .run_if(warm_pass_running),
+    );
     app.add_systems(
         Update,
-        warm_ui_quad_lane.in_set(crate::ui_pass::UiQuadAppend),
+        warm_ui_quad_lane
+            .in_set(crate::ui_pass::UiQuadAppend)
+            .run_if(warm_pass_running),
     );
     let Some(render_app) = app.get_sub_app_mut(RenderApp) else {
         return;
     };
     render_app.insert_resource(PipeWatch(shared));
     render_app.add_systems(Render, watch_pipelines.in_set(RenderSystems::Cleanup));
+}
+
+/// Whether the menagerie is currently spawned and draining pipelines.
+fn warm_pass_running(warm: Res<WarmPass>) -> bool {
+    warm.spawned_at.is_some() && !warm.done
+}
+
+/// Whether `run_warm_pass` still has work to do: spawning/draining under a cover, cleaning up a
+/// leftover menagerie, or settling the initial gate once. Once warmed cleanly and uncovered, the
+/// pass stays idle until the next loading cover.
+fn warm_pass_needed(warm: Res<WarmPass>, cover: Res<crate::loading_screen::EntryCover>) -> bool {
+    !warm.done || warm.spawned_at.is_some() || (!warm.warmed_once && cover.covering())
+}
+
+/// Run the view-class census once right after warmup finishes, and thereafter only on frames where
+/// a `Camera3d` spawns or changes a view-key component.
+fn census_view_classes_due(
+    warm: Res<WarmPass>,
+    mut audited: Local<bool>,
+    changed_cams: Query<
+        (),
+        (
+            With<Camera3d>,
+            Or<(
+                Added<Camera3d>,
+                Changed<Projection>,
+                Changed<Msaa>,
+                Added<bevy::render::view::Hdr>,
+            )>,
+        ),
+    >,
+) -> bool {
+    if !warm.warmed_once {
+        return false;
+    }
+    if !*audited {
+        *audited = true;
+        return true;
+    }
+    !changed_cams.is_empty()
 }
 
 /// Tell the render thread a compile burst is on, so it leaves the frame-critical QoS band.
@@ -355,6 +404,7 @@ fn run_warm_pass(
         warm.spawned_at = None;
         warm.effect_tex = None;
         warm.showing.clear();
+        benilla_world::thread_qos::COMPILE_BURST.store(false, Ordering::Relaxed);
         despawn_rigs(&mut commands, &rigs);
         return;
     }
@@ -461,6 +511,7 @@ fn run_warm_pass(
         warm.done = true;
         warm.warmed_once = true;
         warm.effect_tex = None;
+        benilla_world::thread_qos::COMPILE_BURST.store(false, Ordering::Relaxed);
         despawn_rigs(&mut commands, &rigs);
         info!(
             "pipeline warm: {} rigs drained in {:.2}s over {} paced frames",
@@ -471,6 +522,7 @@ fn run_warm_pass(
     } else if now - spawned >= WARM_TIMEOUT_SECS {
         warm.done = true;
         warm.effect_tex = None;
+        benilla_world::thread_qos::COMPILE_BURST.store(false, Ordering::Relaxed);
         despawn_rigs(&mut commands, &rigs);
         warn!("pipeline warm: TIMED OUT with {pending} pipelines pending — cover released");
     }
