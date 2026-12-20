@@ -45,6 +45,18 @@ impl CinematicVoice {
     }
 }
 
+/// Run while a cinematic is playing, plus one trailing frame after it ends so `drive_narration`
+/// stops the voice and clears `out.cinematic_streams`.
+fn cinematic_narration_active(
+    cine: Option<Res<Cinematic>>,
+    mut was_playing: Local<bool>,
+) -> bool {
+    let playing = cine.as_deref().is_some_and(Cinematic::is_playing);
+    let run = playing || *was_playing;
+    *was_playing = playing;
+    run
+}
+
 pub(super) fn plugin(app: &mut App) {
     // In `Present`, after the cinematic driver in `Input` has settled this frame's shot. Gated on
     // `SoundKits`, which exists only once the install's kits load: without it the bare `ResMut`
@@ -53,7 +65,7 @@ pub(super) fn plugin(app: &mut App) {
         Update,
         drive_narration
             .in_set(WorldStage::Present)
-            .run_if(resource_exists::<SoundKits>),
+            .run_if(resource_exists::<SoundKits>.and(cinematic_narration_active)),
     );
 }
 

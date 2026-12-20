@@ -12,6 +12,8 @@
 //! speech tests `MasterSoundEffects` and `EnableErrorSpeech` in its own body
 //! (`0x458264`/`0x45827f`).
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use bevy::prelude::*;
 
 use benilla_ui::messages::MessageRecord;
@@ -29,7 +31,10 @@ use super::{AudioListener, SoundConfig, SoundOutput};
 /// Shared through `&self`, as [`crate::ui_chat::ChatLog`] is: a call the host applies inside a
 /// system's Lua sounds its refusal while that system sounds its own lines, in one order.
 #[derive(Resource, Default)]
-pub(crate) struct MessageSounds(std::sync::Mutex<SoundQueue>);
+pub(crate) struct MessageSounds {
+    queue: std::sync::Mutex<SoundQueue>,
+    pending: AtomicBool,
+}
 
 /// What [`MessageSounds`] holds.
 #[derive(Default)]
@@ -43,9 +48,14 @@ struct SoundQueue {
 impl MessageSounds {
     /// The queue, held for one step; a poisoned lock still holds whole items.
     fn q(&self) -> std::sync::MutexGuard<'_, SoundQueue> {
-        self.0
+        self.queue
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Lock-free check for whether any message or cue is queued for drain.
+    fn has_pending(&self) -> bool {
+        self.pending.load(Ordering::Acquire)
     }
 
     /// Queue one displayed message's sound.
@@ -54,12 +64,16 @@ impl MessageSounds {
     /// guard at `0x4967bd`/`0x4967c5` and the empty-text guard at `0x4945b4`), and so does the
     /// sink: a line whose string is empty or missing sounds here and draws nothing.
     pub(crate) fn push(&self, record: &'static MessageRecord) {
-        self.q().records.push(record);
+        let mut q = self.q();
+        q.records.push(record);
+        self.pending.store(true, Ordering::Release);
     }
 
     /// Queue a named cue with no message behind it.
     pub(crate) fn push_cue(&self, name: &'static str) {
-        self.q().cues.push(name);
+        let mut q = self.q();
+        q.cues.push(name);
+        self.pending.store(true, Ordering::Release);
     }
 
     /// What is queued, for the producer's tests.
@@ -94,6 +108,7 @@ fn play_message_sounds(
 ) {
     let (records, cues) = {
         let mut q = queue.q();
+        queue.pending.store(false, Ordering::Release);
         (std::mem::take(&mut q.records), std::mem::take(&mut q.cues))
     };
     if records.is_empty() && cues.is_empty() {
@@ -158,7 +173,9 @@ pub(super) fn plugin(app: &mut App) {
     app.init_resource::<MessageSounds>().add_systems(
         Update,
         // After the UI input pass, so a refusal raised this frame sounds this frame.
-        play_message_sounds.in_set(crate::ui_script::UiDrain),
+        play_message_sounds
+            .in_set(crate::ui_script::UiDrain)
+            .run_if(|q: Res<MessageSounds>| q.has_pending()),
     );
 }
 

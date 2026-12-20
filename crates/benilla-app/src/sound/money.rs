@@ -61,10 +61,28 @@ fn play_coin_on_coinage_change(
     }
 }
 
+/// Send-only gate for [`play_coin_on_coinage_change`]: runs on self-player spawn, descriptor
+/// change, or despawn edge so steady frames skip acquiring `NonSendMut<SoundOutput>`.
+fn self_store_changed_or_left(
+    self_q: Query<Ref<ObjectStore>, With<SelfPlayer>>,
+    mut had_self: Local<bool>,
+) -> bool {
+    match self_q.iter().next() {
+        Some(store) => {
+            let run = !*had_self || store.is_changed();
+            *had_self = true;
+            run
+        }
+        None => std::mem::replace(&mut *had_self, false),
+    }
+}
+
 pub(super) fn plugin(app: &mut App) {
     // After the calls, whose callbacks write the volumes it plays at.
     app.add_systems(
         Update,
-        play_coin_on_coinage_change.after(crate::vm_pass::VmPass::End),
+        play_coin_on_coinage_change
+            .after(crate::vm_pass::VmPass::End)
+            .run_if(self_store_changed_or_left),
     );
 }

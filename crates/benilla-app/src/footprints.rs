@@ -80,8 +80,18 @@ impl Plugin for FootprintsPlugin {
         app.init_resource::<Footprints>()
             .add_systems(Startup, load_ink.after(AssetSet::Open))
             // Present: after animation and transforms settle the foot bones.
-            .add_systems(Update, spawn_footprints.in_set(WorldStage::Present))
-            .add_systems(PostUpdate, push_footprints.after(begin_effect_frame));
+            .add_systems(
+                Update,
+                spawn_footprints
+                    .in_set(WorldStage::Present)
+                    .run_if(on_message::<AnimSoundEvent>),
+            )
+            .add_systems(
+                PostUpdate,
+                push_footprints
+                    .after(begin_effect_frame)
+                    .run_if(|p: Res<Footprints>| !p.own.is_empty() || !p.shared.is_empty()),
+            );
     }
 }
 

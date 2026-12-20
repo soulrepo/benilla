@@ -167,7 +167,10 @@ impl Plugin for CameraShakePlugin {
             // records: an emitter running without it would leak a record per footfall.
             .add_systems(
                 Update,
-                (fire_shakes, fire_kit_shakes)
+                (
+                    fire_shakes.run_if(on_message::<AnimSoundEvent>),
+                    fire_kit_shakes.run_if(on_message::<SpellKitShake>),
+                )
                     .in_set(WorldStage::Present)
                     .run_if(not(resource_exists::<crate::run_mode::CaptureMode>)),
             );

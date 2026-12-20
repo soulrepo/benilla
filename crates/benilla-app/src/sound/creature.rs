@@ -690,12 +690,12 @@ pub(super) fn plugin(app: &mut App) {
         .add_systems(
             Update,
             (
-                death_vocals,
-                creature_anim_vocals,
-                ai_reaction_vocals,
-                pet_talk_vocals,
-                pet_dismiss_sounds,
-                fall_landing_vocals,
+                death_vocals.run_if(on_message::<FieldChanged>),
+                creature_anim_vocals.run_if(on_message::<AnimSoundEvent>),
+                ai_reaction_vocals.run_if(on_message::<crate::net::AiReactionMessage>),
+                pet_talk_vocals.run_if(on_message::<crate::net::PetTalkMessage>),
+                pet_dismiss_sounds.run_if(on_message::<crate::net::PetDismissSoundMessage>),
+                fall_landing_vocals.run_if(on_message::<crate::creature_anim::HardLanding>),
                 creature_body_loops,
             )
                 .in_set(WorldStage::Present),

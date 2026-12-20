@@ -1261,7 +1261,10 @@ pub(super) fn plugin(app: &mut App) {
         .add_systems(Startup, load_area_sounds.after(AssetSet::Open))
         .add_systems(
             Update,
-            (server_sounds, zone_audio)
+            (
+                server_sounds.run_if(on_message::<ServerSoundMessage>),
+                zone_audio,
+            )
                 .chain()
                 .run_if(super::world_audio_live)
                 .in_set(WorldStage::Present),

@@ -352,9 +352,11 @@ pub(super) fn plugin(app: &mut App) {
         .add_systems(
             Update,
             (
-                play_select_greetings,
+                play_select_greetings.run_if(on_message::<NpcGreetingRequest>),
                 // Both write the tracked NPC; a click and a window in one frame take it in turn.
-                play_window_greetings.after(play_select_greetings),
+                play_window_greetings
+                    .after(play_select_greetings)
+                    .run_if(on_message::<LatchVocal>),
                 stop_on_despawn,
             )
                 .in_set(WorldStage::Present),

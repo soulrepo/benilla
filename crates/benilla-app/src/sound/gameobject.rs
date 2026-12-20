@@ -139,11 +139,23 @@ pub(super) fn go_display_sounds(
     }
 }
 
+fn has_go_sound_events(
+    mut dispatched: MessageReader<GoStateDispatch>,
+    mut events: MessageReader<crate::creature_anim::AnimSoundEvent>,
+) -> bool {
+    (dispatched.read().count() > 0) | (events.read().count() > 0)
+}
+
 /// Registration hook for [`super::SoundPlugin`].
 pub(super) fn plugin(app: &mut App) {
     app.add_systems(Startup, load_go_sounds.after(AssetSet::Open))
         // In `Present`, with the GO scanner that feeds it and the state machine that dispatches.
-        .add_systems(Update, go_display_sounds.in_set(WorldStage::Present));
+        .add_systems(
+            Update,
+            go_display_sounds
+                .in_set(WorldStage::Present)
+                .run_if(has_go_sound_events),
+        );
 }
 
 #[cfg(test)]

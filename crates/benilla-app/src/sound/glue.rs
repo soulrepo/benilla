@@ -372,7 +372,8 @@ pub(super) fn plugin(app: &mut App) {
                     .after(crate::ui_script::glue_mgr::drive_glue_mgr)
                     // After the calls, whose callbacks write the volumes it plays at.
                     .after(crate::vm_pass::VmPass::End)
-                    .before(watch_glue_music),
+                    .before(watch_glue_music)
+                    .run_if(on_message::<GlueMusicRequest>),
                 // No run condition: the theme plays into `InWorld`, and the entry load burst is
                 // the window the watch exists for.
                 // After the calls, whose callbacks write the volumes it reads.

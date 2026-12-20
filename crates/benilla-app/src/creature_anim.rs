@@ -1274,7 +1274,7 @@ impl Plugin for CreatureAnimPlugin {
                     // skip-while-releasing guard cancels a gun's blast on its first frame.
                     crate::ranged_flex::reset_ranged_props_on_unnock
                         .before(benilla_world::model_render::ModelVisSet),
-                    fire_breath,
+                    fire_breath.run_if(on_message::<AnimSoundEvent>),
                 )
                     .chain()
                     .after(WorldStage::Net)

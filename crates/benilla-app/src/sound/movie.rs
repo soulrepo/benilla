@@ -26,6 +26,11 @@ pub(crate) enum MovieAudioRequest {
 #[derive(Resource, Default)]
 pub(crate) struct MovieAudioReports(pub(crate) Vec<(u64, MovieAudio)>);
 
+/// Whether any movie stream is currently held, so `drive_movie_audio` stays idle on the main
+/// thread when no movie is playing or requested.
+#[derive(Resource, Default)]
+struct MovieAudioActive(bool);
+
 /// The streams the movies hold, by movie number.
 #[derive(Default)]
 struct MovieStreams(HashMap<u64, mixer::StreamingSoundHandle<kira::sound::FromFileError>>);
@@ -38,6 +43,7 @@ fn drive_movie_audio(
     mut out: NonSendMut<SoundOutput>,
     config: Res<SoundConfig>,
     mut reports: ResMut<MovieAudioReports>,
+    mut active: ResMut<MovieAudioActive>,
 ) {
     for request in requests.read() {
         match request {
@@ -72,6 +78,7 @@ fn drive_movie_audio(
         .values()
         .filter(|h| h.state() != kira::sound::PlaybackState::Stopped)
         .count();
+    active.0 = !streams.0.is_empty();
 }
 
 /// The stream at full volume: the reference sets none on the channel it plays.
@@ -93,9 +100,17 @@ fn open_stream(
         .ok()
 }
 
+fn has_movie_audio_work(
+    mut requests: MessageReader<MovieAudioRequest>,
+    active: Res<MovieAudioActive>,
+) -> bool {
+    (requests.read().count() > 0) | active.0
+}
+
 pub(super) fn plugin(app: &mut App) {
     app.add_message::<MovieAudioRequest>()
         .init_resource::<MovieAudioReports>()
+        .init_resource::<MovieAudioActive>()
         .insert_non_send_resource(MovieStreams::default())
         .add_systems(
             Update,
@@ -107,6 +122,7 @@ pub(super) fn plugin(app: &mut App) {
                 .after(super::toggle_mute)
                 .after(benilla_world::schedule::WorldStage::Stream)
                 // After the calls, whose callbacks write the volumes it opens under.
-                .after(crate::vm_pass::VmPass::End),
+                .after(crate::vm_pass::VmPass::End)
+                .run_if(has_movie_audio_work),
         );
 }

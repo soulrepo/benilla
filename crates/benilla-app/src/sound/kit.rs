@@ -1081,8 +1081,10 @@ pub(super) fn plugin(app: &mut App) {
             (
                 pump_channels.in_set(benilla_world::schedule::WorldStage::Present),
                 // After the calls, whose callbacks write the volumes it reads.
-                apply_kit_debug.after(crate::vm_pass::VmPass::End),
-                evict_kit_cache,
+                apply_kit_debug
+                    .after(crate::vm_pass::VmPass::End)
+                    .run_if(|d: Res<DebugState>| d.sound.play_kit),
+                evict_kit_cache.run_if(on_message::<benilla_world::world_map::MapChange>),
             ),
         )
         .add_systems(

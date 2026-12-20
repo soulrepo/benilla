@@ -640,13 +640,26 @@ fn combat_sounds(
     }
 }
 
+fn has_combat_sound_events(
+    mut swings: MessageReader<SwingMessage>,
+    mut events: MessageReader<AnimSoundEvent>,
+    mut contacts: MessageReader<SwingImpact>,
+) -> bool {
+    (swings.read().count() > 0) | (events.read().count() > 0) | (contacts.read().count() > 0)
+}
+
 /// Registration hook for [`super::SoundPlugin`].
 pub(super) fn plugin(app: &mut App) {
     app.add_systems(
         Startup,
         (load_weapon_impacts, load_weapon_swings).after(AssetSet::Open),
     )
-    .add_systems(Update, combat_sounds.in_set(WorldStage::Present));
+    .add_systems(
+        Update,
+        combat_sounds
+            .in_set(WorldStage::Present)
+            .run_if(has_combat_sound_events),
+    );
 }
 
 #[cfg(test)]

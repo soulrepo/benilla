@@ -201,17 +201,25 @@ fn feed_world_hold(
 /// Shut the output while the window is unfocused, unless [`SoundConfig::background_sound`].
 /// A missing window opens the gate. The `Local` makes it fire on the edge only: a tween re-issued
 /// every frame would restart the 16 ms ramp forever.
+fn focus_gate_dirty(
+    config: Res<SoundConfig>,
+    windows: Query<&Window, With<bevy::window::PrimaryWindow>>,
+    mut last: Local<Option<bool>>,
+) -> bool {
+    let open = config.background_sound || windows.single().map_or(true, |w| w.focused);
+    if *last == Some(open) {
+        return false;
+    }
+    *last = Some(open);
+    true
+}
+
 fn apply_focus_gate(
     mut out: NonSendMut<SoundOutput>,
     config: Res<SoundConfig>,
     windows: Query<&Window, With<bevy::window::PrimaryWindow>>,
-    mut last: Local<Option<bool>>,
 ) {
     let open = config.background_sound || windows.single().map_or(true, |w| w.focused);
-    if *last == Some(open) {
-        return;
-    }
-    *last = Some(open);
     if let Some(mixer) = out.mixer.as_mut() {
         mixer.set_output_gate(open);
     }
@@ -398,6 +406,7 @@ impl Plugin for SoundPlugin {
             };
             Some(probe::Probe::start(dir, rate, m.audio_pos()))
         });
+        let has_probe = probe.is_some();
         app.insert_non_send_resource(SoundOutput {
             mixer,
             channels: Vec::new(),
@@ -429,12 +438,19 @@ impl Plugin for SoundPlugin {
                 // The volumes are CVar knobs a call's callback writes: the mute key's write
                 // before the calls, which read it, and the apply after them.
                 toggle_mute.before(crate::vm_pass::VmPass::Start),
-                (apply_master_volume.after(toggle_mute), apply_focus_gate)
+                (
+                    apply_master_volume
+                        .after(toggle_mute)
+                        .run_if(master_volume_dirty),
+                    apply_focus_gate.run_if(focus_gate_dirty),
+                )
                     .after(crate::vm_pass::VmPass::End),
                 poll_mix_health,
             ),
         );
-        probe::plugin(app);
+        if has_probe {
+            probe::plugin(app);
+        }
         kit::plugin(app);
         liquid_loop::plugin(app);
         zone::plugin(app);
@@ -513,25 +529,30 @@ fn toggle_mute(keys: Res<ButtonInput<KeyCode>>, mut config: ResMut<SoundConfig>)
     }
 }
 
-/// Apply the master enable, volume and limiter on change; a `Local`, since the panel dirties
-/// the resource every open frame.
-fn apply_master_volume(
-    mut out: NonSendMut<SoundOutput>,
+/// Send-only change detector for [`apply_master_volume`] so steady frames skip acquiring
+/// `NonSendMut<SoundOutput>` on the main thread.
+fn master_volume_dirty(
     config: Res<SoundConfig>,
     mut last: Local<Option<(bool, f32, bool)>>,
-) {
+) -> bool {
     let cur = (
         config.enabled && !config.muted,
         config.master,
         config.limiter,
     );
     if *last == Some(cur) {
-        return;
+        return false;
     }
     *last = Some(cur);
+    true
+}
+
+/// Apply the master enable, volume and limiter on change; gated by [`master_volume_dirty`].
+fn apply_master_volume(mut out: NonSendMut<SoundOutput>, config: Res<SoundConfig>) {
+    let enabled = config.enabled && !config.muted;
     if let Some(mixer) = out.mixer.as_mut() {
-        mixer.set_master(if cur.0 { cur.1 } else { 0.0 });
-        mixer.set_limiter(cur.2);
+        mixer.set_master(if enabled { config.master } else { 0.0 });
+        mixer.set_limiter(config.limiter);
     }
 }
 

@@ -27,6 +27,10 @@ fn track_weather_kit(mut kit: ResMut<WeatherAmbience>, mut msgs: MessageReader<W
 
 /// Registration hook for [`super::SoundPlugin`].
 pub(super) fn plugin(app: &mut App) {
-    app.init_resource::<WeatherAmbience>()
-        .add_systems(Update, track_weather_kit.in_set(WorldStage::Present));
+    app.init_resource::<WeatherAmbience>().add_systems(
+        Update,
+        track_weather_kit
+            .in_set(WorldStage::Present)
+            .run_if(on_message::<WeatherMessage>),
+    );
 }
