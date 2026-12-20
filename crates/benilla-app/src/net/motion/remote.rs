@@ -764,6 +764,22 @@ type RemoteQuery<'w> = (
     Option<Ref<'w, crate::net::ObjectStore>>,
 );
 
+/// Last world-sweep timestamp and pose for a moving remote unit, allowing high-FPS frames
+/// (>60 FPS) to step open-ground remote movers kinematically between periodic world sweeps
+/// (~60 Hz nearby, ~30 Hz beyond 35 yd) while sweeping immediately on packets, jumps, or wall
+/// contact.
+#[derive(Clone, Copy)]
+struct RemoteSweepState {
+    last_swept_ms: f64,
+    last_swept_wow: [f32; 3],
+    last_flags: u32,
+    held_wall: bool,
+}
+
+const REMOTE_SWEEP_NEAR_DIST_SQ: f32 = 35.0 * 35.0;
+const REMOTE_SWEEP_NEAR_MS: f64 = 16.0;
+const REMOTE_SWEEP_FAR_MS: f64 = 33.0;
+
 #[derive(Default)]
 pub(in crate::net) struct RemoteScratch {
     initialized: bool,
@@ -771,6 +787,7 @@ pub(in crate::net) struct RemoteScratch {
     active: bevy::ecs::entity::EntityHashSet,
     seen: bevy::ecs::entity::EntityHashSet,
     extra: Vec<Entity>,
+    sweep_state: bevy::ecs::entity::EntityHashMap<RemoteSweepState>,
 }
 
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
@@ -778,6 +795,7 @@ pub(in crate::net) fn extrapolate_remote_units(
     time: Res<Time<Real>>,
     mut commands: Commands,
     world: MoverWorld,
+    camera: Query<&GlobalTransform, With<benilla_world::view::WorldCamera>>,
     // The runaway watch's last reported silent second per mover.
     mut warned: Local<bevy::platform::collections::HashMap<Entity, u32>>,
     // When each mover last wrote a `rem` line.
@@ -807,6 +825,7 @@ pub(in crate::net) fn extrapolate_remote_units(
     let frame_dt = time.delta_secs();
     let frame_delta = time.delta();
     let now_ms = time.elapsed_secs_f64() * 1000.0;
+    let cam_pos = camera.single().ok().map(|gt| gt.translation());
     let flat = flat_extrapolation();
     let idle_off = idle_gate_disabled();
     let trace_enabled = benilla_assets::trace::enabled();
@@ -827,6 +846,7 @@ pub(in crate::net) fn extrapolate_remote_units(
         active,
         seen,
         extra,
+        sweep_state,
     } = &mut *scratch;
     jobs.clear();
     let full_scan = !*initialized || idle_off || trace_enabled;
@@ -834,6 +854,7 @@ pub(in crate::net) fn extrapolate_remote_units(
 
     let visit_remote = |jobs: &mut Vec<ReckonJob>,
                             active: &mut bevy::ecs::entity::EntityHashSet,
+                            sweep_state: &mut bevy::ecs::entity::EntityHashMap<RemoteSweepState>,
                             ctx: &mut ApplyContext<'_, '_, '_>,
                             (
                                 e,
@@ -884,19 +905,67 @@ pub(in crate::net) fn extrapolate_remote_units(
                     rm.advance(s, step.as_secs_f32());
                 // Pure turning-in-place with no translation or fall needs no world collision sweep.
                 if idle_off || airborne || pos != rm.wow_pos {
+                    let prev_sweep = sweep_state.get(&e).copied();
+                    let force_sweep = idle_off
+                        || trace_enabled
+                        || airborne
+                        || cam_pos.is_none()
+                        || rm.fired_at_ms.is_some()
+                        || !rm.pending.is_empty()
+                        || prev_sweep.is_none_or(|st| st.held_wall || st.last_flags != modes);
+                    let due_sweep = if force_sweep {
+                        true
+                    } else if let (Some(st), Some(cp)) = (prev_sweep, cam_pos) {
+                        let interval_ms = if wow_to_bevy(rm.wow_pos).distance_squared(cp)
+                            <= REMOTE_SWEEP_NEAR_DIST_SQ
+                        {
+                            REMOTE_SWEEP_NEAR_MS
+                        } else {
+                            REMOTE_SWEEP_FAR_MS
+                        };
+                        now_ms - st.last_swept_ms >= interval_ms
+                    } else {
+                        true
+                    };
+                    if due_sweep {
+                        let (from_wow, sweep_step) = match prev_sweep {
+                            Some(st) if !force_sweep && now_ms > st.last_swept_ms => {
+                                let dx = pos[0] - st.last_swept_wow[0];
+                                let dy = pos[1] - st.last_swept_wow[1];
+                                if dx * dx + dy * dy <= 2.25 {
+                                    (
+                                        st.last_swept_wow,
+                                        std::time::Duration::from_secs_f64(
+                                            ((now_ms - st.last_swept_ms) / 1000.0).clamp(0.0, 0.1),
+                                        ),
+                                    )
+                                } else {
+                                    (rm.wow_pos, step)
+                                }
+                            }
+                            _ => (rm.wow_pos, step),
+                        };
+                        active.insert(e);
+                        jobs.push(ReckonJob {
+                            entity: e,
+                            from_wow,
+                            pos,
+                            orientation,
+                            vertical_velocity,
+                            speed,
+                            held: 0.0,
+                            airborne,
+                            modes,
+                            step: sweep_step,
+                        });
+                        return;
+                    }
+                    // Between sweeps on open ground: advance smoothly at full frame rate.
                     active.insert(e);
-                    jobs.push(ReckonJob {
-                        entity: e,
-                        from_wow: rm.wow_pos,
-                        pos,
-                        orientation,
-                        vertical_velocity,
-                        speed,
-                        held: 0.0,
-                        airborne,
-                        modes,
-                        step,
-                    });
+                    apply_remote_step(
+                        e, t, rm, speeds, twist, latched, riding, guid, granted, net, store, None,
+                        ctx,
+                    );
                     return;
                 }
             }
@@ -927,10 +996,12 @@ pub(in crate::net) fn extrapolate_remote_units(
             && twist.as_deref().is_none_or(|tw| tw.yaw_gap == 0.0);
         if stationary && !rm.is_changed() && !t.is_changed() && store_calm {
             active.remove(&e);
+            sweep_state.remove(&e);
             return;
         }
         if stationary {
             active.remove(&e);
+            sweep_state.remove(&e);
         } else {
             active.insert(e);
         }
@@ -946,13 +1017,13 @@ pub(in crate::net) fn extrapolate_remote_units(
         let _ = removed_active.read().last();
         let _ = removed_parked.read().last();
         for item in q.p0().iter_mut() {
-            visit_remote(jobs, active, &mut ctx, item);
+            visit_remote(jobs, active, sweep_state, &mut ctx, item);
         }
     } else {
         seen.clear();
         for item in q.p1().iter_mut() {
             seen.insert(item.0);
-            visit_remote(jobs, active, &mut ctx, item);
+            visit_remote(jobs, active, sweep_state, &mut ctx, item);
         }
         extra.clear();
         for &e in active.iter() {
@@ -973,9 +1044,10 @@ pub(in crate::net) fn extrapolate_remote_units(
             let mut all = q.p0();
             for &e in extra.iter() {
                 if let Ok(item) = all.get_mut(e) {
-                    visit_remote(jobs, active, &mut ctx, item);
+                    visit_remote(jobs, active, sweep_state, &mut ctx, item);
                 } else {
                     active.remove(&e);
+                    sweep_state.remove(&e);
                 }
             }
         }
@@ -1025,8 +1097,18 @@ pub(in crate::net) fn extrapolate_remote_units(
             let Ok((e, t, rm, speeds, twist, latched, riding, _, guid, granted, net, store)) =
                 all.get_mut(job.entity)
             else {
+                sweep_state.remove(&job.entity);
                 continue;
             };
+            sweep_state.insert(
+                job.entity,
+                RemoteSweepState {
+                    last_swept_ms: now_ms,
+                    last_swept_wow: job.pos,
+                    last_flags: job.modes,
+                    held_wall: job.held > 1.0e-3,
+                },
+            );
             apply_remote_step(
                 e,
                 t,

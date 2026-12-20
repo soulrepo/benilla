@@ -957,6 +957,7 @@ pub(in crate::net) fn ground_clamp_creatures(
     capsule: Res<crate::player::PlayerCapsule>,
     // The frame clock an idle fall steps by, as the movement tick reads its own (`0x616800`).
     time: Res<Time>,
+    camera: Query<&GlobalTransform, With<benilla_world::view::WorldCamera>>,
     // A fall's landing raises the fall height `0x602d00` reads (`0x7c60c0`).
     mut landings: MessageWriter<crate::creature_anim::HardLanding>,
     mut commands: Commands,
@@ -991,6 +992,7 @@ pub(in crate::net) fn ground_clamp_creatures(
     let cost = clamp_cost_enabled();
     let legacy = clamp_seat_disabled();
     let now_ms = time.elapsed().as_millis() as u64;
+    let cam_pos = camera.single().ok().map(|gt| gt.translation());
     let t0 = cost.then(std::time::Instant::now);
     let (mut visited, mut skipped, mut held, mut cast, mut swept, mut hit_n, mut moved) =
         (0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32);
@@ -1343,6 +1345,38 @@ pub(in crate::net) fn ground_clamp_creatures(
             .as_deref()
             .filter(|c| c.path == path)
             .map(|c| (c.xz, c.y_written));
+        // On high-FPS frames, a walking creature on a continuing spline moves only ~0.01–0.04 yd
+        // per frame; hold its last walked floor Y until horizontal travel reaches a camera-scaled
+        // step threshold (0.05 yd within 25 yd, 0.20 yd beyond 25 yd), then sweep the full chord
+        // from the last swept point. Unit tests (no `WorldCamera`) and `legacy`/`from_block`
+        // always sweep every frame.
+        if let (Some((pxz, py)), Some(cp), Some(c)) = (continuing, cam_pos, clamped.as_deref()) {
+            if !legacy
+                && !from_block
+                && c.hit
+                && c.epoch == epoch.get()
+                && c.modes == granted
+            {
+                let dist_sq = t.translation.distance_squared(cp);
+                let min_step_sq = if dist_sq <= 25.0 * 25.0 {
+                    0.05 * 0.05
+                } else {
+                    0.20 * 0.20
+                };
+                let step_sq = (xz[0] - pxz[0]).powi(2) + (xz[1] - pxz[1]).powi(2);
+                if step_sq < min_step_sq {
+                    if t.translation.y != py {
+                        t.translation.y = py;
+                        if let Some(rm) = motion.as_deref_mut() {
+                            rm.wow_pos = bevy_to_wow(t.translation);
+                        }
+                    }
+                    active.insert(entity);
+                    held += 1;
+                    return;
+                }
+            }
+        }
         cast += 1;
         if continuing.is_some() {
             swept += 1;
