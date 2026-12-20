@@ -151,7 +151,7 @@ pub struct DoodadOccluders<'w, 's> {
             Or<(
                 Added<PickOccluderPart>,
                 Changed<GlobalTransform>,
-                Changed<ViewVisibility>,
+                Changed<InheritedVisibility>,
             )>,
         ),
     >,
@@ -166,7 +166,7 @@ pub struct DoodadOccluders<'w, 's> {
             Or<(
                 Added<PickBlob>,
                 Changed<GlobalTransform>,
-                Changed<ViewVisibility>,
+                Changed<InheritedVisibility>,
             )>,
         ),
     >,

@@ -172,7 +172,7 @@ impl Hovered {
 
 /// The GameObject under the cursor this frame, by [`hover::update_hovered_object`]: usable, never
 /// selected. It acts only when nearer than the character pick ([`go_is_nearest`]).
-#[derive(Resource, Default, Clone, Copy)]
+#[derive(Resource, Default, Clone, Copy, PartialEq)]
 pub(crate) struct HoveredObject {
     pub(crate) target: Option<Entity>,
     pub(crate) guid: Option<u64>,

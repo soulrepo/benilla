@@ -933,6 +933,13 @@ impl ObjectPicker<'_, '_> {
         (self.cache.probe.armed(), self.cache.probe.now())
     }
 
+    #[inline]
+    fn inputs_changed(&self) -> bool {
+        self.cache.pickable.is_changed()
+            || self.go_gate.templates.is_changed()
+            || self.word.targeting()
+    }
+
     /// The GameObject under `ray`, cast through `cursor` (for the probe's report), against the
     /// world hit `occlusion` and the unit pick `unit_hovered`, whose hover keeps the halo shut;
     /// `sticky` is the last GameObject picked, which outranks everything in pass 2.
@@ -1171,6 +1178,7 @@ impl ObjectPicker<'_, '_> {
 
 /// The GameObject under the cursor this frame ([`ObjectPicker::pick`]), the aim the probe's for a
 /// cursorless window ([`super::hover_probe::aim_frame`]). Inert while mouse-looking or over the UI.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn update_hovered_object(
     camera: Query<(&Camera, &GlobalTransform), With<WorldCamera>>,
     window: Query<&Window, With<PrimaryWindow>>,
@@ -1179,32 +1187,64 @@ pub(super) fn update_hovered_object(
     occlusion: Res<PickOcclusion>,
     // The unit pick, earlier in the chain: a unit hover keeps the GameObject halo shut.
     unit_hovered: Res<Hovered>,
+    time: Option<Res<Time>>,
     mut hovered: ResMut<HoveredObject>,
     mut picker: ObjectPicker,
     mut sticky: ResMut<StickyPicks>,
+    mut cadence: Local<HoverCadence>,
 ) {
-    hovered.target = None;
-    hovered.guid = None;
-    hovered.distance = f32::MAX;
+    let empty = HoveredObject {
+        target: None,
+        guid: None,
+        distance: f32::MAX,
+    };
     // The sticky pick drops the moment the pointer is not ours.
     let yielded = rig.is_looking() || pointer_over_ui.0;
     if yielded {
         sticky.object = None;
     }
     let (Ok(cam), Ok(window)) = (camera.single(), window.single()) else {
+        cadence.last_ray = None;
+        hovered.set_if_neq(empty);
         return;
     };
-    let (_, probe_aim) = picker.probe_aim();
+    let (probing, probe_aim) = picker.probe_aim();
     if yielded {
+        cadence.last_ray = None;
+        hovered.set_if_neq(empty);
         return;
     }
     let Some(cursor) = window.cursor_position().or(probe_aim) else {
+        cadence.last_ray = None;
+        hovered.set_if_neq(empty);
         return;
     };
     let Ok(ray) = cam.0.viewport_to_world(cam.1, cursor) else {
+        cadence.last_ray = None;
+        hovered.set_if_neq(empty);
         return;
     };
-    *hovered = picker.pick(
+    let bits = ray_bits(ray);
+    let dt = time.as_deref().map_or(0.0, Time::delta_secs);
+    let stale_entity = hovered
+        .target
+        .is_some_and(|e| picker.guids.get(e).is_err());
+    let force = probing
+        || dt <= 0.0
+        || stale_entity
+        || cadence.last_ray != Some(bits)
+        || occlusion.is_changed()
+        || unit_hovered.is_changed()
+        || picker.inputs_changed();
+    if !force {
+        cadence.elapsed += dt;
+        if cadence.elapsed < IDLE_HOVER_PERIOD_SECS {
+            return;
+        }
+    }
+    cadence.last_ray = Some(bits);
+    cadence.elapsed = 0.0;
+    let next = picker.pick(
         ray,
         cam,
         window,
@@ -1213,6 +1253,7 @@ pub(super) fn update_hovered_object(
         &unit_hovered,
         &mut sticky.object,
     );
+    hovered.set_if_neq(next);
 }
 
 /// The world pick at one point, the reference's `PickAtCursor` (`0x481190`) as the press calls it
