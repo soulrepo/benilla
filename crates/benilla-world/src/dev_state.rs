@@ -28,7 +28,8 @@ pub static STILL_INPUTS_CHANGED: [std::sync::atomic::AtomicU32; 7] = [
     std::sync::atomic::AtomicU32::new(0),
 ];
 
-/// `Last`: count this frame's changed still-frame inputs into [`STILL_INPUTS_CHANGED`].
+/// `Last`: count this frame's changed still-frame inputs into [`STILL_INPUTS_CHANGED`]. Registered
+/// only when `WOW_LIVE_FPS` or `WOW_FPS_PROBE` is set.
 pub(crate) fn count_still_inputs(
     cam: Query<Ref<GlobalTransform>, With<crate::view::WorldCamera>>,
     debug: Res<DebugState>,
