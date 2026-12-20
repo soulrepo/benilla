@@ -671,7 +671,7 @@ pub(super) fn simulate_particles(
     if dump_frame.is_none() && !emit_dump {
         emitters
             .par_iter_mut()
-            .batching_strategy(bevy::ecs::batching::BatchingStrategy::fixed(8))
+            .batching_strategy(bevy::ecs::batching::BatchingStrategy::new().min_batch_size(32))
             .for_each_init(
                 || workers.borrow_local_mut(),
                 |worker, item| {
@@ -824,12 +824,39 @@ fn step_emitter(
             },
             None => Some((emitter.anchor_pos, false)),
         };
+        let (owner_hidden, vis_changed) = emitter
+            .owner
+            .and_then(|o| ctx.owners.try_hidden_with_changed(o))
+            .or_else(|| {
+                emitter
+                    .anchor
+                    .filter(|&a| Some(a) != emitter.owner)
+                    .and_then(|a| ctx.owners.try_hidden_with_changed(a))
+            })
+            .unwrap_or((false, false));
+        // Fast path for already-gated emitters whose owner/camera/visibility did not move:
+        // skip `is_parked_chain` and frustum/farclip checks completely (`gate_evaluated` is
+        // false when gated solely by `AnimParked`, so un-parking still re-checks below).
+        if let Some((_, pos_changed)) = subject {
+            if emitter.gate_evaluated
+                && emitter.gated
+                && ctx.gate_inputs_still
+                && !pos_changed
+                && !vis_changed
+            {
+                return;
+            }
+        }
         // And the owner's own draw verdict: an emitter is a world root, so a hide on its
         // model's hierarchy never reaches it. Also freeze when the owner/anchor/host rig (or an
-        // attached-model wearer up to 3 `ParentModel` hops) is `AnimParked`.
-        let owner_parked = emitter.anchor.is_some_and(|a| ctx.owners.is_parked_chain(a))
-            || emitter.host.is_some_and(|h| ctx.owners.is_parked_chain(h))
-            || emitter.owner.is_some_and(|o| ctx.owners.is_parked_chain(o));
+        // attached-model wearer up to 3 `ParentModel` hops) is `AnimParked`. Deduplicate
+        // anchor/host/owner (often identical) to avoid redundant parent-chain walks.
+        let a = emitter.anchor;
+        let h = emitter.host.filter(|&e| Some(e) != a);
+        let o = emitter.owner.filter(|&e| Some(e) != a && Some(e) != h);
+        let owner_parked = a.is_some_and(|e| ctx.owners.is_parked_chain(e))
+            || h.is_some_and(|e| ctx.owners.is_parked_chain(e))
+            || o.is_some_and(|e| ctx.owners.is_parked_chain(e));
         if owner_parked {
             if !emitter.gated {
                 emitter.gated = true;
@@ -842,15 +869,6 @@ fn step_emitter(
             emitter.gate_evaluated = false;
             return;
         }
-        let (owner_hidden, vis_changed) = emitter
-            .owner
-            .and_then(|o| ctx.owners.try_hidden_with_changed(o))
-            .or_else(|| {
-                emitter
-                    .anchor
-                    .and_then(|a| ctx.owners.try_hidden_with_changed(a))
-            })
-            .unwrap_or((false, false));
         if let Some((at, pos_changed)) = subject {
             if emitter.gate_evaluated && ctx.gate_inputs_still && !pos_changed && !vis_changed {
                 if emitter.gated {
@@ -1278,18 +1296,24 @@ fn step_emitter(
     //    × `particleDensity`.
     let emitting = !*draining
         && emitting_cached.unwrap_or_else(|| def.timing.emitting(clock_seq, elapsed_s, gseq_now));
-    let rate = def.timing.rate(clock_seq, elapsed_s, gseq_now);
-    let dist_lod =
-        (1.0 - (placement_pos.distance(e_cam_pos) - 50.0) * 0.02).clamp(0.25, 1.0);
-    let burst = accumulate_emission(
-        def.burst(),
-        rate,
-        emitting,
-        ctx.density * dist_lod,
-        dt,
-        accumulator,
-        gate_prev,
-    );
+    let (rate, dist_lod, burst) = if emitting || !children.is_empty() || dump.is_some() {
+        let rate = def.timing.rate(clock_seq, elapsed_s, gseq_now);
+        let dist_lod =
+            (1.0 - (placement_pos.distance(e_cam_pos) - 50.0) * 0.02).clamp(0.25, 1.0);
+        let burst = accumulate_emission(
+            def.burst(),
+            rate,
+            emitting,
+            ctx.density * dist_lod,
+            dt,
+            accumulator,
+            gate_prev,
+        );
+        (rate, dist_lod, burst)
+    } else {
+        *gate_prev = false;
+        (0.0, 1.0, 0.0)
+    };
     if burst > 0.0 && benilla_assets::trace::enabled() {
         benilla_assets::trace::line("fx", &format!("burst n={burst} t={elapsed_s:.2}s"));
     }
