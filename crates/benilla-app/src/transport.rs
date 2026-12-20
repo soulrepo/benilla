@@ -34,11 +34,22 @@ use benilla_world::ride_frame::RideFrame;
 use benilla_world::vis_chain::VisChainOnly;
 use benilla_world::world_map::CurrentMap;
 
+/// Set by [`tick_transports`] when at least one transport changed its physics `Position` or
+/// `Rotation` this frame, gating Avian's full-world `republish_moved_collider_aabbs` sweep.
+#[derive(Resource, Default)]
+struct TransportsMoved(bool);
+
+/// Distance beyond which an un-ridden transport with no riders skips per-frame `Transform` /
+/// Avian `Position` writes (vmangos streams `MO_TRANSPORT` boats and zeppelins map-wide, so a
+/// boat 4,000 yd away would otherwise force full-world collider-tree updates every frame).
+const FAR_TRANSPORT_DIST: f32 = 600.0;
+
 pub(crate) struct TransportPlugin;
 
 impl Plugin for TransportPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<Timetables>()
+            .init_resource::<TransportsMoved>()
             .add_message::<TransportLegLeft>()
             // After `AssetSet::Open`, whose Commands insert `WorldAssets`; unordered, this finds
             // none and silently does nothing.
@@ -49,15 +60,15 @@ impl Plugin for TransportPlugin {
             .add_systems(
                 Update,
                 // After the net drain and before input, so the deck is posed before the mover
-                // reads the world. avian refreshes collider AABBs in `FixedPostUpdate`, before
-                // `Update`, so without [`republish_moved_collider_aabbs`] the mover's casts see the
-                // deck's previous-frame box, above its rider after one long frame. It writes no
-                // tick resource, so a second run is idempotent; it sweeps every collider.
+                // reads the world. avian refreshes collider AABBs in `PostUpdate`/`FixedPostUpdate`,
+                // so [`republish_moved_collider_aabbs`] refreshes them mid-frame only when a
+                // transport actually moved.
                 (
                     deck_ticks(),
-                    republish_moved_collider_aabbs::<Collider>,
-                    compose_riders,
-                    ground_deck_riders,
+                    republish_moved_collider_aabbs::<Collider>
+                        .run_if(|moved: Res<TransportsMoved>| moved.0),
+                    compose_riders.run_if(any_with_component::<TransportRider>),
+                    ground_deck_riders.run_if(any_with_component::<TransportRider>),
                 )
                     .chain()
                     .after(benilla_world::schedule::WorldStage::Net)
@@ -126,6 +137,8 @@ pub(crate) struct Transport {
     drive: Drive,
     /// Last frame's `moving`, for the dock and depart log lines.
     was_moving: bool,
+    /// Whether this transport has written at least one initial pose on its current anchor.
+    posed_once: bool,
     /// The ship's leg as its tick last stored it (`+0x58`).
     leg: Option<usize>,
     /// The animation it last played (`+0x54`, −1 until the first): a leg change raises the route
@@ -138,6 +151,7 @@ impl Transport {
         Self {
             drive,
             was_moving: false,
+            posed_once: false,
             leg: None,
             anim: None,
         }
@@ -435,10 +449,13 @@ fn arm_transports(
 /// another map stores the leg and ends the tick (`0x5f5274`-`0x5f5279`), so a boat on the other
 /// continent's leg keeps its last pose in view; a lift never trips it. A ship we ride changing
 /// legs on our map, after its first animation, raises the route screen ([`TransportLegLeft`]).
-#[allow(clippy::type_complexity)] // one Bevy system's full input set
+#[allow(clippy::type_complexity, clippy::too_many_arguments)] // one Bevy system's full input set
 fn tick_transports(
     current_map: Option<Res<CurrentMap>>,
     player: Option<Res<crate::player::Player>>,
+    camera: Query<&GlobalTransform, With<benilla_world::view::WorldCamera>>,
+    riders: Query<&TransportRider>,
+    mut moved: Option<ResMut<TransportsMoved>>,
     mut legs_left: MessageWriter<TransportLegLeft>,
     mut transports: Query<(
         Entity,
@@ -456,10 +473,15 @@ fn tick_transports(
         ),
     )>,
 ) {
+    if let Some(m) = moved.as_deref_mut() {
+        m.0 = false;
+    }
     let Some(current_map) = current_map else {
         return;
     };
     let riding = player.as_ref().and_then(|p| p.ride_entity());
+    let cam_pos = camera.single().ok().map(|gt| gt.translation());
+    let mut any_moved = false;
     for (
         entity,
         guid,
@@ -478,6 +500,7 @@ fn tick_transports(
         if anchor.is_added() {
             transport.leg = None;
             transport.anim = None;
+            transport.posed_once = false;
         }
         let cycle = transport.cycle_ms(&anchor);
         let sample = transport.sample(cycle, current_map.0);
@@ -501,8 +524,25 @@ fn tick_transports(
             transport.leg = Some(sample.leg);
             continue;
         }
+        // Far-away map-wide transports (e.g. boats/zeppelins thousands of yards away) need no
+        // per-frame transform or Avian collider writes until they approach the viewer or carry a
+        // rider; their first pose still lands so any query sees a valid initial transform.
+        let near_or_active = !transport.posed_once
+            || riding == Some(entity)
+            || riders.iter().any(|r| r.transport_guid == guid.0)
+            || cam_pos.is_none_or(|cp| {
+                let target = benilla_assets::coords::wow_to_bevy(sample.pos);
+                let max_sq = FAR_TRANSPORT_DIST * FAR_TRANSPORT_DIST;
+                target.distance_squared(cp) <= max_sq
+                    || transform.translation.distance_squared(cp) <= max_sq
+            });
         // Write on change only: a docked deck samples the same pose every frame.
-        write_deck_pose(&sample, &mut transform, position, rotation);
+        if near_or_active {
+            transport.posed_once = true;
+            if write_deck_pose(&sample, &mut transform, position, rotation) {
+                any_moved = true;
+            }
+        }
         if !matches!(transport.drive, Drive::Taxi(_)) {
             continue;
         }
@@ -531,35 +571,44 @@ fn tick_transports(
             legs_left.write(TransportLegLeft { entry, leg });
         }
     }
+    if let Some(m) = moved.as_deref_mut() {
+        m.0 = any_moved;
+    }
 }
 
 /// Write a sampled pose into the transform and avian's `Position`/`Rotation`: avian syncs
 /// `Transform` before `Update`, so without the mirror this frame's casts see last frame's deck.
 /// Takes `&mut Mut<Transform>` so the change flag is set only on a real change; a plain
-/// `&mut Transform` would re-dirty the deck's whole subtree every frame.
+/// `&mut Transform` would re-dirty the deck's whole subtree every frame. Returns whether any
+/// physics/transform pose actually changed.
 fn write_deck_pose(
     sample: &TransportSample,
     transform: &mut Mut<Transform>,
     position: Option<Mut<Position>>,
     rotation: Option<Mut<Rotation>>,
-) {
+) -> bool {
     let translation = benilla_assets::coords::wow_to_bevy(sample.pos);
     let heading = Quat::from_rotation_y(sample.heading);
+    let mut changed = false;
     // Read through `Deref` (no flag), write through `DerefMut` (flag), only on a change.
     if transform.translation != translation || transform.rotation != heading {
         transform.translation = translation;
         transform.rotation = heading;
+        changed = true;
     }
     if let Some(mut p) = position {
         if p.0 != transform.translation {
             p.0 = transform.translation;
+            changed = true;
         }
     }
     if let Some(mut r) = rotation {
         if r.0 != transform.rotation {
             r.0 = transform.rotation;
+            changed = true;
         }
     }
+    changed
 }
 
 /// Frames the ridden transport's map may disagree with [`CurrentMap`] before it is logged; one
