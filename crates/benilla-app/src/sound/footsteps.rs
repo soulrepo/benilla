@@ -49,7 +49,34 @@ use benilla_world::schedule::WorldStage;
 
 use super::creature::CreatureVoices;
 use super::kit::{play_kit_ext, Bus, KitRef, PlayExtras, SoundCategory, SoundKits};
-use super::{AudioListener, SoundConfig, SoundOutput};
+use super::{math, AudioListener, SoundConfig, SoundOutput};
+
+/// Cached upper-bound `DistanceCutoff` across all foley kits and all footstep kits, so steps
+/// beyond every reachable cutoff bail before walking parent chains or querying world surfaces.
+#[derive(Default)]
+struct FootstepCutoffs {
+    foley_max: Option<f32>,
+    step_max: Option<f32>,
+}
+
+/// Largest `distance_cutoff` among `ids`, or `f32::INFINITY` if any kit has `cutoff <= 0.0` (never
+/// culled) or is absent from the catalog.
+fn max_kit_cutoff(
+    catalog: &benilla_formats::SoundKitCatalog,
+    ids: impl Iterator<Item = u32>,
+) -> f32 {
+    let mut max = 0.0f32;
+    for id in ids {
+        let Some(kit) = catalog.get(id) else {
+            return f32::INFINITY;
+        };
+        if kit.distance_cutoff <= 0.0 {
+            return f32::INFINITY;
+        }
+        max = max.max(kit.distance_cutoff);
+    }
+    max
+}
 
 /// The terrain-chain catalog; [`crate::footprints`] reads its `TerrainType.Flags` gate too.
 #[derive(Resource)]
@@ -84,8 +111,13 @@ fn footstep_sounds(
     parents: Query<&ChildOf>,
     root_state: Query<(Option<&ObjectStore>, Option<&MovementState>)>,
     footsteps: Option<Res<Footsteps>>,
-    // The foley's material table and creature catalog, one tuple for the 16-param ceiling.
-    foley: (Option<Res<super::Materials>>, Option<Res<Creatures>>),
+    // The foley's material table, creature catalog, and cached cutoffs, one tuple for the
+    // 16-param ceiling.
+    foley: (
+        Option<Res<super::Materials>>,
+        Option<Res<Creatures>>,
+        Local<FootstepCutoffs>,
+    ),
     objects: crate::net::Objects,
     mut items: Option<ResMut<Items>>,
     voices: Option<Res<CreatureVoices>>,
@@ -96,14 +128,24 @@ fn footstep_sounds(
     config: Res<SoundConfig>,
     listener: Res<AudioListener>,
 ) {
-    if events.is_empty() {
+    if events.is_empty() || config.world_hold {
+        events.clear();
         return;
     }
-    let (materials, creatures) = foley;
+    let (materials, creatures, mut cutoffs) = foley;
     let (Some(footsteps), Some(voices), Some(mut kits), Some(assets)) =
         (footsteps, voices, kits, assets)
     else {
         return;
+    };
+    let step_max = *cutoffs
+        .step_max
+        .get_or_insert_with(|| max_kit_cutoff(kits.catalog(), footsteps.0.kit_ids()));
+    let foley_max = match materials.as_deref() {
+        Some(mats) => *cutoffs
+            .foley_max
+            .get_or_insert_with(|| max_kit_cutoff(kits.catalog(), mats.0.foley_kits())),
+        None => 0.0,
     };
     let listener = listener.pos;
     for ev in events.read() {
@@ -113,6 +155,16 @@ fn footstep_sounds(
         let Ok((net, transform, collision)) = units.get(ev.entity) else {
             continue;
         };
+        let origin = transform.translation();
+        let foley_at = Vec3::new(origin.x, origin.y + FOLEY_HEIGHT, origin.z);
+        let step_at = ev.pos.unwrap_or(origin);
+        let foley_audible = foley_max > 0.0
+            && (foley_max.is_infinite() || math::audible(math::dist_sq(listener, foley_at), foley_max));
+        let step_audible = step_max > 0.0
+            && (step_max.is_infinite() || math::audible(math::dist_sq(listener, step_at), step_max));
+        if !foley_audible && !step_audible {
+            continue;
+        }
         // The state gates on the root unit: hover, stealth, player ghost.
         let mut root = ev.entity;
         while let Ok(child_of) = parents.get(root) {
@@ -129,32 +181,35 @@ fn footstep_sounds(
         }
         // The armor foley (`0x6233d9`), ahead of the gates below, on the stepping entity: a
         // mount's body rustles under the rider.
-        if let (Some(materials), Some(it)) = (materials.as_deref(), items.as_mut()) {
-            let material = match net.kind {
-                // `0x62fa30` reads the chest through the private inv-slot array: self only.
-                EntityKind::Player => super::worn_chest_material(store, &objects, it),
-                _ => net
-                    .display_id
-                    .and_then(|d| creatures.as_deref()?.foley_material(d)),
-            };
-            if let Some(kit) = material.and_then(|m| materials.0.foley_kit(m)) {
-                // The unit's origin, raised, not the fired key's point (`0x45851d`).
-                let mut at = transform.translation();
-                at.y += FOLEY_HEIGHT;
-                if let Err(e) = play_kit_ext(
-                    &mut kits,
-                    &assets,
-                    &mut out,
-                    &config,
-                    listener,
-                    KitRef::Id(kit),
-                    Some(at),
-                    SoundCategory::Sfx,
-                    PlayExtras::default(), // bus 0, uncapped, volume 1.0: `0x458870`'s
-                ) {
-                    warn!("foley (kit {kit}): {e:#}");
+        if foley_audible {
+            if let (Some(materials), Some(it)) = (materials.as_deref(), items.as_mut()) {
+                let material = match net.kind {
+                    // `0x62fa30` reads the chest through the private inv-slot array: self only.
+                    EntityKind::Player => super::worn_chest_material(store, &objects, it),
+                    _ => net
+                        .display_id
+                        .and_then(|d| creatures.as_deref()?.foley_material(d)),
+                };
+                if let Some(kit) = material.and_then(|m| materials.0.foley_kit(m)) {
+                    // The unit's origin, raised, not the fired key's point (`0x45851d`).
+                    if let Err(e) = play_kit_ext(
+                        &mut kits,
+                        &assets,
+                        &mut out,
+                        &config,
+                        listener,
+                        KitRef::Id(kit),
+                        Some(foley_at),
+                        SoundCategory::Sfx,
+                        PlayExtras::default(), // bus 0, uncapped, volume 1.0: `0x458870`'s
+                    ) {
+                        warn!("foley (kit {kit}): {e:#}");
+                    }
                 }
             }
+        }
+        if !step_audible {
+            continue;
         }
         // The voice row's class; zero or no row is silent (`0x6233ec`), with no default.
         let class = match net.display_id.and_then(|d| voices.0.for_display(d)) {
@@ -162,7 +217,7 @@ fn footstep_sounds(
             _ => continue,
         };
         // Wading picks the splash slot; swimming (deeper than the wade ceiling) is silent.
-        let wow = bevy_to_wow(transform.translation());
+        let wow = bevy_to_wow(origin);
         // The unit's own room claim, so an indoor floor under an ADT lake is dry.
         let who = benilla_world::world_point::Subject::Unit(ev.entity);
         let depth = world
@@ -174,7 +229,7 @@ fn footstep_sounds(
             continue;
         }
         // `None` is the reference's -1: silent, never the ground beneath a floor.
-        let Some(terrain) = world.terrain_type(&footsteps.0, who, transform.translation()) else {
+        let Some(terrain) = world.terrain_type(&footsteps.0, who, origin) else {
             continue;
         };
         let Some((dry, splash)) = footsteps.0.resolve_terrain(class, terrain) else {
@@ -203,7 +258,7 @@ fn footstep_sounds(
             KitRef::Id(kit),
             // The step plays at the event's point: `0x623390` hands `pos` to `0x458380` as both
             // the audibility reference and the play position (`0x458434`).
-            Some(ev.pos.unwrap_or_else(|| transform.translation())),
+            Some(step_at),
             SoundCategory::Sfx,
             PlayExtras {
                 bus: Bus::FOOTSTEP,
@@ -218,5 +273,10 @@ fn footstep_sounds(
 /// Registration hook for [`super::SoundPlugin`].
 pub(super) fn plugin(app: &mut App) {
     app.add_systems(Startup, load_footsteps.after(AssetSet::Open))
-        .add_systems(Update, footstep_sounds.in_set(WorldStage::Present));
+        .add_systems(
+            Update,
+            footstep_sounds
+                .in_set(WorldStage::Present)
+                .run_if(on_message::<AnimSoundEvent>),
+        );
 }

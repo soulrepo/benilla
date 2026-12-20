@@ -71,6 +71,14 @@ impl FootstepCatalog {
         self.terrain_sound.get(&terrain).copied()
     }
 
+    /// Every nonzero dry or splash `SoundEntries` kit referenced by the lookup table.
+    pub fn kit_ids(&self) -> impl Iterator<Item = u32> + '_ {
+        self.lookup
+            .values()
+            .flat_map(|&(dry, splash)| [dry, splash])
+            .filter(|&id| id != 0)
+    }
+
     pub fn len(&self) -> usize {
         self.lookup.len()
     }

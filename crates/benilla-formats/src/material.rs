@@ -50,6 +50,11 @@ impl MaterialCatalog {
         }
     }
 
+    /// Every nonzero foley `SoundEntries` kit referenced by `Material.dbc`.
+    pub fn foley_kits(&self) -> impl Iterator<Item = u32> + '_ {
+        self.foley.values().copied().filter(|&id| id != 0)
+    }
+
     pub fn len(&self) -> usize {
         self.foley.len()
     }
