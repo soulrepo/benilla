@@ -485,7 +485,26 @@ pub fn ray_posed_mesh(
     inflate: bool,
     max_t: f32,
     scratch: &mut Vec<Vec3>,
+    halo_possible: Option<&mut bool>,
 ) -> Option<f32> {
+    if let Some(flag) = halo_possible {
+        let Some((rig_origin, rows)) = palettes.slot_rows(slot, bones) else {
+            *flag = false;
+            return None;
+        };
+        return ray_posed_mesh_rows(
+            mesh_assets,
+            mesh_id,
+            rig_origin,
+            rows,
+            origin,
+            dir,
+            inflate,
+            max_t,
+            scratch,
+            Some(flag),
+        );
+    }
     let (rig_origin, rows) = palettes.slot_rows(slot, bones)?;
     ray_posed_mesh_rows(
         mesh_assets,
@@ -497,6 +516,7 @@ pub fn ray_posed_mesh(
         inflate,
         max_t,
         scratch,
+        None,
     )
 }
 
@@ -511,7 +531,11 @@ fn ray_posed_mesh_rows(
     inflate: bool,
     max_t: f32,
     scratch: &mut Vec<Vec3>,
+    mut halo_possible: Option<&mut bool>,
 ) -> Option<f32> {
+    if let Some(flag) = halo_possible.as_deref_mut() {
+        *flag = false;
+    }
     let mesh = mesh_assets.get(mesh_id)?;
     let VertexAttributeValues::Float32x3(positions) = mesh.attribute(Mesh::ATTRIBUTE_POSITION)?
     else {
@@ -612,6 +636,17 @@ fn ray_posed_mesh_rows(
         scratch.push(v);
     }
     let local_origin = origin - rig_origin;
+    if let Some(flag) = halo_possible.as_deref_mut() {
+        // Conservative upper bound on `|R * n|` for unit normals across any blended bone in this
+        // rig; if the ray misses `[bmin - pad, bmax + pad]`, Pass 2 (`inflate = true`) cannot hit
+        // this mesh and skips re-skinning it completely.
+        let mut max_row_sq = 0.0f32;
+        for r in rows {
+            max_row_sq = max_row_sq.max(r[0] * r[0] + r[1] * r[1] + r[2] * r[2]);
+        }
+        let pad = Vec3::splat(max_row_sq.sqrt() * 1.05 + 0.01);
+        *flag = ray_aabb(local_origin, dir, bmin - pad, bmax + pad).is_some();
+    }
     let entry = ray_aabb(local_origin, dir, bmin, bmax)?;
     if entry >= max_t {
         return None;
@@ -794,6 +829,7 @@ mod tests {
             false,
             f32::INFINITY,
             &mut scratch,
+            None,
         )
         .expect("the posed pick must hit the WOW-attributed mesh");
         assert!((t - 3.0).abs() < 1e-5);

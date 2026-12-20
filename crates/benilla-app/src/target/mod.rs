@@ -182,7 +182,7 @@ pub(crate) struct HoveredObject {
 
 /// This frame's world hit along the cursor ray, by [`hover::update_pick_occlusion`]: a unit or
 /// GameObject behind a wall is not hoverable (`0x480df0`).
-#[derive(Resource, Clone, Copy)]
+#[derive(Resource, Clone, Copy, PartialEq)]
 pub(crate) struct PickOcclusion {
     pub(crate) distance: f32,
     /// The world hit point, which the ground-targeting cursor rides, as in the reference.

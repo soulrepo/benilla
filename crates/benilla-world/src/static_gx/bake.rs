@@ -60,6 +60,7 @@ pub(super) fn flush_static_gx(mut gx: ResMut<StaticGx>, mut meshes: ResMut<Asset
         wmos,
         props,
         world,
+        occluder_epoch,
         ..
     } = &mut *gx;
     for (&cell, state) in cells.iter_mut() {
@@ -70,6 +71,7 @@ pub(super) fn flush_static_gx(mut gx: ResMut<StaticGx>, mut meshes: ResMut<Asset
         if state.items.is_empty() {
             if world.cells.contains_key(&cell) {
                 std::sync::Arc::make_mut(&mut world.cells).remove(&cell);
+                *occluder_epoch = occluder_epoch.wrapping_add(1);
             }
             continue;
         }
@@ -87,6 +89,7 @@ pub(super) fn flush_static_gx(mut gx: ResMut<StaticGx>, mut meshes: ResMut<Asset
             baked.draws.last().map_or(0, |d| d.vertex_range.end),
         );
         std::sync::Arc::make_mut(&mut world.cells).insert(cell, std::sync::Arc::new(baked));
+        *occluder_epoch = occluder_epoch.wrapping_add(1);
     }
     for (&instance, state) in wmos.iter_mut() {
         if !bake_due(state, world.wmos.contains_key(&instance), frame, now) {
@@ -125,6 +128,7 @@ pub(super) fn flush_static_gx(mut gx: ResMut<StaticGx>, mut meshes: ResMut<Asset
         if state.items.is_empty() {
             if world.props.contains_key(&instance) {
                 std::sync::Arc::make_mut(&mut world.props).remove(&instance);
+                *occluder_epoch = occluder_epoch.wrapping_add(1);
             }
             continue;
         }
@@ -144,6 +148,7 @@ pub(super) fn flush_static_gx(mut gx: ResMut<StaticGx>, mut meshes: ResMut<Asset
             baked.draws.last().map_or(0, |d| d.vertex_range.end),
         );
         std::sync::Arc::make_mut(&mut world.props).insert(instance, std::sync::Arc::new(baked));
+        *occluder_epoch = occluder_epoch.wrapping_add(1);
     }
 }
 

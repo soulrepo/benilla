@@ -300,6 +300,9 @@ pub struct StaticGx {
     fade_events: [u32; 3],
     /// [`StaticGx::flush_now`]'s request, cleared by the next flush.
     flush_now: bool,
+    /// Monotonic stamp bumped whenever drawn doodad/prop occluders change (bake, unload, exile,
+    /// visibility toggle), so [`crate::interact::DoodadOccluders`] can cache stationary-ray casts.
+    pub(crate) occluder_epoch: u64,
 }
 
 /// The divert hook's per-call facts, gathered at `assemble.rs`'s gate.
@@ -606,12 +609,15 @@ impl StaticGx {
         let Self {
             cells,
             pending_despawn,
+            occluder_epoch,
             ..
         } = self;
+        let mut any_changed = false;
         for cell in cells.values_mut() {
             let before = cell.items.len();
             cell.items.retain(|i| i.owner != owner);
             if cell.items.len() != before {
+                any_changed = true;
                 cell.rebuild_pick_bounds();
                 if !cell.dirty {
                     cell.dirty_since = frame;
@@ -644,7 +650,11 @@ impl StaticGx {
                     .fold((f32::MAX, 0.0), |(n, x), f| (n.min(f.near), x.max(f.far)));
                 cell.settled = None;
                 cell.bits_stale = true;
+                any_changed = true;
             }
+        }
+        if any_changed {
+            *occluder_epoch = occluder_epoch.wrapping_add(1);
         }
     }
 
@@ -676,6 +686,7 @@ impl StaticGx {
         }
         self.world.visible.clear();
         self.world.visible_wmos.clear();
+        self.occluder_epoch = self.occluder_epoch.wrapping_add(1);
         // The census counts this world only; carried across a map change it reads as a leak.
         self.declined = [0; 5];
         self.declined_logged = [0; 5];

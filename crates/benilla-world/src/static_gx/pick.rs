@@ -16,13 +16,89 @@ impl PickSource for StaticGx {
     }
 
     fn nearest_occluder(&self, ray: Ray3d) -> Option<f32> {
-        let mut out = Vec::new();
-        self.cast(ray, false, true, &mut out);
-        out.iter().map(|(_, hit)| hit.distance).reduce(f32::min)
+        self.nearest_occluder_within(ray, None)
     }
 }
 
 impl StaticGx {
+    /// Nearest occluding doodad distance strictly within `max_distance` (when given), avoiding
+    /// both `out` vector allocations and farther regions/items once an earlier hit bounds the ray.
+    pub(crate) fn nearest_occluder_within(
+        &self,
+        ray: Ray3d,
+        max_distance: Option<f32>,
+    ) -> Option<f32> {
+        let (origin, dir) = (ray.origin, *ray.direction);
+        let mut best = max_distance.unwrap_or(f32::INFINITY);
+        let mut hit_any = false;
+        let enters = |cell: &GxCell| {
+            if cell.pick_unbounded {
+                Some(0.0)
+            } else {
+                cell.pick_bounds
+                    .and_then(|(mn, mx)| ray_aabb(origin, dir, mn, mx))
+            }
+        };
+        let mut regions: Vec<(f32, Region)> = Vec::new();
+        for entry in &self.world.visible {
+            match entry {
+                super::render::GxDoodadVis::Cell(coord) => {
+                    if let Some(cell) = self.cells.get(coord) {
+                        if let Some(t) = enters(cell).filter(|&t| t <= best) {
+                            regions.push((t, Region::Cell(cell)));
+                        }
+                    }
+                }
+                super::render::GxDoodadVis::Prop(instance, sets) => {
+                    if let Some(cell) = self.props.get(instance) {
+                        if let Some(t) = enters(cell).filter(|&t| t <= best) {
+                            regions.push((t, Region::Prop(cell, sets)));
+                        }
+                    }
+                }
+            }
+        }
+        regions.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        let mut candidates: Vec<(f32, usize)> = Vec::new();
+        for (start, region) in regions {
+            if best < start {
+                break;
+            }
+            let cell = region.cell();
+            candidates.clear();
+            for (i, item) in cell.items.iter().enumerate() {
+                if !item.occludes {
+                    continue;
+                }
+                let entry = match item.world_bounds {
+                    Some((mn, mx)) => match ray_aabb(origin, dir, mn, mx) {
+                        Some(t) if t <= best => t,
+                        _ => continue,
+                    },
+                    None => 0.0,
+                };
+                if !region.draws(i) {
+                    continue;
+                }
+                candidates.push((entry, i));
+            }
+            candidates.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+            for &(entry, i) in &candidates {
+                if best < entry {
+                    break;
+                }
+                let item = &cell.items[i];
+                if let Some(hit) = ray_member(&item.geometry, item.transform, ray) {
+                    if hit.distance <= best {
+                        best = hit.distance;
+                        hit_any = true;
+                    }
+                }
+            }
+        }
+        hit_any.then_some(best)
+    }
+
     /// The cast over the drawn items, or with `occluders` over the drawn doodad items that occlude
     /// the pick alone ([`super::GxItem::occludes`]). Regions are walked nearest bound first, and
     /// without `all_hits` the walk stops at the first region that starts beyond the best hit.

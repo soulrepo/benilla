@@ -141,9 +141,60 @@ pub struct DoodadOccluders<'w, 's> {
         ),
     >,
     gx: Option<Res<'w, crate::static_gx::StaticGx>>,
+    #[allow(clippy::type_complexity)]
+    changed_parts: Query<
+        'w,
+        's,
+        (),
+        (
+            With<PickOccluderPart>,
+            Or<(
+                Added<PickOccluderPart>,
+                Changed<GlobalTransform>,
+                Changed<ViewVisibility>,
+            )>,
+        ),
+    >,
+    removed_parts: RemovedComponents<'w, 's, PickOccluderPart>,
+    #[allow(clippy::type_complexity)]
+    changed_blobs: Query<
+        'w,
+        's,
+        (),
+        (
+            With<PickBlob>,
+            Or<(
+                Added<PickBlob>,
+                Changed<GlobalTransform>,
+                Changed<ViewVisibility>,
+            )>,
+        ),
+    >,
+    removed_blobs: RemovedComponents<'w, 's, PickBlob>,
 }
 
 impl DoodadOccluders<'_, '_> {
+    /// Whether any occluding doodad part, merged blob, or `StaticGx` occluder changed since
+    /// `last_gx_epoch` (draining removal queues so steady frames return `false`).
+    pub fn cache_dirty(&mut self, last_gx_epoch: &mut u64) -> bool {
+        let mut dirty = false;
+        if self.removed_parts.read().next().is_some() {
+            dirty = true;
+        }
+        if self.removed_blobs.read().next().is_some() {
+            dirty = true;
+        }
+        if !self.changed_parts.is_empty() || !self.changed_blobs.is_empty() {
+            dirty = true;
+        }
+        let gx_epoch = self.gx.as_deref().map_or(0, |gx| gx.occluder_epoch);
+        if gx_epoch != *last_gx_epoch {
+            *last_gx_epoch = gx_epoch;
+            dirty = true;
+        }
+        dirty
+    }
+
     /// The distance along `ray` to the nearest occluding doodad batch.
     pub fn nearest(&self, ray: Ray3d) -> Option<f32> {
         self.nearest_within(ray, None)
@@ -192,7 +243,11 @@ impl DoodadOccluders<'_, '_> {
                 }
             }
         }
-        if let Some(d) = self.gx.as_deref().and_then(|gx| gx.nearest_occluder(ray)) {
+        if let Some(d) = self
+            .gx
+            .as_deref()
+            .and_then(|gx| gx.nearest_occluder_within(ray, best))
+        {
             if best.is_none_or(|b| d <= b) {
                 best = Some(d);
                 hit_any = true;

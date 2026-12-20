@@ -175,8 +175,14 @@ pub(super) fn cull_cells(
         props,
         world,
         fade_events,
+        occluder_epoch,
         ..
     } = &mut *gx;
+    let fade_events_before = *fade_events;
+    let mut occluders_dirty = debug.is_changed()
+        || view.is_changed()
+        || windows.is_changed()
+        || claim.is_changed();
     // Reap regions whose instance died with its placement; a WMO placement never changes owner
     // tile (the straddler handoff is M2-only).
     wmos.retain(|e, _| instances.contains(*e));
@@ -186,10 +192,15 @@ pub(super) fn cull_cells(
     props.retain(|e, _| instances.contains(*e));
     if world.props.keys().any(|e| !instances.contains(*e)) {
         std::sync::Arc::make_mut(&mut world.props).retain(|e, _| instances.contains(*e));
+        occluders_dirty = true;
     }
+    let prev_vis_len = world.visible.len();
     world.visible.clear();
     world.visible_wmos.clear();
     let Some((cam_t, proj, frustum)) = cam_view else {
+        if prev_vis_len > 0 || occluders_dirty {
+            *occluder_epoch = occluder_epoch.wrapping_add(1);
+        }
         return;
     };
     let cam_pos = cam_t.translation();
@@ -422,6 +433,12 @@ pub(super) fn cull_cells(
         }
         admitted.sort_unstable_by_key(|(d, _)| *d);
         world.visible.extend(admitted.into_iter().map(|(_, v)| v));
+    }
+    if occluders_dirty
+        || *fade_events != fade_events_before
+        || world.visible.len() != prev_vis_len
+    {
+        *occluder_epoch = occluder_epoch.wrapping_add(1);
     }
     // WMO regions: the dev WMO toggle, then per-group admission, near-first.
     if m.kind_visible[crate::model_render::kind_index(crate::model_render::ModelKind::Wmo)] {
