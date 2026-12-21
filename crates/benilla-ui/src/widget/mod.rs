@@ -623,8 +623,10 @@ impl WidgetArena {
         self.next_kb_stamp += 1;
         let mut linked = None;
         let mut paint_effect = false;
+        let mut mouse_visible = false;
         if let Some(f) = self.frame_mut_untracked(h) {
             paint_effect = Self::has_paint_effect(f);
+            mouse_visible = f.effective_visible && f.mouse_enabled;
             f.insertion_seq = seq;
             f.char_stamp = stamp;
             f.key_stamp = stamp;
@@ -643,7 +645,9 @@ impl WidgetArena {
             }
             self.link_bound(strata, level);
             self.bump_draw_order();
-            self.bump_pick_order();
+            if mouse_visible {
+                self.bump_pick_order();
+            }
         }
     }
 
@@ -859,7 +863,8 @@ impl WidgetArena {
         if visible && kind != FrameKind::Frame {
             self.bump_paint_order();
         }
-        self.bump_pick_order();
+        // Newly created frames start with `mouse_enabled = false`, so they cannot enter
+        // `mouse_pick_order` until `set_mouse_enabled(..., true)` is called.
         handle
     }
 
@@ -890,6 +895,7 @@ impl WidgetArena {
             return;
         };
         let had_paint = frame.effective_visible && Self::has_paint_effect(frame);
+        let had_pick = frame.effective_visible && frame.mouse_enabled;
         let children = frame.children.clone();
         let regions = frame.regions.clone();
         let parent = frame.parent;
@@ -923,7 +929,9 @@ impl WidgetArena {
         if had_paint {
             self.bump_paint_order();
         }
-        self.bump_pick_order();
+        if had_pick {
+            self.bump_pick_order();
+        }
     }
 
     pub fn create_region(

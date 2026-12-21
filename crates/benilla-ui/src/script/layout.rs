@@ -1531,7 +1531,6 @@ impl UiScript {
                         let old = resolved.get(&h).copied();
                         if !opt_rect_bits_eq(old, Some(r)) {
                             resolved.insert(h, r);
-                            *mouse_rect_gen = mouse_rect_gen.wrapping_add(1);
                             paint_dirty_frames.push(h);
                             state_hash ^= node_rect_hash(id, old) ^ node_rect_hash(id, Some(r));
                             if moved_sample_len < moved_sample.len() {
@@ -1542,25 +1541,37 @@ impl UiScript {
                             // The rect store's callback runs `0x764a20` (`0x76b648`).
                             if let Some(f) = arena.frame(h) {
                                 *rects_moved |= 1 << f.strata.index();
-                                if matches!(f.kind_state, crate::widget::KindState::Scroll(_)) {
+                                let is_scroll =
+                                    matches!(f.kind_state, crate::widget::KindState::Scroll(_));
+                                if is_scroll {
                                     *paint_full_dirty = true;
+                                }
+                                // Only visible mouse-enabled frames or ScrollFrame clip ancestors
+                                // can affect mouse hit-testing; skip bumping `mouse_rect_gen` for
+                                // cast bars, hidden frames, status bars, and non-mouse buffs.
+                                if f.effective_visible && (f.mouse_enabled || is_scroll) {
+                                    *mouse_rect_gen = mouse_rect_gen.wrapping_add(1);
                                 }
                             }
                         }
                     }
                     None => {
                         if let Some(old) = resolved.remove(&h) {
-                            *mouse_rect_gen = mouse_rect_gen.wrapping_add(1);
                             paint_dirty_frames.push(h);
                             state_hash ^= node_rect_hash(id, Some(old)) ^ node_rect_hash(id, None);
                             if moved_sample_len < moved_sample.len() {
                                 moved_sample[moved_sample_len] = (id, Some(old), None);
                                 moved_sample_len += 1;
                             }
-                            if arena.frame(h).is_some_and(|f| {
-                                matches!(f.kind_state, crate::widget::KindState::Scroll(_))
-                            }) {
-                                *paint_full_dirty = true;
+                            if let Some(f) = arena.frame(h) {
+                                let is_scroll =
+                                    matches!(f.kind_state, crate::widget::KindState::Scroll(_));
+                                if is_scroll {
+                                    *paint_full_dirty = true;
+                                }
+                                if f.effective_visible && (f.mouse_enabled || is_scroll) {
+                                    *mouse_rect_gen = mouse_rect_gen.wrapping_add(1);
+                                }
                             }
                             changed = true;
                         }

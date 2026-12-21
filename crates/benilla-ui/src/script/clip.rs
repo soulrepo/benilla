@@ -12,9 +12,14 @@ use super::FrameHandle;
 /// right, top, bottom]` hit-rect insets times its effective scale (y-up), the insets being in the
 /// frame's own units; an over-shrunk rect collapses to empty rather than inverting.
 pub(super) fn hit_rect(model: &Model, fh: FrameHandle, r: Rect) -> Rect {
-    let s = super::object::eff_scale(model, fh);
+    let raw = model.arena.hit_rect_insets(fh);
     let u = model.layout_units();
-    let [left, right, top, bottom] = model.arena.hit_rect_insets(fh).map(|i| i.script(u) * s);
+    let [l0, r0, t0, b0] = raw.map(|i| i.script(u));
+    if l0 == 0.0 && r0 == 0.0 && t0 == 0.0 && b0 == 0.0 {
+        return r;
+    }
+    let s = super::object::eff_scale(model, fh);
+    let [left, right, top, bottom] = [l0 * s, r0 * s, t0 * s, b0 * s];
     Rect {
         left: r.left + left,
         right: (r.right - right).max(r.left + left),
