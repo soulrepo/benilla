@@ -584,9 +584,10 @@ pub(super) fn simulate_particles(
     mut locals: (
         Local<Vec<CachedBoothCam>>,
         Local<bevy::utils::Parallel<ParticleWorker>>,
+        Local<Vec<Entity>>,
     ),
 ) {
-    let (booth_cam_cache, workers) = (&mut locals.0, &mut locals.1);
+    let (booth_cam_cache, workers, active_emitters) = (&mut locals.0, &mut locals.1, &mut locals.2);
     let (time, tuning) = clock;
     let Ok((world_cam, cam_tf, frustum, camera, projection, cam_local)) = cam.single() else {
         return;
@@ -617,12 +618,17 @@ pub(super) fn simulate_particles(
 
     booth_cam_cache.clear();
     for (entity, tf, layers, camera, throttled) in &booth_cams {
-        let (_, rot, _) = tf.to_scale_rotation_translation();
+        let (pos, right, up) = if camera.is_active || throttled {
+            let (_, rot, _) = tf.to_scale_rotation_translation();
+            (tf.translation(), rot * Vec3::X, rot * Vec3::Y)
+        } else {
+            (Vec3::ZERO, Vec3::X, Vec3::Y)
+        };
         booth_cam_cache.push(CachedBoothCam {
             entity,
-            pos: tf.translation(),
-            right: rot * Vec3::X,
-            up: rot * Vec3::Y,
+            pos,
+            right,
+            up,
             layers: layers.clone(),
             is_active: camera.is_active,
             throttled,
@@ -669,15 +675,62 @@ pub(super) fn simulate_particles(
     }
 
     if dump_frame.is_none() && !emit_dump {
-        emitters
-            .par_iter_mut()
-            .batching_strategy(bevy::ecs::batching::BatchingStrategy::fixed(8))
-            .for_each_init(
-                || workers.borrow_local_mut(),
-                |worker, item| {
-                    step_emitter(&ctx, worker, item, None);
-                },
-            );
+        if gate_inputs_still {
+            // Steady-camera fast path: read-only pre-filter skips already-gated doodad, frozen
+            // booth, and stationary entity emitters so only genuinely active/re-evaluating
+            // emitters are dispatched in balanced parallel chunks.
+            active_emitters.clear();
+            for (entity, emitter, _, _, fade, layers, _, _) in emitters.iter() {
+                if !is_definitely_gated_still(
+                    emitter,
+                    fade.as_ref(),
+                    layers,
+                    booth_cam_cache,
+                    &owners,
+                ) {
+                    active_emitters.push(entity);
+                }
+            }
+            if active_emitters.len() <= 8 {
+                let mut worker = workers.borrow_local_mut();
+                for &entity in active_emitters.iter() {
+                    if let Ok(item) = emitters.get_mut(entity) {
+                        step_emitter(&ctx, &mut worker, item, None);
+                    }
+                }
+            } else {
+                let pool = bevy::tasks::ComputeTaskPool::get();
+                let threads = pool.thread_num().max(1);
+                let chunk_size = active_emitters.len().div_ceil(threads * 2).clamp(2, 8);
+                let emitters_ref = &emitters;
+                let workers_ref = &*workers;
+                let ctx_ref = &ctx;
+                pool.scope(|scope| {
+                    for chunk in active_emitters.chunks(chunk_size) {
+                        scope.spawn(async move {
+                            let mut worker = workers_ref.borrow_local_mut();
+                            for &entity in chunk {
+                                // SAFETY: `active_emitters` came from `emitters.iter()`, so every
+                                // entity across all chunks is distinct.
+                                if let Ok(item) = unsafe { emitters_ref.get_unchecked(entity) } {
+                                    step_emitter(ctx_ref, &mut worker, item, None);
+                                }
+                            }
+                        });
+                    }
+                });
+            }
+        } else {
+            emitters
+                .par_iter_mut()
+                .batching_strategy(bevy::ecs::batching::BatchingStrategy::fixed(8))
+                .for_each_init(
+                    || workers.borrow_local_mut(),
+                    |worker, item| {
+                        step_emitter(&ctx, worker, item, None);
+                    },
+                );
+        }
     } else {
         let mut worker = workers.borrow_local_mut();
         for item in &mut emitters {
@@ -710,6 +763,62 @@ pub(super) fn simulate_particles(
             }
         }
     }
+}
+
+/// Fast read-only check used on `gate_inputs_still` frames to skip already-gated doodad, frozen
+/// booth, and stationary entity emitters before dispatching parallel tasks. Matches the early-out
+/// conditions at the top of [`step_emitter`].
+#[inline]
+fn is_definitely_gated_still(
+    emitter: &ParticleEmitter,
+    fade: Option<&Ref<EmitterFade>>,
+    layers: Option<&RenderLayers>,
+    booth_cams: &[CachedBoothCam],
+    owners: &Owners,
+) -> bool {
+    if !emitter.gated {
+        return false;
+    }
+    let booth = layers
+        .filter(|l| !l.intersects(&RenderLayers::default()))
+        .and_then(|l| booth_cams.iter().find(|c| c.layers.intersects(l)));
+    if scene_frozen(
+        booth.map(|c| (c.is_active, c.throttled)),
+        emitter.frozen,
+        emitter.draining,
+    ) {
+        return true;
+    }
+    if booth.is_some() {
+        return false;
+    }
+    if let Some(f) = fade {
+        return emitter.gate_evaluated && !f.is_changed();
+    }
+    if emitter.draining || !emitter.gate_evaluated {
+        return false;
+    }
+    let pos_changed = match emitter.owner {
+        Some(o) => match owners.gt_with_changed(o) {
+            Some((_, changed)) => changed,
+            None => return false,
+        },
+        None => false,
+    };
+    if pos_changed {
+        return false;
+    }
+    let vis_changed = emitter
+        .owner
+        .and_then(|o| owners.try_hidden_with_changed(o))
+        .or_else(|| {
+            emitter
+                .anchor
+                .filter(|&a| Some(a) != emitter.owner)
+                .and_then(|a| owners.try_hidden_with_changed(a))
+        })
+        .is_some_and(|(_, changed)| changed);
+    !vis_changed
 }
 
 fn step_emitter(
