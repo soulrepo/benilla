@@ -5,9 +5,13 @@
 //!    `sync_simple_transforms_fast`): restricts dirty-tree marking to hierarchy entities, uses
 //!    `set_if_neq` on roots so animating child anchors do not spuriously dirty stationary roots,
 //!    and walks dirty subtrees inline without Bevy's `max_depth = 1` spin-locking worker pool.
-//! 2. **Visibility culling** (`check_visibility_fast`): filters to renderable/pickable entities
-//!    (`VisibilityClass` or `PickBox`, excluding `ParkedMesh`), skips all layer-0 world entities for
-//!    non-layer-0 cameras (UI/booths), and scans the small layered pool serially.
+//! 2. **Visibility propagation & culling** (`visibility_propagate_fast`, `check_visibility_fast`):
+//!    replaces Bevy's `visibility_propagate_system`, `reset_view_visibility`, `check_visibility`,
+//!    and `mark_newly_hidden_entities_invisible`. Standalone roots sync `InheritedVisibility` via a
+//!    linear `Changed<Visibility>` slice without `Or<...>` or random access; immutable leaf meshes
+//!    (`StaticUnitVisPart`, `ZfillTwinOf`, `StraddleTwinOf`) settle into `StaticVisSettled` while
+//!    still inheriting parent hides; and `check_visibility_fast` tracks the ~2k previously visible
+//!    entities directly, eliminating both 25k-entity `par_iter_mut()` `ViewVisibility` sweeps.
 //! 3. **Inactive camera bindings** (`strip_inactive_view_bindings`): removes stale
 //!    `ViewShadowBindings` / `ViewClusterBindings` / `MeshViewBindGroup` from sleeping `Camera3d`
 //!    render entities (`Without<ExtractedView>`) so `prepare_mesh_view_bind_groups` does not
@@ -70,7 +74,8 @@ impl Plugin for FastBevyPlugin {
         if std::env::var_os("WOW_STOCK_BEVY_CORE").is_some() {
             return;
         }
-        app.add_systems(PreStartup, install_fast_bevy_schedules);
+        app.add_systems(PreStartup, install_fast_bevy_schedules)
+            .add_observer(unmark_static_vis_settled);
         if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
             render_app
                 .add_systems(
@@ -175,17 +180,35 @@ fn install_fast_bevy_schedules(world: &mut World) {
         }
     }
 
-    // 2. Replace Bevy's check_visibility in PostUpdate when VisibilityPlugin ran.
+    // 2. Replace Bevy's visibility propagation, view-visibility reset/clear sweeps, and
+    //    `check_visibility` in PostUpdate when VisibilityPlugin ran.
     if targets.visibility {
         let _ = world.try_schedule_scope(PostUpdate, |world, schedule| {
-            let removed = schedule
+            let removed_check = schedule
                 .remove_systems_in_set(
                     bevy::camera::visibility::check_visibility,
                     world,
                     ScheduleCleanupPolicy::RemoveSystemsOnly,
                 )
                 .unwrap_or(0);
-            if removed > 0 {
+            let removed_prop = schedule
+                .remove_systems_in_set(
+                    VisibilitySystems::VisibilityPropagate,
+                    world,
+                    ScheduleCleanupPolicy::RemoveSystemsOnly,
+                )
+                .unwrap_or(0);
+            let _ = schedule.remove_systems_in_set(
+                VisibilitySystems::MarkNewlyHiddenEntitiesInvisible,
+                world,
+                ScheduleCleanupPolicy::RemoveSystemsOnly,
+            );
+            if removed_prop > 0 {
+                schedule.add_systems(
+                    visibility_propagate_fast.in_set(VisibilitySystems::VisibilityPropagate),
+                );
+            }
+            if removed_check > 0 {
                 schedule.add_systems(
                     check_visibility_fast
                         .in_set(VisibilitySystems::CheckVisibility)
@@ -731,17 +754,217 @@ fn sync_simple_transforms_fast(
     }
 }
 
+/// ZST marker placed on static leaf child meshes (`StaticUnitVisPart`, `ZfillTwinOf`,
+/// `StraddleTwinOf` with `ChildOf` and no `Children`) after their initial visibility propagation
+/// so [`visibility_propagate_fast`] skips per-frame `Changed<Visibility>` / `Changed<ChildOf>`
+/// scans on thousands of immutable character/equipment/twin submeshes while still propagating
+/// parent `Visibility` changes down into them.
+#[derive(Component)]
+struct StaticVisSettled;
+
+/// Strips [`StaticVisSettled`] if [`crate::model_render::StaticUnitVisPart`] is removed post-spawn
+/// (e.g., when a dynamic `MatAnim` is attached after initial spawn).
+fn unmark_static_vis_settled(
+    trigger: On<Remove, crate::model_render::StaticUnitVisPart>,
+    settled: Query<(), With<StaticVisSettled>>,
+    mut commands: Commands,
+) {
+    if settled.contains(trigger.entity) {
+        commands.entity(trigger.entity).remove::<StaticVisSettled>();
+    }
+}
+
+/// Fast replacement for Bevy's `visibility_propagate_system`:
+/// - Syncs standalone roots (`Without<ChildOf>, Without<Children>`) via a linear `Changed<Visibility>`
+///   slice with zero `Or<...>` tick checks and zero random entity lookups.
+/// - Scans hierarchy entities (`Or<(With<ChildOf>, With<Children>)>`) excluding [`StaticVisSettled`]
+///   leaves, settling eligible immutable leaves after their first propagation (with a `DebugState`
+///   change fallback so dev-panel visibility toggles still reach settled parts).
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
+fn visibility_propagate_fast(
+    mut vis_set: ParamSet<(
+        Query<
+            (&Visibility, &mut InheritedVisibility),
+            (Changed<Visibility>, Without<ChildOf>, Without<Children>),
+        >,
+        Query<(&Visibility, &mut InheritedVisibility)>,
+    )>,
+    changed_hier: Query<
+        (Entity, &Visibility, Option<&ChildOf>, Option<&Children>),
+        (
+            With<InheritedVisibility>,
+            Or<(Changed<Visibility>, Changed<ChildOf>)>,
+            Or<(With<ChildOf>, With<Children>)>,
+            Without<StaticVisSettled>,
+        ),
+    >,
+    changed_settled_debug: Query<
+        (Entity, &Visibility, Option<&ChildOf>, Option<&Children>),
+        (
+            With<InheritedVisibility>,
+            Changed<Visibility>,
+            With<StaticVisSettled>,
+        ),
+    >,
+    settle_candidates: Query<
+        (),
+        (
+            Or<(
+                With<crate::model_render::StaticUnitVisPart>,
+                With<crate::zfill::ZfillTwinOf>,
+                With<crate::straddle::StraddleTwinOf>,
+            )>,
+            With<ChildOf>,
+            Without<Children>,
+        ),
+    >,
+    children_query: Query<&Children, (With<Visibility>, With<InheritedVisibility>)>,
+    mut orphaned: RemovedComponents<ChildOf>,
+    debug: Option<Res<crate::dev_state::DebugState>>,
+    mut commands: Commands,
+) {
+    // 1. Standalone roots: direct linear slice without hierarchy lookups.
+    for (vis, mut inherited) in &mut vis_set.p0() {
+        let want = !matches!(*vis, Visibility::Hidden);
+        if inherited.get() != want {
+            *inherited = if want {
+                InheritedVisibility::VISIBLE
+            } else {
+                InheritedVisibility::HIDDEN
+            };
+        }
+    }
+
+    // 2. Hierarchy entities (and settled leaves if debug-panel visibility toggles changed).
+    let mut visibility_query = vis_set.p1();
+    let propagate_root = |entity: Entity,
+                          visibility: &Visibility,
+                          child_of: Option<&ChildOf>,
+                          children: Option<&Children>,
+                          visibility_query: &mut Query<(&Visibility, &mut InheritedVisibility)>,
+                          children_query: &Query<
+                              &Children,
+                              (With<Visibility>, With<InheritedVisibility>),
+                          >| {
+        let is_visible = match visibility {
+            Visibility::Visible => true,
+            Visibility::Hidden => false,
+            Visibility::Inherited => child_of
+                .and_then(|c| visibility_query.get(c.parent()).ok())
+                .is_none_or(|(_, x)| x.get()),
+        };
+        let Ok((_, mut inherited_visibility)) = visibility_query.get_mut(entity) else {
+            return;
+        };
+        if inherited_visibility.get() != is_visible {
+            *inherited_visibility = if is_visible {
+                InheritedVisibility::VISIBLE
+            } else {
+                InheritedVisibility::HIDDEN
+            };
+            for &child in children.into_iter().flatten() {
+                propagate_vis_recursive(is_visible, child, visibility_query, children_query);
+            }
+        }
+    };
+
+    for (entity, visibility, child_of, children) in &changed_hier {
+        if settle_candidates.contains(entity) {
+            commands.entity(entity).insert(StaticVisSettled);
+        }
+        propagate_root(
+            entity,
+            visibility,
+            child_of,
+            children,
+            &mut visibility_query,
+            &children_query,
+        );
+    }
+
+    if debug.as_ref().is_some_and(|d| d.is_changed()) {
+        for (entity, visibility, child_of, children) in &changed_settled_debug {
+            propagate_root(
+                entity,
+                visibility,
+                child_of,
+                children,
+                &mut visibility_query,
+                &children_query,
+            );
+        }
+    }
+
+    // 3. Entities orphaned from a hidden parent (`RemovedComponents<ChildOf>`).
+    for entity in orphaned.read() {
+        let Ok((visibility, mut inherited_visibility)) = visibility_query.get_mut(entity) else {
+            continue;
+        };
+        let is_visible = !matches!(*visibility, Visibility::Hidden);
+        if inherited_visibility.get() != is_visible {
+            *inherited_visibility = if is_visible {
+                InheritedVisibility::VISIBLE
+            } else {
+                InheritedVisibility::HIDDEN
+            };
+            if let Ok(children) = children_query.get(entity) {
+                for child in children.iter() {
+                    propagate_vis_recursive(
+                        is_visible,
+                        child,
+                        &mut visibility_query,
+                        &children_query,
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn propagate_vis_recursive(
+    parent_is_visible: bool,
+    entity: Entity,
+    visibility_query: &mut Query<(&Visibility, &mut InheritedVisibility)>,
+    children_query: &Query<&Children, (With<Visibility>, With<InheritedVisibility>)>,
+) {
+    let Ok((visibility, mut inherited_visibility)) = visibility_query.get_mut(entity) else {
+        return;
+    };
+    let is_visible = match visibility {
+        Visibility::Visible => true,
+        Visibility::Hidden => false,
+        Visibility::Inherited => parent_is_visible,
+    };
+    if inherited_visibility.get() != is_visible {
+        *inherited_visibility = if is_visible {
+            InheritedVisibility::VISIBLE
+        } else {
+            InheritedVisibility::HIDDEN
+        };
+        if let Ok(children) = children_query.get(entity) {
+            for child in children.iter() {
+                propagate_vis_recursive(is_visible, child, visibility_query, children_query);
+            }
+        }
+    }
+}
+
 /// Layer-partitioned, `VisibilityClass`/`PickBox`-filtered replacement for Bevy's
-/// `check_visibility`:
+/// `check_visibility` + `reset_view_visibility` + `mark_newly_hidden_entities_invisible`:
 /// - Non-layer-0 cameras (UI pass, portrait booths, UI model tiles, debug panel) never scan the
 ///   layer-0 world query at all.
 /// - Non-renderable hierarchy roots (`Without<VisibilityClass>, Without<PickBox>`) and
 ///   [`ParkedMesh`] entities are excluded at the archetype level.
-/// - The small `With<RenderLayers>` pool (~300–500 UI/booth entities) runs serially with zero
-///   `ComputeTaskPool` barrier.
-#[allow(clippy::type_complexity)]
+/// - Tracks the ~2k entities visible in any view from the previous frame and clears only those that
+///   left all active views this frame, preserving exact `Changed<ViewVisibility>` semantics without
+///   running Bevy's two 25k-entity `par_iter_mut()` sweeps (`reset_view_visibility` and
+///   `mark_newly_hidden_entities_invisible`).
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
 fn check_visibility_fast(
-    mut thread_queues: Local<Parallel<TypeIdMap<Vec<Entity>>>>,
+    mut thread_queues: Local<Parallel<(TypeIdMap<Vec<Entity>>, Vec<Entity>)>>,
+    mut prev_visible: Local<Vec<Entity>>,
+    mut curr_visible: Local<bevy::ecs::entity::EntityHashSet>,
+    mut vis_initialized: Local<bool>,
     mut view_query: Query<(
         Entity,
         &mut VisibleEntities,
@@ -750,44 +973,59 @@ fn check_visibility_fast(
         &Camera,
         Has<NoCpuCulling>,
     )>,
-    mut default_layer: Query<
-        (
-            Entity,
-            &InheritedVisibility,
-            &mut ViewVisibility,
-            Option<&VisibilityClass>,
-            Option<&Aabb>,
-            &GlobalTransform,
-            Has<NoFrustumCulling>,
-            Has<VisibilityRange>,
-        ),
-        (
-            Or<(With<VisibilityClass>, With<PickBox>)>,
-            Without<RenderLayers>,
-            Without<ParkedMesh>,
-        ),
-    >,
-    mut layered: Query<
-        (
-            Entity,
-            &InheritedVisibility,
-            &mut ViewVisibility,
-            Option<&VisibilityClass>,
-            &RenderLayers,
-            Option<&Aabb>,
-            &GlobalTransform,
-            Has<NoFrustumCulling>,
-            Has<VisibilityRange>,
-        ),
-        (
-            Or<(With<VisibilityClass>, With<PickBox>)>,
-            Without<ParkedMesh>,
-        ),
-    >,
+    mut vis_queries: ParamSet<(
+        Query<
+            (
+                Entity,
+                &InheritedVisibility,
+                &mut ViewVisibility,
+                Option<&VisibilityClass>,
+                Option<&Aabb>,
+                &GlobalTransform,
+                Has<NoFrustumCulling>,
+                Has<VisibilityRange>,
+            ),
+            (
+                Or<(With<VisibilityClass>, With<PickBox>)>,
+                Without<RenderLayers>,
+                Without<ParkedMesh>,
+            ),
+        >,
+        Query<
+            (
+                Entity,
+                &InheritedVisibility,
+                &mut ViewVisibility,
+                Option<&VisibilityClass>,
+                &RenderLayers,
+                Option<&Aabb>,
+                &GlobalTransform,
+                Has<NoFrustumCulling>,
+                Has<VisibilityRange>,
+            ),
+            (
+                Or<(With<VisibilityClass>, With<PickBox>)>,
+                Without<ParkedMesh>,
+            ),
+        >,
+        Query<(Entity, &mut ViewVisibility)>,
+    )>,
     visible_entity_ranges: Option<Res<VisibleEntityRanges>>,
 ) {
     let visible_entity_ranges = visible_entity_ranges.as_deref();
     let default_mask = RenderLayers::default();
+
+    // Seed `prev_visible` once on frame 1 in case any entity entered already marked visible.
+    if !*vis_initialized {
+        *vis_initialized = true;
+        for (entity, vv) in vis_queries.p2().iter() {
+            if vv.get() {
+                prev_visible.push(entity);
+            }
+        }
+    }
+
+    curr_visible.clear();
 
     for (view, mut visible_entities, frustum, maybe_view_mask, camera, no_cpu_culling) in
         &mut view_query
@@ -801,12 +1039,13 @@ fn check_visibility_fast(
 
         // Layer-0 world entities: only test for views that intersect layer 0 (WorldCamera).
         if view_mask.intersects(&default_mask) {
+            let mut default_layer = vis_queries.p0();
             default_layer
                 .par_iter_mut()
                 .batching_strategy(BatchingStrategy::fixed(256))
                 .for_each_init(
                     || thread_queues.borrow_local_mut(),
-                    |queue,
+                    |local,
                      (
                         entity,
                         inherited_visibility,
@@ -848,25 +1087,33 @@ fn check_visibility_fast(
                             }
                         }
 
+                        // Already `0b01` → no-op (no `Changed`); `HIDDEN` (`0b00`) → `0b01` + `Changed`.
                         view_visibility.set_visible();
+                        local.1.push(entity);
                         if let Some(visibility_class) = visibility_class {
                             for visibility_class_id in visibility_class.iter() {
-                                queue.entry(*visibility_class_id).or_default().push(entity);
+                                local
+                                    .0
+                                    .entry(*visibility_class_id)
+                                    .or_default()
+                                    .push(entity);
                             }
                         }
                     },
                 );
 
-            for class_queues in thread_queues.iter_mut() {
+            for (class_queues, seen) in thread_queues.iter_mut() {
                 for (class, entities) in class_queues {
                     if !entities.is_empty() {
                         visible_entities.get_mut(*class).append(entities);
                     }
                 }
+                curr_visible.extend(seen.drain(..));
             }
         }
 
         // Layered entities (UI, portrait booths, UI models, debug panel): small pool, serial scan.
+        let mut layered = vis_queries.p1();
         for (
             entity,
             inherited_visibility,
@@ -905,6 +1152,7 @@ fn check_visibility_fast(
             }
 
             view_visibility.set_visible();
+            curr_visible.insert(entity);
             if let Some(visibility_class) = visibility_class {
                 for visibility_class_id in visibility_class.iter() {
                     visible_entities.get_mut(*visibility_class_id).push(entity);
@@ -912,6 +1160,21 @@ fn check_visibility_fast(
             }
         }
     }
+
+    // Transition entities that were visible last frame and are no longer visible in any active
+    // view to `ViewVisibility::HIDDEN` (triggering `Changed<ViewVisibility>` only on that flip).
+    let mut all_view_vis = vis_queries.p2();
+    for &entity in prev_visible.iter() {
+        if !curr_visible.contains(&entity) {
+            if let Ok((_, mut vv)) = all_view_vis.get_mut(entity) {
+                if vv.get() {
+                    *vv = ViewVisibility::HIDDEN;
+                }
+            }
+        }
+    }
+    prev_visible.clear();
+    prev_visible.extend(curr_visible.iter().copied());
 }
 
 /// Strips stale `ViewShadowBindings`, `ViewClusterBindings`, and `MeshViewBindGroup` from
@@ -1471,5 +1734,118 @@ mod tests {
             .resource::<bevy::pbr::EntitiesNeedingSpecialization<WowModelMaterial>>()
             .entities
             .is_empty());
+    }
+
+    #[test]
+    fn fast_visibility_preserves_view_visibility_change_ticks_and_settled_parent_propagation() {
+        let mut app = App::new();
+        app.add_plugins((
+            MinimalPlugins,
+            bevy::asset::AssetPlugin::default(),
+            bevy::transform::TransformPlugin,
+            bevy::camera::visibility::VisibilityPlugin,
+            FastBevyPlugin,
+        ))
+        .init_asset::<Mesh>();
+        app.finish();
+        app.cleanup();
+
+        let _cam = app
+            .world_mut()
+            .spawn((
+                Camera::default(),
+                VisibleEntities::default(),
+                Frustum::default(),
+                NoCpuCulling,
+                Transform::default(),
+            ))
+            .id();
+        let parent = app
+            .world_mut()
+            .spawn((Visibility::Inherited, Transform::default()))
+            .id();
+        let leaf = app
+            .world_mut()
+            .spawn((
+                Visibility::Inherited,
+                VisibilityClass::default(),
+                Transform::default(),
+                ChildOf(parent),
+                crate::model_render::StaticUnitVisPart,
+            ))
+            .id();
+        app.world_mut()
+            .get_mut::<VisibilityClass>(leaf)
+            .unwrap()
+            .0
+            .push(std::any::TypeId::of::<Mesh3d>());
+
+        // Frame 1: becomes visible, settles into StaticVisSettled.
+        app.update();
+        assert!(app.world().get::<StaticVisSettled>(leaf).is_some());
+        assert!(app.world().get::<InheritedVisibility>(leaf).unwrap().get());
+        assert!(app.world().get::<ViewVisibility>(leaf).unwrap().get());
+        let tick_visible = app
+            .world()
+            .entity(leaf)
+            .get_ref::<ViewVisibility>()
+            .unwrap()
+            .last_changed();
+
+        // Frame 2: stays visible -> ViewVisibility change tick must NOT advance.
+        app.update();
+        assert!(app.world().get::<ViewVisibility>(leaf).unwrap().get());
+        assert_eq!(
+            app.world()
+                .entity(leaf)
+                .get_ref::<ViewVisibility>()
+                .unwrap()
+                .last_changed(),
+            tick_visible,
+            "steady visible entity must not trigger Changed<ViewVisibility>"
+        );
+
+        // Frame 3: hide parent -> settled leaf inherits Hidden and ViewVisibility flips + changes.
+        *app.world_mut().get_mut::<Visibility>(parent).unwrap() = Visibility::Hidden;
+        app.update();
+        assert!(!app.world().get::<InheritedVisibility>(leaf).unwrap().get());
+        assert!(!app.world().get::<ViewVisibility>(leaf).unwrap().get());
+        let tick_hidden = app
+            .world()
+            .entity(leaf)
+            .get_ref::<ViewVisibility>()
+            .unwrap()
+            .last_changed();
+        assert_ne!(
+            tick_hidden, tick_visible,
+            "visible -> hidden transition must trigger Changed<ViewVisibility>"
+        );
+
+        // Frame 4: stays hidden -> ViewVisibility change tick must NOT advance.
+        app.update();
+        assert_eq!(
+            app.world()
+                .entity(leaf)
+                .get_ref::<ViewVisibility>()
+                .unwrap()
+                .last_changed(),
+            tick_hidden,
+            "steady hidden entity must not trigger Changed<ViewVisibility>"
+        );
+
+        // Frame 5: show parent -> settled leaf inherits Visible again.
+        *app.world_mut().get_mut::<Visibility>(parent).unwrap() = Visibility::Inherited;
+        app.update();
+        assert!(app.world().get::<InheritedVisibility>(leaf).unwrap().get());
+        assert!(app.world().get::<ViewVisibility>(leaf).unwrap().get());
+        assert_ne!(
+            app.world()
+                .entity(leaf)
+                .get_ref::<ViewVisibility>()
+                .unwrap()
+                .last_changed(),
+            tick_hidden,
+            "hidden -> visible transition must trigger Changed<ViewVisibility>"
+        );
     }
 }
