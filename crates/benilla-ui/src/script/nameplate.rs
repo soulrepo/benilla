@@ -800,15 +800,20 @@ enum BarWrite {
     Value(f32),
 }
 
-/// Each plate bar watching `guid` ([`Plate::bar_unit`]), a retired one's included, by its link.
-pub(super) fn bars_watching(model: &Model, guid: u64) -> Vec<(u64, FrameHandle)> {
+/// Earliest plate bar watching `guid` (`bar_watched_at` in `(after, last]`), allocation-free.
+pub(super) fn next_bar_watching(
+    model: &Model,
+    guid: u64,
+    after: u64,
+    last: u64,
+) -> Option<(u64, FrameHandle)> {
     model
         .nameplates
         .plates
         .iter()
-        .filter(|p| p.bar_unit == guid)
+        .filter(|p| p.bar_unit == guid && p.bar_watched_at > after && p.bar_watched_at <= last)
         .map(|p| (p.bar_watched_at, p.bar))
-        .collect()
+        .min_by_key(|&(at, _)| at)
 }
 
 /// The slot of the plate bound to `guid` (`[unit+0xe60]`), if it has one.

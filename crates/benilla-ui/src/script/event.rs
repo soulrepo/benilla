@@ -20,14 +20,30 @@ pub(super) fn fire_global(lua: &Lua, event: &str, args: &[ScriptValue]) {
     super::tick::fire_event_into(lua, event, args.to_vec());
 }
 
-/// Fire a frame's `OnEvent` with the given args; the walk has set `event`.
-pub(super) fn fire_event_handler(lua: &Lua, id: u32, args: &[ScriptValue]) -> mlua::Result<()> {
-    let extra: Vec<Value> = args
-        .iter()
-        .cloned()
-        .map(|a| a.into_lua(lua))
-        .collect::<mlua::Result<_>>()?;
-    fire(lua, id, "OnEvent", extra)
+/// Fire a frame's `OnEvent` with pre-converted Lua values; the walk has set `event`. Uses the
+/// zero-allocation fused VM fast path when not holding/profiling and `args.len() <= 12`.
+pub(super) fn fire_event_handler_values(
+    lua: &Lua,
+    id: u32,
+    args: &[Value],
+) -> mlua::Result<()> {
+    if args.len() <= 12 && !super::host::holding(lua) && !super::handler_prof::armed() {
+        let outcome = super::origin::within(super::origin::Origin::Script, || {
+            super::stdlib::with_capture(|| {
+                lua.call_frame_event(
+                    REG_SCRIPTS,
+                    super::REG_WRAPPERS,
+                    super::stdlib::REG_ERRORFUNCTION,
+                    id,
+                    args,
+                )
+            })
+        })?;
+        if outcome != mlua::UpdateCall::NoWrapper {
+            return Ok(());
+        }
+    }
+    fire(lua, id, "OnEvent", args.to_vec())
 }
 
 /// Fire a frame's `OnUpdate` with `arg1 = elapsed`, using a pre-read `holding` flag so
@@ -161,13 +177,22 @@ pub(crate) fn invoke_with_globals(
 ) -> mlua::Result<()> {
     // A protected call; the globals are put back before its outcome returns.
     let handler = super::stdlib::error_function(lua);
-    if extra.len() <= 3 {
+    if extra.len() <= 12 {
         let mut iter = extra.into_iter();
-        let mut buf: [(&str, Value); 4] = [
+        let mut buf: [(&str, Value); 13] = [
             ("this", Value::Table(wrapper)),
             ("arg1", Value::Nil),
             ("arg2", Value::Nil),
             ("arg3", Value::Nil),
+            ("arg4", Value::Nil),
+            ("arg5", Value::Nil),
+            ("arg6", Value::Nil),
+            ("arg7", Value::Nil),
+            ("arg8", Value::Nil),
+            ("arg9", Value::Nil),
+            ("arg10", Value::Nil),
+            ("arg11", Value::Nil),
+            ("arg12", Value::Nil),
         ];
         let mut len = 1usize;
         while let Some(v) = iter.next() {

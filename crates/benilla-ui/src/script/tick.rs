@@ -327,20 +327,49 @@ pub(crate) fn fire_event_into(lua: &Lua, event: &str, args: Vec<ScriptValue>) {
     if let Ok(name) = lua.create_string(event) {
         let _ = globals.set("event", name);
     }
+    // Convert event arguments to Lua values ONCE per event instead of per listener (cuts
+    // tens of thousands of redundant Lua string allocations and GC pressure in 40-man raids).
+    let lua_args: Vec<mlua::Value> = match args
+        .into_iter()
+        .map(|a| a.into_lua(lua))
+        .collect::<mlua::Result<Vec<_>>>()
+    {
+        Ok(v) => v,
+        Err(e) => {
+            model_mut().record_lua_error(&e);
+            if let Some(saved) = saved {
+                let _ = globals.set("event", saved);
+            }
+            return;
+        }
+    };
+    let mut hint_pos = 0usize;
     while let Some(h) = at {
         let mut model = model_mut();
         // The successor is read before the handler runs (`0x703ee8`). A saved next the previous
-        // handler unregistered still runs, and its zeroed link ends the walk.
-        let next = model.event_to_frames.get(event).and_then(|l| {
-            let pos = l.iter().position(|&x| x == h)?;
-            l.get(pos + 1).copied()
-        });
+        // handler unregistered still runs, and its zeroed link ends the walk. Check `hint_pos` in
+        // O(1) before falling back to a linear scan if a listener mutated the registration list.
+        let (next, next_pos) = match model.event_to_frames.get(event) {
+            Some(l) => {
+                let pos = if l.get(hint_pos) == Some(&h) {
+                    Some(hint_pos)
+                } else {
+                    l.iter().position(|&x| x == h)
+                };
+                match pos {
+                    Some(p) => (l.get(p + 1).copied(), p + 1),
+                    None => (None, 0),
+                }
+            }
+            None => (None, 0),
+        };
         let id = model.frame_id(h);
         drop(model);
-        if let Err(e) = event::fire_event_handler(lua, id, &args) {
+        if let Err(e) = event::fire_event_handler_values(lua, id, &lua_args) {
             model_mut().record_lua_error(&e);
         }
         at = next;
+        hint_pos = next_pos;
     }
     if let Some(saved) = saved {
         let _ = globals.set("event", saved);

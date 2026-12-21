@@ -261,24 +261,32 @@ impl super::UiScript {
     ) -> Option<(u64, Watcher)> {
         let model = self.model_ref();
         let watches = &model.unit_watches;
-        let bridge = watches.bridges.get(&guid).map(|&at| (at, Watcher::Bridge));
-        let bars = watch
+        let bridge = watches
+            .bridges
+            .get(&guid)
+            .copied()
+            .filter(|&at| at > after && at <= last)
+            .map(|at| (at, Watcher::Bridge));
+        let bar = watch
             .bar
-            .map(|_| super::nameplate::bars_watching(&model, guid))
-            .unwrap_or_default()
-            .into_iter()
+            .and_then(|_| super::nameplate::next_bar_watching(&model, guid, after, last))
             .map(|(at, bar)| (at, Watcher::Bar(bar)));
-        let tooltips = watches
-            .tooltips
-            .iter()
-            .filter(|_| watch.tooltip.is_some())
-            .filter(|&(&h, _)| super::tooltip_unit::shows(&model, h, guid))
-            .map(|(&h, &at)| (at, Watcher::Tooltip(h)));
+        let tooltip = if watch.tooltip.is_some() && !watches.tooltips.is_empty() {
+            watches
+                .tooltips
+                .iter()
+                .filter(|&(&h, &at)| {
+                    at > after && at <= last && super::tooltip_unit::shows(&model, h, guid)
+                })
+                .map(|(&h, &at)| (at, Watcher::Tooltip(h)))
+                .min_by_key(|&(at, _)| at)
+        } else {
+            None
+        };
         bridge
             .into_iter()
-            .chain(bars)
-            .chain(tooltips)
-            .filter(|&(at, _)| at > after && at <= last)
+            .chain(bar)
+            .chain(tooltip)
             .min_by_key(|&(at, _)| at)
     }
 }

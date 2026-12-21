@@ -192,14 +192,29 @@ impl RosterLive<'_, '_> {
         Some(GroupRow { member, pet_record })
     }
 
-    /// Every party and raid row as [`Self::row`] reads it, as of here.
+    /// Every party and raid row as [`Self::row`] reads it, as of here — in one O(N) pass rather
+    /// than calling `cells.raid_rows().nth(i)` inside `0..40` (O(40²)).
     fn rows(&self) -> Option<GroupRows> {
-        self.group.as_deref()?;
-        let row = |base| self.row(base).unwrap_or_default();
-        Some(GroupRows {
-            party: [0, 1, 2, 3].map(|i| row(UnitBase::Party(i))),
-            raid: (0..40).map(|i| row(UnitBase::Raid(i))).collect(),
-        })
+        let group = self.group.as_deref()?;
+        let cells = self.stores.roster(group);
+        let records = self.stores.records(&group.stats);
+        let pet = |member: u64, online_only: bool| {
+            super::records::pet_guid_in(records, member, None, online_only).unwrap_or(0)
+        };
+        let mut party = [GroupRow::default(); 4];
+        for (dst, m) in party.iter_mut().zip(cells.party_slots()) {
+            dst.member = m.guid;
+            dst.pet_record = pet(m.guid, true);
+        }
+        let mut raid = Vec::with_capacity(40);
+        for member in cells.raid_rows().take(40) {
+            raid.push(GroupRow {
+                member,
+                pet_record: pet(member, false),
+            });
+        }
+        raid.resize(40, GroupRow::default());
+        Some(GroupRows { party, raid })
     }
 }
 
