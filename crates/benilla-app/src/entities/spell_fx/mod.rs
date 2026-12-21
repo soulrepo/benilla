@@ -60,36 +60,59 @@ pub(super) fn ensure_model(fx: &mut SpellFx, asset_server: &AssetServer, path: &
         });
 }
 
-/// Per-instance tint clones, material id → `(RGB loop, attach time)`: one cast is one phase, so an
-/// animated M2Color cannot share the doodad lane's global clock. An entry drops with its material.
+/// Per-instance tint clone state: one cast is one phase, so an animated M2Color cannot share the
+/// doodad lane's global clock. Writes deltas into [`benilla_world::mat_anim_table::MatAnimTable`]
+/// (`anim_slots.y`) so steady-state tint animation never mutates `Assets<WowModelMaterial>` or
+/// triggers Bevy's material specialization sweep; falls back to mutating the material only when
+/// the table is exhausted.
+struct FxTintEntry {
+    anim: std::sync::Arc<benilla_formats::RgbAnim>,
+    origin: f32,
+    seed: [f32; 3],
+    slot: Option<u16>,
+}
+
+/// Per-instance tint clones, material id → animated entry. An entry drops with its material and
+/// releases its [`benilla_world::mat_anim_table::MatAnimTable`] slot.
 #[derive(Resource, Default)]
-pub(crate) struct FxTintAnims(
-    HashMap<
-        bevy::asset::AssetId<WowModelMaterial>,
-        (std::sync::Arc<benilla_formats::RgbAnim>, f32),
-    >,
-);
+pub(crate) struct FxTintAnims(HashMap<bevy::asset::AssetId<WowModelMaterial>, FxTintEntry>);
 
 /// Re-sample every live clone's tint on its instance clock. Not capture-gated: `fxview` ages an
 /// effect inside a capture, and no golden scenario spawns one.
 pub(crate) fn tick_fx_tint(
     time: Res<Time>,
     mut reg: ResMut<FxTintAnims>,
+    mut table: ResMut<benilla_world::mat_anim_table::MatAnimTable>,
     mut materials: ResMut<Assets<WowModelMaterial>>,
 ) {
     if reg.0.is_empty() {
         return;
     }
     let now = time.elapsed_secs();
-    reg.0.retain(|id, (anim, origin)| {
+    reg.0.retain(|id, entry| {
         let Some(cur) = materials.get(*id) else {
+            if let Some(slot) = entry.slot {
+                table.free(slot);
+            }
             return false; // the instance despawned, and its clone with it
         };
-        let rgb = benilla_assets::quant255(anim.sample(now - *origin));
-        let next = Vec4::new(rgb[0], rgb[1], rgb[2], 1.0);
-        if cur.extension.tint != next {
-            if let Some(mat) = materials.get_mut(*id) {
-                mat.extension.tint = next;
+        let rgb = benilla_assets::quant255(entry.anim.sample(now - entry.origin));
+        if let Some(slot) = entry.slot {
+            table.set(
+                slot,
+                [
+                    rgb[0] - entry.seed[0],
+                    rgb[1] - entry.seed[1],
+                    rgb[2] - entry.seed[2],
+                    0.0,
+                ],
+            );
+        } else {
+            let next = Vec4::new(rgb[0], rgb[1], rgb[2], 1.0);
+            if cur.extension.tint != next {
+                if let Some(mat) = materials.get_mut(*id) {
+                    mat.extension.tint = next;
+                }
             }
         }
         true
@@ -121,12 +144,24 @@ fn fx_part_material(
     let Some(mut mat) = mats.store.get(part.material.id()).cloned() else {
         return part.material.clone(); // not built yet, though the parts were checked ready
     };
-    if let Some(anim) = &part.rgb_anim {
-        let t0 = anim.sample(0.0);
-        mat.extension.tint = Vec4::new(t0[0], t0[1], t0[2], 1.0);
+    let tint_seed = part
+        .rgb_anim
+        .as_ref()
+        .map(|anim| benilla_assets::quant255(anim.sample(0.0)));
+    if let Some(seed) = tint_seed {
+        mat.extension.tint = Vec4::new(seed[0], seed[1], seed[2], 1.0);
     }
     // Off the shared mat-anim table, or its delta would add to the clone's own rows.
     mat.extension.anim_slots = Vec4::ZERO;
+    let tint_slot = if tint_seed.is_some() {
+        let slot = mats.table.alloc();
+        if let Some(s) = slot {
+            mat.extension.anim_slots.y = f32::from(s);
+        }
+        slot
+    } else {
+        None
+    };
     mat.extension.stage1_uv.x = 0.0;
     mat.extension.stage1_uv.y = 0.0;
     if loops.any() {
@@ -140,8 +175,16 @@ fn fx_part_material(
         mat.extension.stage1_uv.w = t1[1];
     }
     let handle = mats.store.add(mat);
-    if let Some(anim) = &part.rgb_anim {
-        mats.tint.0.insert(handle.id(), (anim.clone(), now));
+    if let (Some(anim), Some(seed)) = (&part.rgb_anim, tint_seed) {
+        mats.tint.0.insert(
+            handle.id(),
+            FxTintEntry {
+                anim: anim.clone(),
+                origin: now,
+                seed,
+                slot: tint_slot,
+            },
+        );
     }
     if loops.any() {
         benilla_world::doodad_anim::register_fx_uv(
