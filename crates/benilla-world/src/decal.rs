@@ -29,10 +29,25 @@ pub struct DecalFrame {
 }
 
 impl DecalFrame {
-    /// In-frame horizontal coordinates of a world point (the same −θ rotation the UVs use).
-    fn in_frame(&self, p: Vec3) -> (f32, f32) {
+    /// In-frame coordinates `(x', y_rel, z')` of a world point (the same −θ rotation the UVs use).
+    #[inline]
+    fn to_local(&self, p: Vec3) -> Vec3 {
         let (dx, dz) = (p.x - self.center.x, p.z - self.center.z);
-        (dx * self.cos - dz * self.sin, dz * self.cos + dx * self.sin)
+        Vec3::new(
+            dx * self.cos - dz * self.sin,
+            p.y - self.center.y,
+            dz * self.cos + dx * self.sin,
+        )
+    }
+
+    /// Inverse of [`Self::to_local`]: maps frame-local `(x', y_rel, z')` back to world space.
+    #[inline]
+    fn to_world(&self, l: Vec3) -> Vec3 {
+        Vec3::new(
+            self.center.x + l.x * self.cos + l.z * self.sin,
+            self.center.y + l.y,
+            self.center.z + l.z * self.cos - l.x * self.sin,
+        )
     }
 
     /// The texture square as the frame rectangle, `[min_x, max_x] × [min_z, max_z] → [0,1]²`.
@@ -98,22 +113,19 @@ pub(crate) fn project_decal(
         }
         for i in trimesh.bvh().intersect_aabb(&gather) {
             let tri = trimesh.triangle(i);
-            let (poly, n) = clip_to_frame([tri.a, tri.b, tri.c], frame);
+            let (poly, n) = clip_local_to_frame([tri.a, tri.b, tri.c], frame);
             if n < 3 {
                 continue;
             }
-            let vert = |p: Vec3| {
-                let (u, v) = frame.in_frame(p);
-                let a = alpha(Vec3::new(u, p.y - frame.center.y, v));
-                EffectVertex {
-                    pos: p.to_array(),
-                    uv: uv(u, v),
-                    color: [1.0, 1.0, 1.0, a],
-                }
+            let vert = |l: Vec3| EffectVertex {
+                pos: frame.to_world(l).to_array(),
+                uv: uv(l.x, l.z),
+                color: [1.0, 1.0, 1.0, alpha(l)],
             };
             // Fan-unrolled: the stream is a triangle list with no shared vertices.
+            let v0 = vert(poly[0]);
             for k in 1..n - 1 {
-                out.push(vert(poly[0]));
+                out.push(v0);
                 out.push(vert(poly[k]));
                 out.push(vert(poly[k + 1]));
             }
@@ -122,47 +134,106 @@ pub(crate) fn project_decal(
     out.len() > start
 }
 
-/// Sutherland-Hodgman clip of a triangle to the frame's box, in the rotated frame so UVs stay in
-/// `[0,1]` and never wrap; edges interpolate in 3D, so the result stays on the triangle's plane.
-fn clip_to_frame(tri: [Vec3; 3], frame: &DecalFrame) -> ([Vec3; 9], usize) {
-    let rx = |p: Vec3| frame.in_frame(p).0;
-    let rz = |p: Vec3| frame.in_frame(p).1;
-    // Signed inside-distances for the six half-planes of the box.
-    let planes: [&dyn Fn(Vec3) -> f32; 6] = [
-        &|p: Vec3| frame.max_x - rx(p),
-        &|p: Vec3| rx(p) - frame.min_x,
-        &|p: Vec3| frame.max_z - rz(p),
-        &|p: Vec3| rz(p) - frame.min_z,
-        &|p: Vec3| (frame.center.y + frame.max_y) - p.y,
-        &|p: Vec3| p.y - (frame.center.y + frame.min_y),
-    ];
+/// Sutherland-Hodgman clip of a world triangle into the frame's local AABB `(x', y_rel, z')`,
+/// avoiding per-plane dynamic dispatch and repeated sin/cos transforms. Returns clipped vertices
+/// in frame-local coordinates so callers compute UVs and height fade directly.
+#[inline]
+fn clip_local_to_frame(tri: [Vec3; 3], frame: &DecalFrame) -> ([Vec3; 9], usize) {
+    let l0 = frame.to_local(tri[0]);
+    let l1 = frame.to_local(tri[1]);
+    let l2 = frame.to_local(tri[2]);
+
+    // Fast trivial reject: all three vertices outside any single slab face.
+    if (l0.x > frame.max_x && l1.x > frame.max_x && l2.x > frame.max_x)
+        || (l0.x < frame.min_x && l1.x < frame.min_x && l2.x < frame.min_x)
+        || (l0.z > frame.max_z && l1.z > frame.max_z && l2.z > frame.max_z)
+        || (l0.z < frame.min_z && l1.z < frame.min_z && l2.z < frame.min_z)
+        || (l0.y > frame.max_y && l1.y > frame.max_y && l2.y > frame.max_y)
+        || (l0.y < frame.min_y && l1.y < frame.min_y && l2.y < frame.min_y)
+    {
+        return ([Vec3::ZERO; 9], 0);
+    }
+
     // A convex clip adds at most one vertex per plane, so 3 + 6 = 9 bounds both stack buffers.
     let mut poly = [Vec3::ZERO; 9];
+    poly[0] = l0;
+    poly[1] = l1;
+    poly[2] = l2;
+
+    // Fast trivial accept: entire triangle inside the box.
+    let inside = |p: Vec3| {
+        p.x >= frame.min_x
+            && p.x <= frame.max_x
+            && p.z >= frame.min_z
+            && p.z <= frame.max_z
+            && p.y >= frame.min_y
+            && p.y <= frame.max_y
+    };
+    if inside(l0) && inside(l1) && inside(l2) {
+        return (poly, 3);
+    }
+
     let mut next = [Vec3::ZERO; 9];
-    poly[..3].copy_from_slice(&tri);
-    let mut len = 3;
-    for dist in planes {
+    let mut len = 3usize;
+
+    #[inline(always)]
+    fn clip_plane(
+        poly: &mut [Vec3; 9],
+        next: &mut [Vec3; 9],
+        len: &mut usize,
+        dist: impl Fn(Vec3) -> f32,
+    ) -> bool {
+        let n = *len;
         let mut out = 0;
-        for i in 0..len {
-            let (a, b) = (poly[i], poly[(i + 1) % len]);
-            let (da, db) = (dist(a), dist(b));
-            if da >= 0.0 {
-                next[out] = a;
+        let mut a = poly[n - 1];
+        let mut da = dist(a);
+        for &b in &poly[..n] {
+            let db = dist(b);
+            if db >= 0.0 {
+                if da < 0.0 {
+                    next[out] = a + (b - a) * (da / (da - db));
+                    out += 1;
+                }
+                next[out] = b;
                 out += 1;
-            }
-            // The edge crosses the plane: emit the intersection point.
-            if (da >= 0.0) != (db >= 0.0) {
+            } else if da >= 0.0 {
                 next[out] = a + (b - a) * (da / (da - db));
                 out += 1;
             }
+            a = b;
+            da = db;
         }
-        std::mem::swap(&mut poly, &mut next);
-        len = out;
-        if len < 3 {
-            return (poly, len);
-        }
+        std::mem::swap(poly, next);
+        *len = out;
+        out >= 3
     }
+
+    if !clip_plane(&mut poly, &mut next, &mut len, |p| frame.max_x - p.x) {
+        return (poly, len);
+    }
+    if !clip_plane(&mut poly, &mut next, &mut len, |p| p.x - frame.min_x) {
+        return (poly, len);
+    }
+    if !clip_plane(&mut poly, &mut next, &mut len, |p| frame.max_z - p.z) {
+        return (poly, len);
+    }
+    if !clip_plane(&mut poly, &mut next, &mut len, |p| p.z - frame.min_z) {
+        return (poly, len);
+    }
+    if !clip_plane(&mut poly, &mut next, &mut len, |p| frame.max_y - p.y) {
+        return (poly, len);
+    }
+    clip_plane(&mut poly, &mut next, &mut len, |p| p.y - frame.min_y);
     (poly, len)
+}
+
+#[cfg(test)]
+fn clip_to_frame(tri: [Vec3; 3], frame: &DecalFrame) -> ([Vec3; 9], usize) {
+    let (mut poly, n) = clip_local_to_frame(tri, frame);
+    for p in &mut poly[..n] {
+        *p = frame.to_world(*p);
+    }
+    (poly, n)
 }
 
 /// Projects decals onto the world's receiving surfaces, for every lane that draws flat on the

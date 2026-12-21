@@ -8,6 +8,7 @@
 use avian3d::prelude::Collider;
 use benilla_assets::coords::wow_to_bevy;
 use benilla_formats::GroundQuad;
+use bevy::camera::primitives::{Frustum, Sphere as CullSphere};
 use bevy::math::Affine3A;
 use bevy::prelude::*;
 
@@ -38,10 +39,11 @@ pub(crate) struct GroundFxDecal {
     tint: [f32; 3],
     /// The cached projection (world-space effect triangles, white × the vertical-fade alpha).
     cache: Vec<EffectVertex>,
-    /// The posed corners (NaN-seeded, so the first pass projects) and the receiving-surface count
-    /// the cache was built from; a streamed tile changes the count and re-projects a static pose.
+    /// The posed corners (NaN-seeded, so the first pass projects) and the receiving-surface
+    /// generation the cache was built from; a streamed tile bumps the generation and re-projects
+    /// a static pose.
     cached_corners: [Vec3; 4],
-    cached_surfaces: usize,
+    cached_surface_gen: u64,
     center: Vec3,
 }
 
@@ -85,7 +87,7 @@ pub fn spawn_ground_fx_decal(
             tint: quad.tint,
             cache: Vec::new(),
             cached_corners: [Vec3::splat(f32::NAN); 4],
-            cached_surfaces: 0,
+            cached_surface_gen: 0,
             center: Vec3::ZERO,
         })
         .id()
@@ -125,12 +127,17 @@ fn bilerp_uv(uvs: &[[f32; 2]; 4], s: f32, t: f32) -> [f32; 2] {
 }
 
 /// Re-projects a decal when its posed corners or the receiving surfaces change and pushes the
-/// cached triangles with this frame's tint; a decal whose joint is gone despawns.
+/// cached triangles with this frame's tint; a decal whose joint is gone despawns. Decals outside
+/// the camera frustum or beyond farclip skip projection and vertex emission.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn update_ground_fx_decals(
     mut commands: Commands,
     time: Res<Time>,
-    cam: Query<Entity, With<WorldCamera>>,
+    view: Option<Res<crate::view::ViewDistance>>,
+    cam: Query<(Entity, &GlobalTransform, Option<&Frustum>), With<WorldCamera>>,
     surfaces: Query<&Collider, With<GroundDecalSurface>>,
+    added_surfaces: Query<(), Added<GroundDecalSurface>>,
+    mut removed_surfaces: RemovedComponents<GroundDecalSurface>,
     joints: Query<&GlobalTransform, Without<GroundFxDecal>>,
     mut quads: ResMut<EffectQuads>,
     mut decals: Query<(
@@ -138,43 +145,72 @@ pub(crate) fn update_ground_fx_decals(
         &mut GroundFxDecal,
         Option<&crate::doodad_anim::MatAnim>,
     )>,
+    mut surface_gen: Local<u64>,
 ) {
-    let Ok(cam) = cam.single() else { return };
+    if !added_surfaces.is_empty() || removed_surfaces.read().next().is_some() || *surface_gen == 0 {
+        *surface_gen = surface_gen.wrapping_add(1).max(1);
+    }
+    if decals.is_empty() {
+        return;
+    }
+    let Ok((cam, cam_tf, frustum)) = cam.single() else {
+        return;
+    };
+    let cam_pos = cam_tf.translation();
+    let cam_fwd = Vec3::from(cam_tf.forward());
+    let farclip = view.map(|v| v.farclip);
+    let cur_surface_gen = *surface_gen;
     let now = time.elapsed_secs();
-    let mut surface_count = usize::MAX;
     for (entity, mut decal, mat_anim) in &mut decals {
         let Ok(joint) = joints.get(decal.joint) else {
             commands.entity(entity).despawn();
             continue;
         };
-        if surface_count == usize::MAX {
-            surface_count = surfaces.iter().count();
-        }
         let pose = joint.affine() * Affine3A::from_mat4(decal.ibp);
         let corners = decal.corners.map(|c| pose.transform_point3(c));
+        let Some(frame) = fit_frame(&corners) else {
+            continue;
+        };
+        // Frustum + farclip cull before running BVH surface projection: off-screen or distant
+        // ground auras (e.g., paladin rings behind the camera) need neither projection nor verts.
+        let radius = frame.max_x.hypot(frame.max_z).max(frame.max_y).max(1.0);
+        if farclip.is_some_and(|fc| {
+            !crate::view::within_farclip(fc, cam_pos, cam_fwd, frame.center, radius)
+        }) {
+            continue;
+        }
+        if frustum.is_some_and(|f| {
+            !f.intersects_sphere(
+                &CullSphere {
+                    center: frame.center.into(),
+                    radius,
+                },
+                false,
+            )
+        }) {
+            continue;
+        }
         // The posed corners capture the whole pose, so a static aura costs only this compare.
-        if corners != decal.cached_corners || surface_count != decal.cached_surfaces {
+        if corners != decal.cached_corners || cur_surface_gen != decal.cached_surface_gen {
             let decal = &mut *decal;
             decal.cached_corners = corners;
-            decal.cached_surfaces = surface_count;
+            decal.cached_surface_gen = cur_surface_gen;
             decal.cache.clear();
-            if let Some(frame) = fit_frame(&corners) {
-                let vert = frame.max_y;
-                decal.center = frame.center;
-                project_decal(
-                    &mut decal.cache,
-                    &surfaces,
-                    &frame,
-                    // Full alpha for `|y|` up to a quarter of the slab's half-height, fading to 0
-                    // at its edge, so a ledge smear dims with height instead of clipping.
-                    |p| ((vert - p.y.abs()) / (0.75 * vert)).clamp(0.0, 1.0),
-                    |x, z| {
-                        let s = (x - frame.min_x) / (frame.max_x - frame.min_x);
-                        let t = (z - frame.min_z) / (frame.max_z - frame.min_z);
-                        bilerp_uv(&decal.uvs, s, t)
-                    },
-                );
-            }
+            let vert = frame.max_y;
+            decal.center = frame.center;
+            project_decal(
+                &mut decal.cache,
+                &surfaces,
+                &frame,
+                // Full alpha for `|y|` up to a quarter of the slab's half-height, fading to 0
+                // at its edge, so a ledge smear dims with height instead of clipping.
+                |p| ((vert - p.y.abs()) / (0.75 * vert)).clamp(0.0, 1.0),
+                |x, z| {
+                    let s = (x - frame.min_x) / (frame.max_x - frame.min_x);
+                    let t = (z - frame.min_z) / (frame.max_z - frame.min_z);
+                    bilerp_uv(&decal.uvs, s, t)
+                },
+            );
         }
         if decal.cache.is_empty() {
             continue;
