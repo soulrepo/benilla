@@ -24,6 +24,12 @@
 //!    `PreprocessPipelines::pipelines_are_loaded` from 12 pipeline-cache checks to 2 and skipping
 //!    unused culling compute pipelines) and removes `write_indirect_parameters_buffers` /
 //!    `clear_indirect_parameters_buffers` from `Render`.
+//! 7. **Material specialization check** (`check_wow_model_specialization_fast`): replaces Bevy's
+//!    `check_entities_needing_specialization::<WowModelMaterial>` (which runs `par_iter()` across
+//!    all ~10k model meshes every time any `Mesh` or `WowModelMaterial` asset changes — including
+//!    unrelated UI/ribbon/particle `Mesh` mutations) with a serial `Changed<Mesh3d> |
+//!    Changed<MeshMaterial3d<WowModelMaterial>>` fast path plus `AssetEvent` tracking filtered to
+//!    mesh/material IDs actually bound to pre-existing `WowModelMaterial` entities.
 //!
 //! `WOW_STOCK_BEVY_CORE=1` opts out and leaves Bevy's stock systems intact.
 
@@ -189,7 +195,9 @@ fn install_fast_bevy_schedules(world: &mut World) {
         });
     }
 
-    // 3. Remove unused Prepass previous-transform sweep in PreUpdate when PbrPlugin ran.
+    // 3. Remove unused Prepass previous-transform sweep in PreUpdate when PbrPlugin ran, and
+    //    replace Bevy's unconditional par_iter `check_entities_needing_specialization` for
+    //    `WowModelMaterial` with an AssetEvent-filtered fast path.
     if targets.pbr {
         let _ = world.try_schedule_scope(PreUpdate, |world, schedule| {
             let _ = schedule.remove_systems_in_set(
@@ -197,6 +205,24 @@ fn install_fast_bevy_schedules(world: &mut World) {
                 world,
                 ScheduleCleanupPolicy::RemoveSystemsOnly,
             );
+        });
+        let _ = world.try_schedule_scope(PostUpdate, |world, schedule| {
+            let removed = schedule
+                .remove_systems_in_set(
+                    bevy::pbr::check_entities_needing_specialization::<
+                        benilla_assets::materials::WowModelMaterial,
+                    >,
+                    world,
+                    ScheduleCleanupPolicy::RemoveSystemsOnly,
+                )
+                .unwrap_or(0);
+            if removed > 0 {
+                schedule.add_systems(
+                    check_wow_model_specialization_fast
+                        .after(bevy::asset::AssetEventSystems)
+                        .after(bevy::mesh::mark_3d_meshes_as_changed_if_their_assets_changed),
+                );
+            }
         });
     }
 
@@ -337,10 +363,11 @@ fn advance_animations_fast(
 #[derive(Component)]
 pub(crate) struct StaticTransformLeaf;
 
-/// ZST marker placed on static leaf world meshes ([`crate::model_render::StaticWorldVisPart`] or
-/// [`StaticTransformLeaf`] with `ChildOf` and no `Children`) after their initial transform
-/// propagation so [`mark_dirty_trees_hier`] skips tens of thousands of immutable static meshes at
-/// archetype level.
+/// ZST marker placed on static leaf world/model meshes ([`crate::model_render::StaticWorldVisPart`],
+/// [`StaticTransformLeaf`], or non-billboard [`crate::model_render::ModelPart`] with `ChildOf` and
+/// no `Children`) after their initial transform propagation so [`mark_dirty_trees_hier`] skips tens
+/// of thousands of immutable static and skinned submesh leaves at archetype level while still
+/// inheriting parent moves in [`propagate_parent_transforms_fast`].
 #[derive(Component)]
 struct StaticTransformSettled;
 
@@ -362,9 +389,11 @@ fn mark_dirty_trees_hier(
             Or<(
                 With<crate::model_render::StaticWorldVisPart>,
                 With<StaticTransformLeaf>,
+                With<crate::model_render::ModelPart>,
             )>,
             With<ChildOf>,
             Without<Children>,
+            Without<crate::billboard::BillboardCard>,
         ),
     >,
     mut orphaned: RemovedComponents<ChildOf>,
@@ -419,12 +448,114 @@ type FastNodeQuery<'w, 's> = Query<
     With<ChildOf>,
 >;
 
+/// Fast replacement for `bevy::pbr::check_entities_needing_specialization::<WowModelMaterial>`:
+/// - Collects `Changed<Mesh3d> | Changed<MeshMaterial3d<WowModelMaterial>>` serially without
+///   spawning a ComputeTaskPool parallel sweep across all ~10k static model entities every frame.
+/// - Filters `AssetEvent<Mesh>` and `AssetEvent<WowModelMaterial>` against the sets of asset IDs
+///   bound to pre-existing `WowModelMaterial` entities, so unrelated UI/nameplate/particle `Mesh`
+///   mutations and brand-new same-frame spawns (already caught by `changed_components`) skip
+///   scanning `all_entities` completely.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn check_wow_model_specialization_fast(
+    changed_components: Query<
+        (
+            Entity,
+            &Mesh3d,
+            &MeshMaterial3d<benilla_assets::materials::WowModelMaterial>,
+        ),
+        (
+            Or<(
+                Changed<Mesh3d>,
+                Changed<MeshMaterial3d<benilla_assets::materials::WowModelMaterial>>,
+            )>,
+            With<MeshMaterial3d<benilla_assets::materials::WowModelMaterial>>,
+        ),
+    >,
+    all_entities: Query<(
+        Entity,
+        &Mesh3d,
+        &MeshMaterial3d<benilla_assets::materials::WowModelMaterial>,
+    )>,
+    mut mesh_events: MessageReader<AssetEvent<Mesh>>,
+    mut mat_events: MessageReader<AssetEvent<benilla_assets::materials::WowModelMaterial>>,
+    mut entities_needing_specialization: ResMut<
+        bevy::pbr::EntitiesNeedingSpecialization<benilla_assets::materials::WowModelMaterial>,
+    >,
+    mut known_model_meshes: Local<bevy::platform::collections::HashSet<AssetId<Mesh>>>,
+    mut known_model_mats: Local<
+        bevy::platform::collections::HashSet<
+            AssetId<benilla_assets::materials::WowModelMaterial>,
+        >,
+    >,
+    mut changed_meshes: Local<bevy::platform::collections::HashSet<AssetId<Mesh>>>,
+    mut changed_mats: Local<
+        bevy::platform::collections::HashSet<
+            AssetId<benilla_assets::materials::WowModelMaterial>,
+        >,
+    >,
+    mut seen: Local<bevy::ecs::entity::EntityHashSet>,
+) {
+    entities_needing_specialization.clear();
+
+    // Check asset events against IDs already bound to pre-existing `WowModelMaterial` entities.
+    // Entities spawned or re-bound this frame are caught directly by `changed_components` below,
+    // so brand-new assets created alongside their entity do not trigger a full-scene scan.
+    changed_meshes.clear();
+    for event in mesh_events.read() {
+        match event {
+            AssetEvent::Added { id }
+            | AssetEvent::Modified { id }
+            | AssetEvent::LoadedWithDependencies { id }
+                if known_model_meshes.contains(id) =>
+            {
+                changed_meshes.insert(*id);
+            }
+            _ => {}
+        }
+    }
+
+    changed_mats.clear();
+    for event in mat_events.read() {
+        match event {
+            AssetEvent::Added { id }
+            | AssetEvent::Modified { id }
+            | AssetEvent::LoadedWithDependencies { id }
+                if known_model_mats.contains(id) =>
+            {
+                changed_mats.insert(*id);
+            }
+            _ => {}
+        }
+    }
+
+    for (entity, mesh, mat) in &changed_components {
+        known_model_meshes.insert(mesh.id());
+        known_model_mats.insert(mat.id());
+        entities_needing_specialization.push(entity);
+    }
+
+    if changed_meshes.is_empty() && changed_mats.is_empty() {
+        return;
+    }
+
+    seen.clear();
+    seen.extend(entities_needing_specialization.iter().copied());
+    for (entity, mesh, mat) in &all_entities {
+        if (changed_meshes.contains(&mesh.id()) || changed_mats.contains(&mat.id()))
+            && seen.insert(entity)
+        {
+            entities_needing_specialization.push(entity);
+        }
+    }
+}
+
 /// Fast hierarchical transform propagation:
 /// - Queries only dirty roots (`Changed<TransformTreeChanged>`).
 /// - Uses `set_if_neq` on roots so moving child anchors under a stationary unit/doodad root do not
 ///   emit spurious `Changed<GlobalTransform>` on the root or re-walk unchanged sibling meshes.
 /// - Walks each dirty root's shallow subtree iteratively inline (serial below 32 dirty roots,
-///   parallel across roots at 32+), avoiding Bevy's `max_depth = 1` spin-locking worker pool.
+///   parallel directly over the collected dirty root list at 32+ without re-scanning all static
+///   roots in `roots.par_iter_mut()`).
 #[allow(clippy::type_complexity)]
 fn propagate_parent_transforms_fast(
     mut roots: Query<
@@ -432,29 +563,24 @@ fn propagate_parent_transforms_fast(
         (Without<ChildOf>, Changed<TransformTreeChanged>),
     >,
     nodes: FastNodeQuery,
-    mut serial_roots: Local<Vec<Entity>>,
+    mut dirty_roots: Local<Vec<Entity>>,
     mut serial_stack: Local<Vec<(Entity, GlobalTransform, bool)>>,
     par_stacks: Local<Parallel<Vec<(Entity, GlobalTransform, bool)>>>,
 ) {
     const PAR_ROOT_THRESHOLD: usize = 32;
 
-    // Collect up to the parallel threshold in a single scan over `roots`, avoiding a second
-    // full-table scan on steady-state frames with fewer than 32 dirty roots.
-    serial_roots.clear();
+    dirty_roots.clear();
     for (root, _, _, _) in roots.iter() {
-        serial_roots.push(root);
-        if serial_roots.len() >= PAR_ROOT_THRESHOLD {
-            break;
-        }
+        dirty_roots.push(root);
     }
-    if serial_roots.is_empty() {
+    if dirty_roots.is_empty() {
         return;
     }
 
-    if serial_roots.len() < PAR_ROOT_THRESHOLD {
+    let nodes_ref = &nodes;
+    if dirty_roots.len() < PAR_ROOT_THRESHOLD {
         let stack = &mut *serial_stack;
-        let nodes_ref = &nodes;
-        for &root_e in serial_roots.iter() {
+        for &root_e in dirty_roots.iter() {
             let Ok((root, transform, mut root_global, root_children)) = roots.get_mut(root_e)
             else {
                 continue;
@@ -462,7 +588,7 @@ fn propagate_parent_transforms_fast(
             stack.clear();
             let root_changed = root_global.set_if_neq(GlobalTransform::from(*transform));
             let root_gt = *root_global;
-            // SAFETY: `serial_roots` holds distinct root entities (`Without<ChildOf>`), run
+            // SAFETY: `dirty_roots` holds distinct root entities (`Without<ChildOf>`), run
             // sequentially, and `propagate_children_unchecked` asserts `child_of.parent() == parent`
             // before mutating each child.
             unsafe {
@@ -479,29 +605,43 @@ fn propagate_parent_transforms_fast(
         return;
     }
 
-    // Parallel path for large dirty bursts (ADT tile spawns, teleports).
-    let nodes_ref = &nodes;
-    roots.par_iter_mut().for_each_init(
-        || par_stacks.borrow_local_mut(),
-        |stack, (root, transform, mut root_global, root_children)| {
-            stack.clear();
-            let root_changed = root_global.set_if_neq(GlobalTransform::from(*transform));
-            let root_gt = *root_global;
-            // SAFETY: Each root entity is unique (`Without<ChildOf>`). Before mutating any child
-            // we assert `child_of.parent() == parent`, verifying the traversed edges form a
-            // disjoint forest with no cycles or shared descendants across roots.
-            unsafe {
-                propagate_children_unchecked(
-                    root,
-                    root_gt,
-                    root_changed,
-                    root_children,
-                    nodes_ref,
-                    stack,
-                );
-            }
-        },
-    );
+    // Parallel path: dispatch directly over the collected dirty root entities instead of scanning
+    // all unchanged static roots a second time via `roots.par_iter_mut()`.
+    let pool = bevy::tasks::ComputeTaskPool::get();
+    let threads = pool.thread_num().max(1);
+    let chunk_size = dirty_roots.len().div_ceil(threads * 2).clamp(4, 16);
+    let roots_ref = &roots;
+    let par_stacks_ref = &par_stacks;
+    pool.scope(|scope| {
+        for chunk in dirty_roots.chunks(chunk_size) {
+            scope.spawn(async move {
+                let mut stack = par_stacks_ref.borrow_local_mut();
+                for &root_e in chunk {
+                    // SAFETY: `dirty_roots` came from `roots.iter()`, so every entity across all
+                    // chunks is distinct (`Without<ChildOf>`), and `propagate_children_unchecked`
+                    // asserts `child_of.parent() == parent` before mutating each descendant.
+                    let Ok((root, transform, mut root_global, root_children)) =
+                        (unsafe { roots_ref.get_unchecked(root_e) })
+                    else {
+                        continue;
+                    };
+                    stack.clear();
+                    let root_changed = root_global.set_if_neq(GlobalTransform::from(*transform));
+                    let root_gt = *root_global;
+                    unsafe {
+                        propagate_children_unchecked(
+                            root,
+                            root_gt,
+                            root_changed,
+                            root_children,
+                            nodes_ref,
+                            &mut stack,
+                        );
+                    }
+                }
+            });
+        }
+    });
 }
 
 /// # Safety
@@ -1202,5 +1342,134 @@ mod tests {
             app.world().get::<GlobalTransform>(leaf).unwrap().translation(),
             Vec3::new(12.0, 2.0, 0.0)
         );
+    }
+
+    #[test]
+    fn propagate_parent_transforms_fast_parallel_path_updates_all_dirty_roots() {
+        let mut app = transform_app();
+        let mut pairs = Vec::new();
+        for i in 0..48 {
+            let root = app
+                .world_mut()
+                .spawn(Transform::from_xyz(i as f32, 0.0, 0.0))
+                .id();
+            let child = app
+                .world_mut()
+                .spawn((Transform::from_xyz(0.0, 3.0, 0.0), ChildOf(root)))
+                .id();
+            pairs.push((root, child));
+        }
+        app.update();
+
+        for (i, &(root, _)) in pairs.iter().enumerate() {
+            app.world_mut().get_mut::<Transform>(root).unwrap().translation.z = (i * 2) as f32;
+        }
+        app.update();
+
+        for (i, &(_, child)) in pairs.iter().enumerate() {
+            assert_eq!(
+                app.world().get::<GlobalTransform>(child).unwrap().translation(),
+                Vec3::new(i as f32, 3.0, (i * 2) as f32)
+            );
+        }
+    }
+
+    #[test]
+    fn check_wow_model_specialization_fast_tracks_components_and_bound_assets() {
+        use benilla_assets::materials::WowModelMaterial;
+        use bevy::asset::uuid::Uuid;
+
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, bevy::asset::AssetPlugin::default()))
+            .init_asset::<Mesh>()
+            .init_asset::<WowModelMaterial>()
+            .init_resource::<bevy::pbr::EntitiesNeedingSpecialization<WowModelMaterial>>()
+            .add_systems(
+                PostUpdate,
+                check_wow_model_specialization_fast.after(bevy::asset::AssetEventSystems),
+            );
+
+        let bound_mesh = app
+            .world_mut()
+            .resource_mut::<Assets<Mesh>>()
+            .add(Mesh::new(
+                bevy::mesh::PrimitiveTopology::TriangleList,
+                default(),
+            ));
+        let unrelated_mesh = app
+            .world_mut()
+            .resource_mut::<Assets<Mesh>>()
+            .add(Mesh::new(
+                bevy::mesh::PrimitiveTopology::TriangleList,
+                default(),
+            ));
+        let mat_uuid = Uuid::from_u128(0x1111_2222_3333_4444_5555_6666_7777_8888);
+        let mat_id = AssetId::<WowModelMaterial>::Uuid { uuid: mat_uuid };
+        let unrelated_mat_id = AssetId::<WowModelMaterial>::Uuid {
+            uuid: Uuid::from_u128(0x9999_aaaa_bbbb_cccc_dddd_eeee_ffff_0000),
+        };
+        let mat: Handle<WowModelMaterial> = Handle::Uuid(mat_uuid, std::marker::PhantomData);
+
+        let entity = app
+            .world_mut()
+            .spawn((Mesh3d(bound_mesh.clone()), MeshMaterial3d(mat.clone())))
+            .id();
+
+        // 1. Newly spawned entity is collected via Changed<Mesh3d> / Changed<MeshMaterial3d>.
+        app.update();
+        assert_eq!(
+            app.world()
+                .resource::<bevy::pbr::EntitiesNeedingSpecialization<WowModelMaterial>>()
+                .entities,
+            vec![entity]
+        );
+
+        // 2. Steady frame with unrelated Mesh / WowModelMaterial events emits nothing.
+        let _ = app
+            .world_mut()
+            .resource_mut::<Assets<Mesh>>()
+            .get_mut(&unrelated_mesh);
+        app.world_mut()
+            .write_message(AssetEvent::Modified { id: unrelated_mat_id });
+        app.update();
+        assert!(
+            app.world()
+                .resource::<bevy::pbr::EntitiesNeedingSpecialization<WowModelMaterial>>()
+                .entities
+                .is_empty(),
+            "unrelated asset events must not trigger WowModelMaterial specialization"
+        );
+
+        // 3. Modifying the bound Mesh catches the entity.
+        let _ = app
+            .world_mut()
+            .resource_mut::<Assets<Mesh>>()
+            .get_mut(&bound_mesh);
+        app.update();
+        assert_eq!(
+            app.world()
+                .resource::<bevy::pbr::EntitiesNeedingSpecialization<WowModelMaterial>>()
+                .entities,
+            vec![entity]
+        );
+
+        // 4. Modifying the bound WowModelMaterial catches the entity.
+        app.world_mut()
+            .write_message(AssetEvent::Modified { id: mat_id });
+        app.update();
+        assert_eq!(
+            app.world()
+                .resource::<bevy::pbr::EntitiesNeedingSpecialization<WowModelMaterial>>()
+                .entities,
+            vec![entity]
+        );
+
+        // 5. Next quiet frame clears the list.
+        app.update();
+        assert!(app
+            .world()
+            .resource::<bevy::pbr::EntitiesNeedingSpecialization<WowModelMaterial>>()
+            .entities
+            .is_empty());
     }
 }
