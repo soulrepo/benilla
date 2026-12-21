@@ -1107,7 +1107,10 @@ impl BatchPool {
     }
 
     /// Commit `0..run_len` runs in `self.run_scratch` into `verts` and `self.runs`. Returns
-    /// `(used, n_rewrites, verts_changed)`.
+    /// `(used, n_rewrites, verts_changed)`. When `same_layout` holds (run count and per-run quad
+    /// counts match), updates only changed runs in place and merges their vertex spans into
+    /// `dirty` (if provided) instead of repacking, cloning, and re-uploading the entire vertex
+    /// buffer.
     fn commit_runs(
         &mut self,
         run_len: usize,
@@ -1116,26 +1119,30 @@ impl BatchPool {
         stretch: f32,
         is_overlay: bool,
         verts: &mut Vec<UiStreamVertex>,
+        dirty: Option<&mut Option<std::ops::Range<usize>>>,
     ) -> (usize, usize, bool) {
-        // Fast check: if run count and per-run quad counts match AND every run hits the pan/skip
-        // gate, keep `verts` completely untouched (zero GPU vertex upload).
-        let can_keep_verts = run_len == self.runs.len()
+        // Fast in-place path: when run count, per-run quad counts, and vertex slices all match,
+        // inspect each run once, keep unchanged/panned runs untouched, and overwrite only the
+        // changed runs directly inside `verts` with a tight dirty upload range.
+        let same_layout = run_len == self.runs.len()
+            && self.stored.len() >= run_len
             && (0..run_len).all(|i| {
                 let run = &self.run_scratch[i];
-                let is_one_colour = matches!(run.color_mode, RunColors::Uniform(_));
-                run.quad_flags.len() as u32 == self.runs[i].quad_count
-                    && self
-                        .stored
-                        .get(i)
-                        .and_then(|p| p.translation_from(run, is_one_colour))
-                        .is_some()
+                let prev = &self.runs[i];
+                let v0 = prev.first_quad as usize * 4;
+                let v1 = v0 + run.positions.len();
+                !run.positions.is_empty()
+                    && run.quad_flags.len() as u32 == prev.quad_count
+                    && v1 <= verts.len()
             });
 
-        if can_keep_verts {
+        if same_layout {
+            let mut n_rewrites = 0usize;
+            let mut local_dirty: Option<std::ops::Range<usize>> = None;
             for i in 0..run_len {
                 let run = &self.run_scratch[i];
                 let z = z_of(i);
-                let (mask_rect, _) = match &run.mask {
+                let (mask_rect, mask_id) = match &run.mask {
                     Some(m) => (
                         [
                             m.rect.min.x * scale * stretch,
@@ -1154,25 +1161,57 @@ impl BatchPool {
                 };
                 let is_one_colour = one_colour.is_some();
                 let tag = tint_tag(one_colour.unwrap_or([1.0; 4]));
-                let d = self.stored[i]
-                    .translation_from(run, is_one_colour)
-                    .unwrap_or(Vec2::ZERO);
+                let pan = self.stored[i].translation_from(run, is_one_colour);
+                let offset = if let Some(d) = pan {
+                    [d.x, d.y]
+                } else {
+                    if !ui_mesh_frozen() {
+                        let v0 = self.runs[i].first_quad as usize * 4;
+                        let v1 = v0 + run.positions.len();
+                        write_run_vertices(run, is_one_colour, &mut verts[v0..v1]);
+                        local_dirty = Some(match local_dirty {
+                            Some(prev) => prev.start.min(v0)..prev.end.max(v1),
+                            None => v0..v1,
+                        });
+                    }
+                    self.stored[i].copy_from_run(run, is_one_colour);
+                    n_rewrites += 1;
+                    [0.0, 0.0]
+                };
                 let dst = &mut self.runs[i];
                 dst.is_overlay = is_overlay;
                 dst.z = z;
-                dst.texture = run.texture.clone();
-                dst.mask = run.mask.as_ref().map(|m| m.texture.clone());
+                if dst.texture.id() != run.texture.id() {
+                    dst.texture = run.texture.clone();
+                }
+                if dst.mask.as_ref().map(Handle::id) != mask_id {
+                    dst.mask = run.mask.as_ref().map(|m| m.texture.clone());
+                }
                 dst.mask_rect = mask_rect;
                 dst.mask_rgb = mask_rgb;
                 dst.modulate = run.modulate;
-                dst.offset = [d.x, d.y];
+                dst.offset = offset;
                 dst.tint_tag = tag;
             }
             for run in &mut self.run_scratch[run_len..] {
                 run.texture = Handle::default();
                 run.mask = None;
             }
-            return (run_len, 0, false);
+            let verts_changed = n_rewrites > 0 && !ui_mesh_frozen();
+            if verts_changed {
+                if let (Some(out_dirty), Some(span)) = (dirty, local_dirty) {
+                    *out_dirty = Some(match out_dirty.take() {
+                        Some(prev) => prev.start.min(span.start)..prev.end.max(span.end),
+                        None => span,
+                    });
+                }
+            }
+            return (run_len, n_rewrites, verts_changed);
+        }
+
+        // Full repack when run count or per-run quad counts changed.
+        if let Some(out_dirty) = dirty {
+            *out_dirty = None;
         }
 
         // Repack this lane's vertices into `self.repack_verts` (swapping with `verts` at the end),
@@ -2134,6 +2173,7 @@ fn rebuild_ui_mesh(
             };
             let mut runs_dirty = false;
             let (base_used, base_rewrites) = if full_base {
+                let stream = &mut *stream;
                 let (used, rewrites, verts_changed) = pools.base.commit_runs(
                     base_run_len,
                     |i| -440.0 + (i as f32) * base_step,
@@ -2141,9 +2181,9 @@ fn rebuild_ui_mesh(
                     stretch,
                     false,
                     &mut stream.base_verts,
+                    Some(&mut stream.base_dirty),
                 );
                 if verts_changed {
-                    stream.base_dirty = None;
                     stream.base_rev = stream.base_rev.wrapping_add(1);
                 }
                 runs_dirty = true;
@@ -2215,6 +2255,7 @@ fn rebuild_ui_mesh(
                     stretch,
                     true,
                     &mut stream.overlay_verts,
+                    None,
                 );
                 if verts_changed {
                     stream.overlay_rev = stream.overlay_rev.wrapping_add(1);
@@ -2423,6 +2464,7 @@ fn rebuild_ui_mesh(
     } else {
         900.0 / (run_len as f32)
     };
+    let stream = &mut *stream;
     let (used, n_rewrites, verts_changed) = pools.base.commit_runs(
         run_len,
         |i| -450.0 + (i as f32) * z_step,
@@ -2430,9 +2472,9 @@ fn rebuild_ui_mesh(
         stretch,
         false,
         &mut stream.base_verts,
+        Some(&mut stream.base_dirty),
     );
     if verts_changed {
-        stream.base_dirty = None;
         stream.base_rev = stream.base_rev.wrapping_add(1);
     }
     publish_stream_runs(&pools.base.runs, &pools.overlay.runs, &mut stream.runs);

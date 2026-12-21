@@ -245,6 +245,39 @@ impl TextEngine {
         let Some(p) = path.filter(|p| !p.is_empty()) else {
             return self.default_face;
         };
+        // Fast zero-alloc stack lowercasing for typical font paths (< 256 bytes).
+        if p.len() <= 256 && p.is_ascii() {
+            let mut buf = [0u8; 256];
+            for (dst, &src) in buf.iter_mut().zip(p.as_bytes()) {
+                *dst = src.to_ascii_lowercase();
+            }
+            let key = std::str::from_utf8(&buf[..p.len()]).expect("ASCII is valid UTF-8");
+            if let Some(&i) = self.path_to_face.get(key) {
+                return i;
+            }
+            let generation = self.source.as_ref().and_then(|s| s.loose.install.as_ref());
+            if let Some(generation) = generation.map(|cell| cell.generation()) {
+                if generation != self.loose_generation {
+                    self.loose_generation = generation;
+                    self.missing_fonts.clear();
+                }
+            }
+            if self.missing_fonts.contains(key) {
+                return self.default_face;
+            }
+            return match self.load_face(p, key) {
+                Some(i) => i,
+                None => {
+                    warn!(
+                        "ui_text: font miss: '{p}' does not load from the loose files or the patch \
+                         chain — falling back to {}",
+                        CLIENT_FONTS[0]
+                    );
+                    self.missing_fonts.insert(key.to_string());
+                    self.default_face
+                }
+            };
+        }
         let key = p.to_ascii_lowercase();
         if let Some(&i) = self.path_to_face.get(&key) {
             return i;
@@ -381,11 +414,20 @@ impl TextEngine {
     fn ensure_char(&mut self, face: usize, ppem: u16, bake: Option<Bake>, ch: char) {
         if let Some(known) = self.chars.get(&(face, ppem, ch)) {
             let Some(bake) = bake else { return };
-            // The pen metrics are cached; the cells for this bake may not be.
-            let glyphs = known.glyphs.clone();
             let Some(id) = self.faces.get(face).map(|f| f.id) else {
                 return;
             };
+            // Fast path: avoid cloning `known.glyphs` (per-char Vec heap alloc!) when every glyph
+            // cell for this bake is already cached.
+            if known
+                .glyphs
+                .iter()
+                .all(|g| self.cells.contains_key(&(id, g.glyph_id, ppem, bake)))
+            {
+                return;
+            }
+            // The pen metrics are cached; at least one cell for this bake is missing.
+            let glyphs = known.glyphs.clone();
             for g in &glyphs {
                 self.ensure_cell(id, ppem, bake, g);
             }

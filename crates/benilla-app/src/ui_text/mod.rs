@@ -130,7 +130,7 @@ const RECT_EPS: f32 = 1e-5;
 
 /// Entries past which the map is dropped whole, for handle churn: a `/reload` builds a new frame
 /// tree, and the old regions' handles never come back.
-const MEMO_CAP: usize = 4096;
+const MEMO_CAP: usize = 16384;
 
 impl EllipsisMemo {
     /// The remembered display string for `region`, if none of these inputs moved.

@@ -847,7 +847,7 @@ impl UiScript {
             && !region_full
             && !model_full
             && !key.has_movies
-            && cache.dirty_frames_scratch.len() + cache.dirty_regions_scratch.len() <= 256;
+            && cache.dirty_frames_scratch.len() + cache.dirty_regions_scratch.len() <= 1024;
 
         if can_incremental {
             if cache.dirty_frames_scratch.is_empty() && cache.dirty_regions_scratch.is_empty() {
@@ -931,7 +931,7 @@ impl UiScript {
                     }
                 }
             }
-            if !need_full && cache.dirty_targets_scratch.len() <= 256 {
+            if !need_full && cache.dirty_targets_scratch.len() <= 1024 {
                 // Incremental `MessageFrame` / `ScrollingMessageFrame` fade updates: while the
                 // emitted line count stays equal to the cached range, diff and update in place.
                 for &fh in &cache.dirty_msg_frames_scratch {
@@ -976,7 +976,7 @@ impl UiScript {
                     }
                 }
             }
-            if !need_full && cache.dirty_targets_scratch.len() <= 256 {
+            if !need_full && cache.dirty_targets_scratch.len() <= 1024 {
                 let default_data = RegionData::default();
                 let no_simple_html = model.simple_html.is_empty();
                 let has_movies = key.has_movies;
@@ -1000,6 +1000,37 @@ impl UiScript {
                                 if cache.entries[meta.idx] != quad {
                                     cache.entries[meta.idx] = quad;
                                     cache.dirty_indices.push(meta.idx);
+                                }
+                            }
+                            SingleTarget::One {
+                                mut quad,
+                                batch_rank,
+                            } => {
+                                // If neither adjacent entry shares the same frame/layer batch
+                                // prefix (strata, level, layer), changing `batch_rank` (e.g. a
+                                // standalone buff/debuff icon swapping textures) cannot reorder
+                                // any batch — update `batch_rank` and the entry in place.
+                                let prefix = cache.entries[meta.idx].z >> 64;
+                                let prev_same = meta
+                                    .idx
+                                    .checked_sub(1)
+                                    .is_some_and(|i| (cache.entries[i].z >> 64) == prefix);
+                                let next_same = cache
+                                    .entries
+                                    .get(meta.idx + 1)
+                                    .is_some_and(|e| (e.z >> 64) == prefix);
+                                if !prev_same && !next_same {
+                                    if let Some(m) = cache.target_meta.get_mut(&target) {
+                                        m.batch_rank = batch_rank;
+                                    }
+                                    quad.z = cache.entries[meta.idx].z;
+                                    if cache.entries[meta.idx] != quad {
+                                        cache.entries[meta.idx] = quad;
+                                        cache.dirty_indices.push(meta.idx);
+                                    }
+                                } else {
+                                    need_full = true;
+                                    break;
                                 }
                             }
                             SingleTarget::Omitted => {

@@ -985,11 +985,33 @@ impl WidgetArena {
     }
 
     /// Register `rh` in its owner's layer list again (`0x77fcb0` → `0x76a860`): it takes the
-    /// list's tail and draws over the rest of its layer.
+    /// list's tail and draws over the rest of its layer. When `rh` is already the tail of its
+    /// `(draw_layer, sub_level)` bucket on `owner`, its draw order cannot change so skip bumping
+    /// `draw_order_mutations` / `paint_order_mutations` (avoids full `PaintCache` rebuilds on
+    /// per-frame raid buff/debuff/icon `Show()` calls).
     pub(crate) fn restamp_region(&mut self, rh: RegionHandle) {
-        let Some(owner) = self.region(rh).map(|r| r.owner) else {
+        let Some((owner, layer, sub_level, seq, detached)) = self
+            .region(rh)
+            .map(|r| (r.owner, r.draw_layer, r.sub_level, r.decl_seq, r.detached))
+        else {
             return;
         };
+        if !detached {
+            if let Some(f) = self.frame(owner) {
+                let already_tail = f.regions.iter().all(|&sib| {
+                    sib == rh
+                        || self.region(sib).is_none_or(|sr| {
+                            sr.detached
+                                || sr.draw_layer != layer
+                                || sr.sub_level != sub_level
+                                || sr.decl_seq <= seq
+                        })
+                });
+                if already_tail {
+                    return;
+                }
+            }
+        }
         if let Some(d) = self.take_decl(owner) {
             if let Some(r) = self.region_mut(rh) {
                 r.decl_seq = d;

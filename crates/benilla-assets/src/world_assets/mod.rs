@@ -558,7 +558,11 @@ impl<K> Default for Opened<K> {
 
 impl<K: Eq + std::hash::Hash> Opened<K> {
     /// The cached answer, `Some(None)` for a cached miss.
-    fn get(&self, key: &K) -> Option<Option<Handle<Image>>> {
+    fn get<Q>(&self, key: &Q) -> Option<Option<Handle<Image>>>
+    where
+        K: std::borrow::Borrow<Q>,
+        Q: ?Sized + std::hash::Hash + Eq,
+    {
         self.0.get(key).map(|(_, handle)| handle.clone())
     }
 
@@ -773,6 +777,30 @@ impl WorldAssets {
         images: &mut Assets<Image>,
     ) -> Option<Handle<Image>> {
         self.sync_loose();
+        // Fast zero-alloc stack key for ASCII paths <= 256 bytes (99.9%+ of UI sprite lookups).
+        if path.len() <= 256 && path.is_ascii() {
+            let mut buf = [0u8; 256];
+            for (dst, &b) in buf.iter_mut().zip(path.as_bytes()) {
+                *dst = if b == b'/' {
+                    b'\\'
+                } else {
+                    b.to_ascii_lowercase()
+                };
+            }
+            let len = match path.len().checked_sub(4) {
+                Some(dot) if buf[dot] == b'.' => dot,
+                _ => path.len(),
+            };
+            let key = std::str::from_utf8(&buf[..len]).expect("ASCII is valid UTF-8");
+            if let Some(cached) = self.cache.sprites.get(key) {
+                return cached;
+            }
+            let loaded = decode_texture(&self.chain, &self.loose, path, open)
+                .map(|(w, h, rgba)| images.add(sprite_image(w, h, rgba)));
+            let open = loose_open_for(path, open);
+            self.cache.sprites.insert(key.to_string(), open, loaded.clone());
+            return loaded;
+        }
         let key = sprite_key(path);
         // Hits and misses are cached: the UI extractor asks per quad per frame, and a fresh handle
         // would defeat its dirty check.

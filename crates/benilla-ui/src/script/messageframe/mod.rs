@@ -562,7 +562,8 @@ impl UiScript {
                     .hash(&mut h);
                 scale.to_bits().hash(&mut h);
                 european.hash(&mut h);
-                h.finish()
+                // Non-zero sentinel so `0` on freshly-pushed lines always means unmeasured.
+                h.finish().max(1)
             };
             if model.msg_swept.get(&fh) == Some(&(lines_gen, env)) {
                 continue;
@@ -576,21 +577,16 @@ impl UiScript {
                 continue;
             };
             let requests_before = out.len();
+            // `MessageLine::text` is immutable once inserted, so `line.rows_key == env` proves
+            // the line was already measured at this exact `(font, height, wrap_width, outline,
+            // shadow_x, scale, european)` without re-expanding grammar escapes or SipHashing all
+            // 128..1024 lines in the ring buffer on every combat-log burst.
             for (index, line) in lines.iter().enumerate() {
-                model.msg_lines_hashed += 1;
-                let mut hasher = std::collections::hash_map::DefaultHasher::new();
-                let text = shown_text(european, &frame.kind_state, &line.text);
-                text.hash(&mut hasher);
-                font.path.hash(&mut hasher);
-                font.height.map(f32::to_bits).hash(&mut hasher);
-                wrap_width.to_bits().hash(&mut hasher);
-                (font.outline as u8).hash(&mut hasher);
-                font.shadow.map(|s| s.offset[0]).hash(&mut hasher);
-                scale.to_bits().hash(&mut hasher);
-                let key = hasher.finish();
-                if line.rows_key == key {
+                if line.rows_key == env {
                     continue;
                 }
+                model.msg_lines_hashed += 1;
+                let text = shown_text(european, &frame.kind_state, &line.text);
                 out.push(LineMeasureRequest {
                     frame: frame_id,
                     index: index as u32,
@@ -603,7 +599,7 @@ impl UiScript {
                         .map_or(0.0, |s| s.offset[0].script(model.layout_units())),
                     scale,
                     text: text.into_owned(),
-                    key,
+                    key: env,
                 });
             }
             if out.len() == requests_before {
@@ -620,22 +616,27 @@ impl UiScript {
     pub fn set_message_line_rows(&mut self, rows: &[(u32, u32, u16, u64)]) {
         let mut model = self.model_mut();
         let mut moved: Vec<FrameHandle> = Vec::new();
+        let mut touched: Vec<(FrameHandle, u64)> = Vec::new();
         for &(frame_id, index, n, key) in rows {
             let Some(&fh) = model.id_to_frame.get(&frame_id) else {
                 continue;
             };
-            let Some(frame) = model.arena.frame_mut(fh) else {
+            let Some(frame) = model.arena.frame_mut_untracked(fh) else {
                 continue;
             };
             let Some(lines) = frame.kind_state.message_lines_mut() else {
                 continue;
             };
             if let Some(line) = lines.get_mut(index as usize) {
-                if line.rows != n.max(1) && !moved.contains(&fh) {
+                let clamped = n.max(1);
+                if line.rows != clamped && !moved.contains(&fh) {
                     moved.push(fh);
                 }
-                line.rows = n.max(1);
+                line.rows = clamped;
                 line.rows_key = key;
+                if !touched.iter().any(|&(h, _)| h == fh) {
+                    touched.push((fh, key));
+                }
             }
         }
         // The reference measures each line inside its relayout's walk; here the rows land after
@@ -646,6 +647,21 @@ impl UiScript {
                 model.arena.frame_mut(fh).map(|f| &mut f.kind_state)
             {
                 smf.recount(viewport);
+            }
+        }
+        // Re-mark touched frames as swept when every line now carries `key`, preventing a second
+        // full ring scan on the very next frame.
+        for (fh, key) in touched {
+            let settled = model.arena.frame(fh).and_then(|f| {
+                let lines = f.kind_state.message_lines()?;
+                if lines.iter().all(|l| l.rows_key == key) {
+                    Some(f.kind_state.lines_gen().unwrap_or(0))
+                } else {
+                    None
+                }
+            });
+            if let Some(lines_gen) = settled {
+                model.msg_swept.insert(fh, (lines_gen, key));
             }
         }
     }

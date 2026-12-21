@@ -369,11 +369,15 @@ fn splice_simple(eq: &benilla_ui::script::ExtractedQuad) -> bool {
         | QuadContent::Movie { .. }
         | QuadContent::ColorWheel
         | QuadContent::ColorValue { .. } => true,
-        // Region text and linkless frame lines (`MessageFrame`, `UIErrorsFrame`, plain chat lines
-        // without `|H` links): a scrolling message line with a `link_owner` may emit or drop link
-        // hit-test spans, so keep `link_owner: Some(_)` on the full path.
-        QuadContent::Text { link_owner, .. } => {
-            matches!(eq.target, benilla_ui::order::ZTarget::Region(_)) || link_owner.is_none()
+        // Region text and linkless frame lines (`MessageFrame`, `UIErrorsFrame`, plain chat/combat
+        // log lines without `|H` hyperlinks): a scrolling message line sets `link_owner: Some(fh)`
+        // unconditionally, so check for `|H` rather than rejecting every chat/combat-log update.
+        QuadContent::Text {
+            text, link_owner, ..
+        } => {
+            matches!(eq.target, benilla_ui::order::ZTarget::Region(_))
+                || link_owner.is_none()
+                || text.as_deref().is_none_or(|t| !t.contains("|H"))
         }
         QuadContent::Texture {
             portrait_unit: None,
@@ -670,11 +674,12 @@ pub(super) fn tick_script(
         if let Some(atlas) = font_atlas.as_deref_mut() {
             let requests = script.message_lines_needing_measure();
             if !requests.is_empty() {
+                let mut engine = atlas.lock();
                 let rows: Vec<(u32, u32, u16, u64)> = requests
                     .iter()
                     .map(|r| {
                         let n = crate::ui_text::measure_wrapped_rows(
-                            &mut atlas.lock(),
+                            &mut engine,
                             &r.text,
                             // The resolved width carries the frame scale; the font height does not.
                             r.wrap_width * s,
@@ -694,6 +699,7 @@ pub(super) fn tick_script(
                         (r.frame, r.index, n, r.key)
                     })
                     .collect();
+                drop(engine);
                 script.set_message_line_rows(&rows);
             }
         }
@@ -893,7 +899,7 @@ pub(super) fn paint_script(
                     return CacheStep::Settled(entries.len());
                 }
                 if let Some(dirty) = dirty {
-                    const SPLICE_MAX: usize = 256;
+                    const SPLICE_MAX: usize = 1024;
                     if prev.cache_synced
                         && meta_eq
                         && !ui_diff_enabled()
@@ -1012,7 +1018,7 @@ pub(super) fn paint_script(
                         prev.cache_synced = true;
                         return CacheStep::Settled(entries.len());
                     }
-                    const SPLICE_MAX: usize = 256;
+                    const SPLICE_MAX: usize = 1024;
                     if !ui_diff_enabled()
                         && !gate_log_enabled()
                         && prev.spans.len() == prev.extracted.len()
@@ -1472,12 +1478,15 @@ pub(super) fn paint_script(
                         b - a == r.len()
                     });
             let mut dirtied = false;
+            let mut patched_in_place = false;
             if counts_stable {
                 for (&j, r) in prev.align_changed.iter().zip(&prev.splice_ranges) {
                     let (a, b) = span_bounds(&prev.spans, j);
                     if quads.quads[a..b] != prev.splice_scratch[r.clone()] {
-                        quads.quads[a..b].clone_from_slice(&prev.splice_scratch[r.clone()]);
+                        quads.quads[a..b].swap_with_slice(&mut prev.splice_scratch[r.clone()]);
+                        quads.mark_base_patched(a..b);
                         dirtied = true;
+                        patched_in_place = true;
                     }
                 }
             } else {
@@ -1524,7 +1533,7 @@ pub(super) fn paint_script(
                 prev.spans_scratch = new_spans;
                 dirtied = true;
             }
-            if dirtied {
+            if dirtied && !patched_in_place {
                 quads.dirty = true;
             }
             std::mem::swap(&mut prev.extracted, &mut extracted);
@@ -1590,15 +1599,10 @@ pub(super) fn paint_script(
         prev.text_ui = text_ui.clone();
         prev.portraits = booths.images.0.clone();
         prev.portraits_synced = true;
-        let common = prev.extracted.len().min(extracted.len());
-        for (dst, src) in prev.extracted[..common].iter_mut().zip(&extracted[..common]) {
-            dst.clone_from(src);
-        }
-        if extracted.len() > common {
-            prev.extracted.extend(extracted[common..].iter().cloned());
-        } else {
-            prev.extracted.truncate(extracted.len());
-        }
+        // Move `extracted` straight into `prev.extracted` (no duplicate 4k-entry deep clone);
+        // keep the old `prev.extracted` capacity in `prev.extracted_scratch`.
+        std::mem::swap(&mut prev.extracted, &mut extracted);
+        prev.extracted_scratch = extracted;
         // Reuse the previous full-conversion quad buffer capacity.
         out = std::mem::take(&mut prev.held);
         out.clear();
@@ -1607,7 +1611,7 @@ pub(super) fn paint_script(
         booths.panes.0.clear();
         booths.character.reset(script.session());
         let mut spans: Vec<u32> = Vec::with_capacity(prev.extracted.len());
-        for eq in &extracted {
+        for eq in &prev.extracted {
             convert_entry(
                 eq,
                 s,
@@ -1627,7 +1631,6 @@ pub(super) fn paint_script(
             );
             spans.push(out.len() as u32);
         }
-        prev.extracted_scratch = extracted;
         prev.spans = spans;
         prev.cache_synced = ui_pick_point().is_none();
         // Capture mode only: the held payload's icon at the mouse, for the hardware cursor a

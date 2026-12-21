@@ -254,7 +254,7 @@ pub(super) fn emit(
             out.extend(sq);
         }
     }
-    let mut glyphs = if let Some(fh) = style.link_owner {
+    let mut glyphs = if let Some(fh) = style.link_owner.filter(|_| draw_text.contains("|H")) {
         // A text whose links take buttons: collect them for the click hit-test.
         let mut spans = Vec::new();
         let g = layout_text_quads_links(
