@@ -955,15 +955,18 @@ fn propagate_vis_recursive(
 ///   layer-0 world query at all.
 /// - Non-renderable hierarchy roots (`Without<VisibilityClass>, Without<PickBox>`) and
 ///   [`ParkedMesh`] entities are excluded at the archetype level.
-/// - Tracks the ~2k entities visible in any view from the previous frame and clears only those that
-///   left all active views this frame, preserving exact `Changed<ViewVisibility>` semantics without
-///   running Bevy's two 25k-entity `par_iter_mut()` sweeps (`reset_view_visibility` and
+/// - Tracks the ~2k entities visible in any view from the previous frame using a dense
+///   entity-index generation stamp (zero hashing, zero hash-table resizes) and clears only those
+///   that left all active views this frame, preserving exact `Changed<ViewVisibility>` semantics
+///   without Bevy's two 25k-entity `par_iter_mut()` sweeps (`reset_view_visibility` and
 ///   `mark_newly_hidden_entities_invisible`).
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
 fn check_visibility_fast(
     mut thread_queues: Local<Parallel<(TypeIdMap<Vec<Entity>>, Vec<Entity>)>>,
     mut prev_visible: Local<Vec<Entity>>,
-    mut curr_visible: Local<bevy::ecs::entity::EntityHashSet>,
+    mut next_visible: Local<Vec<Entity>>,
+    mut visible_stamp: Local<Vec<u32>>,
+    mut visible_gen: Local<u32>,
     mut vis_initialized: Local<bool>,
     mut view_query: Query<(
         Entity,
@@ -1025,7 +1028,30 @@ fn check_visibility_fast(
         }
     }
 
-    curr_visible.clear();
+    *visible_gen = visible_gen.wrapping_add(1);
+    if *visible_gen == 0 {
+        visible_stamp.fill(0);
+        *visible_gen = 1;
+    }
+    let gen = *visible_gen;
+    next_visible.clear();
+
+    #[inline]
+    fn record_visible(
+        entity: Entity,
+        gen: u32,
+        stamp: &mut Vec<u32>,
+        next_visible: &mut Vec<Entity>,
+    ) {
+        let idx = entity.index_u32() as usize;
+        if idx >= stamp.len() {
+            stamp.resize(idx + 1, 0);
+        }
+        if stamp[idx] != gen {
+            stamp[idx] = gen;
+            next_visible.push(entity);
+        }
+    }
 
     for (view, mut visible_entities, frustum, maybe_view_mask, camera, no_cpu_culling) in
         &mut view_query
@@ -1108,7 +1134,9 @@ fn check_visibility_fast(
                         visible_entities.get_mut(*class).append(entities);
                     }
                 }
-                curr_visible.extend(seen.drain(..));
+                for entity in seen.drain(..) {
+                    record_visible(entity, gen, &mut visible_stamp, &mut next_visible);
+                }
             }
         }
 
@@ -1152,7 +1180,7 @@ fn check_visibility_fast(
             }
 
             view_visibility.set_visible();
-            curr_visible.insert(entity);
+            record_visible(entity, gen, &mut visible_stamp, &mut next_visible);
             if let Some(visibility_class) = visibility_class {
                 for visibility_class_id in visibility_class.iter() {
                     visible_entities.get_mut(*visibility_class_id).push(entity);
@@ -1165,7 +1193,8 @@ fn check_visibility_fast(
     // view to `ViewVisibility::HIDDEN` (triggering `Changed<ViewVisibility>` only on that flip).
     let mut all_view_vis = vis_queries.p2();
     for &entity in prev_visible.iter() {
-        if !curr_visible.contains(&entity) {
+        let idx = entity.index_u32() as usize;
+        if visible_stamp.get(idx).copied() != Some(gen) {
             if let Ok((_, mut vv)) = all_view_vis.get_mut(entity) {
                 if vv.get() {
                     *vv = ViewVisibility::HIDDEN;
@@ -1173,8 +1202,7 @@ fn check_visibility_fast(
             }
         }
     }
-    prev_visible.clear();
-    prev_visible.extend(curr_visible.iter().copied());
+    std::mem::swap(&mut *prev_visible, &mut *next_visible);
 }
 
 /// Strips stale `ViewShadowBindings`, `ViewClusterBindings`, and `MeshViewBindGroup` from
