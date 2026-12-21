@@ -745,6 +745,7 @@ impl Plugin for ParticlePlugin {
         app.add_plugins(render::EffectLanePlugin)
             .init_resource::<ParticleTuning>()
             .init_resource::<buffer::EffectQuads>()
+            .add_observer(model::release_model_particle_tint_slots)
             // After the billboard joint palette: an emitter on a billboarded bone must read this
             // frame's replaced pose, which an `Update` read loses (avian's fixed-loop sync
             // re-propagates from locals). `begin_effect_frame` clears the stream before both
@@ -757,7 +758,8 @@ impl Plugin for ParticlePlugin {
                         .before(crate::ribbons::simulate_ribbons),
                     wire_child_emitters,
                     simulate_particles,
-                    model::update_model_particles,
+                    model::update_model_particles
+                        .before(crate::mat_anim_table::publish_mat_anim),
                 )
                     .chain()
                     .in_set(crate::billboard::BillboardPlace)

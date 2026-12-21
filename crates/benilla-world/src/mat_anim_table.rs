@@ -123,7 +123,7 @@ pub fn affine_row(q: [f32; 4], scale: [f32; 2]) -> [f32; 4] {
 }
 
 /// Main world (`PostUpdate`): snapshot this frame's dirty span for extraction.
-fn publish_mat_anim(mut table: ResMut<MatAnimTable>) {
+pub(crate) fn publish_mat_anim(mut table: ResMut<MatAnimTable>) {
     if table.generation != table.staged_gen {
         table.prev_staged_gen = table.staged_gen;
         table.staged_gen = table.generation;

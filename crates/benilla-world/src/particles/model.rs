@@ -21,9 +21,32 @@ use super::{ChildDraw, ParticleEmitter};
 const MAX_INSTANCES: usize = 128;
 
 /// One pooled instance: the model's submeshes as flat world-root [`ChildDraw`] entities, so the
-/// direct transform write is exact, each with its own tint material.
+/// direct transform write is exact, each with its own tint material and optional [`MatAnimTable`]
+/// tint slot (`anim_slots.y`) so over-life color animation does not mutate `Assets<WowModelMaterial>`.
 pub(super) struct ModelInstance {
-    pub(super) meshes: Vec<(Entity, Handle<WowModelMaterial>)>,
+    pub(super) meshes: Vec<(Entity, Handle<WowModelMaterial>, Option<u16>)>,
+}
+
+/// Free any [`crate::mat_anim_table::MatAnimTable`] tint slots owned by a despawning
+/// model-particle emitter.
+pub(super) fn release_model_particle_tint_slots(
+    trigger: On<Remove, super::ModelParticleEmitter>,
+    emitters: Query<&ParticleEmitter>,
+    mut table: Option<ResMut<crate::mat_anim_table::MatAnimTable>>,
+) {
+    let Some(table) = table.as_deref_mut() else {
+        return;
+    };
+    let Ok(emitter) = emitters.get(trigger.entity) else {
+        return;
+    };
+    for inst in &emitter.model_instances {
+        for &(_, _, slot) in &inst.meshes {
+            if let Some(slot) = slot {
+                table.free(slot);
+            }
+        }
+    }
 }
 
 /// Grow and place each model-particle emitter's instances; runs after
@@ -34,6 +57,7 @@ pub(super) fn update_model_particles(
     mut forms: ResMut<crate::model_forms::ModelForms>,
     mut mesh_assets: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<WowModelMaterial>>,
+    mut table: Option<ResMut<crate::mat_anim_table::MatAnimTable>>,
     light: Res<crate::lighting::SharedLightBuffer>,
     mut emitters: Query<&mut ParticleEmitter, With<super::ModelParticleEmitter>>,
     mut draws: Query<
@@ -102,14 +126,21 @@ pub(super) fn update_model_particles(
                         &light.0,
                         None, // no animated loop, so no placement key
                     );
-                    // Realized now: the over-life ramp writes it every frame.
+                    // Realized now: depth bias and tint slot are written at spawn.
                     crate::model_render::lazy::realize(&mut materials, material.id());
+                    let tint_slot = table
+                        .as_deref_mut()
+                        .and_then(crate::mat_anim_table::MatAnimTable::alloc);
                     // The owner-last rung (`ParticleEmitter::owner_rung`), bucketed up: bevy keys
                     // pipelines on `depth_bias`, only buckets are pre-warmed, and a bucket never
                     // sorts a shard under its quad cloud. Opaque batches take no sort bias.
                     if let Some(m) = materials.get_mut(&material) {
                         if m.base.alpha_mode == AlphaMode::Blend {
                             m.base.depth_bias = benilla_formats::owner_last_rung_bucket(rung);
+                        }
+                        m.extension.tint = Vec4::ONE;
+                        if let Some(slot) = tint_slot {
+                            m.extension.anim_slots.y = f32::from(slot);
                         }
                     }
                     let entity = commands
@@ -128,7 +159,7 @@ pub(super) fn update_model_particles(
                             ChildDraw,
                         ))
                         .id();
-                    (entity, material)
+                    (entity, material, tint_slot)
                 })
                 .collect();
             emitter.model_instances.push(ModelInstance { meshes });
@@ -141,8 +172,8 @@ pub(super) fn update_model_particles(
         };
         for (i, slot) in emitter.model_instances.iter().enumerate() {
             let Some(p) = emitter.particles.get(i) else {
-                for (e, _) in &slot.meshes {
-                    if let Ok((_, _, mut vis, _)) = draws.get_mut(*e) {
+                for &(e, _, _) in &slot.meshes {
+                    if let Ok((_, _, mut vis, _)) = draws.get_mut(e) {
                         if *vis != Visibility::Hidden {
                             *vis = Visibility::Hidden;
                         }
@@ -179,7 +210,7 @@ pub(super) fn update_model_particles(
             let rgb = benilla_assets::quant255([rgba[0], rgba[1], rgba[2]]);
             let tint = Vec4::new(rgb[0], rgb[1], rgb[2], 1.0);
             let next_tag = crate::mesh_tag::alpha_bits(rgba[3]);
-            for (e, mat) in &slot.meshes {
+            for (e, mat, tint_slot) in &slot.meshes {
                 if let Ok((mut t, mut g, mut vis, mut tag)) = draws.get_mut(*e) {
                     if *t != tf {
                         *t = tf;
@@ -188,7 +219,9 @@ pub(super) fn update_model_particles(
                     vis.set_if_neq(Visibility::Inherited);
                     tag.set_if_neq(MeshTag(next_tag));
                 }
-                if materials.get(mat).is_some_and(|m| m.extension.tint != tint) {
+                if let (Some(slot), Some(table)) = (*tint_slot, table.as_deref_mut()) {
+                    table.set(slot, [rgb[0] - 1.0, rgb[1] - 1.0, rgb[2] - 1.0, 0.0]);
+                } else if materials.get(mat).is_some_and(|m| m.extension.tint != tint) {
                     if let Some(m) = materials.get_mut(mat) {
                         m.extension.tint = tint;
                     }

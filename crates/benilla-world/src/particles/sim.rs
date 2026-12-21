@@ -671,7 +671,7 @@ pub(super) fn simulate_particles(
     if dump_frame.is_none() && !emit_dump {
         emitters
             .par_iter_mut()
-            .batching_strategy(bevy::ecs::batching::BatchingStrategy::new().min_batch_size(32))
+            .batching_strategy(bevy::ecs::batching::BatchingStrategy::fixed(8))
             .for_each_init(
                 || workers.borrow_local_mut(),
                 |worker, item| {
@@ -743,7 +743,7 @@ fn step_emitter(
         if !emitter.gated {
             emitter.gated = true;
             for slot in &emitter.model_instances {
-                for &(e, _) in &slot.meshes {
+                for &(e, _, _) in &slot.meshes {
                     worker.hide_children.push(e);
                 }
             }
@@ -795,7 +795,7 @@ fn step_emitter(
                 if !emitter.gated {
                     emitter.gated = true;
                     for slot in &emitter.model_instances {
-                        for &(e, _) in &slot.meshes {
+                        for &(e, _, _) in &slot.meshes {
                             worker.hide_children.push(e);
                         }
                     }
@@ -861,7 +861,7 @@ fn step_emitter(
             if !emitter.gated {
                 emitter.gated = true;
                 for slot in &emitter.model_instances {
-                    for &(e, _) in &slot.meshes {
+                    for &(e, _, _) in &slot.meshes {
                         worker.hide_children.push(e);
                     }
                 }
@@ -898,7 +898,7 @@ fn step_emitter(
                     if !emitter.gated {
                         emitter.gated = true;
                         for slot in &emitter.model_instances {
-                            for &(e, _) in &slot.meshes {
+                            for &(e, _, _) in &slot.meshes {
                                 worker.hide_children.push(e);
                             }
                         }
@@ -995,7 +995,7 @@ fn step_emitter(
                     // The reference frees a model's emitters in its destructor: nothing drains.
                     OwnerLoss::Free => {
                         for slot in model_instances.iter() {
-                            for &(e, _) in &slot.meshes {
+                            for &(e, _, _) in &slot.meshes {
                                 worker.despawns.push(e);
                             }
                         }
@@ -1026,7 +1026,7 @@ fn step_emitter(
     };
     if *draining && particles.is_empty() && children.iter().all(|c| c.particles.is_empty()) {
         for slot in model_instances.iter() {
-            for &(e, _) in &slot.meshes {
+            for &(e, _, _) in &slot.meshes {
                 worker.despawns.push(e);
             }
         }
