@@ -1238,8 +1238,7 @@ pub(in crate::net) fn ground_clamp_creatures(
         });
     }
 
-    // The sweeps only read the world: past a few dozen walkers they split across the compute
-    // pool, below that the spawn costs more than it saves.
+    // The casts only read the world, so a crowd's split across the compute pool.
     if jobs.len() >= PARALLEL_CLAMP_JOBS {
         let pool = bevy::tasks::ComputeTaskPool::get();
         let threads = pool.thread_num().max(1);
@@ -2667,6 +2666,52 @@ mod server_moved_players {
                 "{kind:?}: the seat stays the server's pose, never the answer we just wrote"
             );
         }
+    }
+
+    /// Where walkers at these `(x, z)` stand after a path's first frame, then after a step along it.
+    fn walk_together(spots: &[(f32, f32)]) -> Vec<[f32; 2]> {
+        let (mut app, _) = hollow(EntityKind::Unit);
+        let walkers: Vec<Entity> = spots
+            .iter()
+            .map(|&(x, z)| {
+                let net = NetEntity {
+                    kind: EntityKind::Unit,
+                    display_id: None,
+                    scale: 1.0,
+                };
+                let body = app
+                    .world_mut()
+                    .spawn((net, Transform::from_xyz(x, RIM_Z, z)))
+                    .id();
+                walking(&mut app, body);
+                body
+            })
+            .collect();
+        clamp(&mut app);
+        let settled: Vec<f32> = walkers.iter().map(|&e| y_of(&app, e)).collect();
+        for &e in &walkers {
+            let mut t = app.world_mut().get_mut::<Transform>(e).unwrap();
+            t.translation.x += 0.25;
+            t.translation.y = RIM_Z;
+        }
+        clamp(&mut app);
+        let stepped = walkers.iter().map(|&e| y_of(&app, e));
+        settled.into_iter().zip(stepped).map(Into::into).collect()
+    }
+
+    /// A crowd past the compute pool's threshold stands exactly where its walkers do in groups
+    /// below it, each on its own spot of the slopes and the floor.
+    #[test]
+    fn a_crowd_stands_where_its_walkers_do_alone() {
+        let spots: Vec<(f32, f32)> = (0..2 * super::PARALLEL_CLAMP_JOBS)
+            .map(|i| (i as f32 * 0.5 - 8.0, (i % 5) as f32 - 2.0))
+            .collect();
+        let few: Vec<[f32; 2]> = spots.chunks(4).flat_map(walk_together).collect();
+        assert!(
+            few.iter().all(|[_, y]| *y < RIM_Z),
+            "every walker steps down: {few:?}"
+        );
+        assert_eq!(walk_together(&spots), few);
     }
 
     /// A flying path keeps its own Z for a player too: `0x616cec` reads the flags, not the kind.
