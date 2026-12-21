@@ -398,6 +398,17 @@ fn emit_water_foam(
                 continue;
             }
             let pos = transform.translation;
+            // Spatial pre-filter before `foam.units` HashMap access and quaternion Euler trig:
+            // units standing on dry ground cost one grid cell lookup.
+            let wow = bevy_to_wow(pos);
+            if index.over(wow[0], wow[1]).is_empty() {
+                if let Some(uf) = foam.units.get_mut(&entity) {
+                    uf.active = true;
+                    uf.wading = false;
+                    uf.last_pos = Some(pos);
+                }
+                continue;
+            }
             let seed = (entity.to_bits() as u32) ^ 0xA11C_E5ED;
             let uf = foam
                 .units
@@ -449,7 +460,9 @@ fn emit_water_foam(
     }
 
     // Retire emitter state not fed this frame (unit despawned); its records age out on their own.
-    foam.units.retain(|_, uf| uf.active);
+    if !foam.units.is_empty() {
+        foam.units.retain(|_, uf| uf.active);
+    }
 }
 
 /// Ages the pool and pushes one additive draw per (chunk, category) with live records: static
@@ -463,6 +476,9 @@ fn push_water_foam(
     chunks_alive: Query<(), With<WaterChunkInfo>>,
 ) {
     let Some(assets) = assets else { return };
+    if foam.pool.iter().all(Option::is_none) {
+        return;
+    }
     let Ok(cam) = cam.single() else { return };
     let now = time.elapsed_secs();
 
