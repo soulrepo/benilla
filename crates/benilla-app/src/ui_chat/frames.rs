@@ -62,12 +62,13 @@ pub(crate) fn route(
         warn!("chat: unroutable event (no kind): {:?}", event.text);
         return;
     };
-    let default_language = windows.default_language.clone();
-    // The VM's own globals, so the log line matches the window's.
-    if let Some(line) = compose(event, kind, &default_language, &|key| {
-        script.lua().globals().get::<String>(key).ok()
-    }) {
-        windows.logs.record(kind.is_combat_log(), &line);
+    if windows.logs.is_recording(kind.is_combat_log()) {
+        // The VM's own globals, so the log line matches the window's.
+        if let Some(line) = compose(event, kind, &windows.default_language, &|key| {
+            script.lua().globals().get::<String>(key).ok()
+        }) {
+            windows.logs.record(kind.is_combat_log(), &line);
+        }
     }
     // A received whisper, type 6, triggers Replying to Tells ahead of its event (`0x49b0fb`-
     // `0x49b107`).

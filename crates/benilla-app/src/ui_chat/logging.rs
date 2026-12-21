@@ -16,6 +16,7 @@
 
 use std::io::Write as _;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use bevy::prelude::*;
@@ -23,7 +24,11 @@ use bevy::prelude::*;
 /// The open log files, shared by the chat windows (every line passes [`super::frames::route`]) and
 /// by the verbs' host, which opens and closes them inside the call.
 #[derive(Resource, Clone)]
-pub(crate) struct ChatLogFiles(Arc<Mutex<Files>>);
+pub(crate) struct ChatLogFiles {
+    inner: Arc<Mutex<Files>>,
+    chat_on: Arc<AtomicBool>,
+    combat_on: Arc<AtomicBool>,
+}
 
 struct Files {
     /// Where the logs live; none in a hermetic capture or with no state folder.
@@ -58,19 +63,35 @@ impl Default for ChatLogFiles {
 impl ChatLogFiles {
     /// Log files under `dir`.
     pub(crate) fn new(dir: Option<PathBuf>) -> Self {
-        Self(Arc::new(Mutex::new(Files {
-            dir,
-            chat: Log::default(),
-            combat: Log::default(),
-        })))
+        Self {
+            inner: Arc::new(Mutex::new(Files {
+                dir,
+                chat: Log::default(),
+                combat: Log::default(),
+            })),
+            chat_on: Arc::new(AtomicBool::new(false)),
+            combat_on: Arc::new(AtomicBool::new(false)),
+        }
     }
 
     fn files(&self) -> std::sync::MutexGuard<'_, Files> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner())
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Lock-free check for whether the chat or combat log file is actively recording.
+    pub(super) fn is_recording(&self, combat: bool) -> bool {
+        if combat {
+            self.combat_on.load(Ordering::Relaxed)
+        } else {
+            self.chat_on.load(Ordering::Relaxed)
+        }
     }
 
     /// Append a rendered line to the combat or the chat log, when its flag is on and its file open.
     pub(super) fn record(&self, combat: bool, line: &str) {
+        if !self.is_recording(combat) {
+            return;
+        }
         let mut files = self.files();
         let log = files.log(combat);
         if !log.on {
@@ -87,6 +108,7 @@ impl ChatLogFiles {
     /// on and no file open, open one; the answer is whether the flag stands (false is the failed
     /// open that clears it, `0x49feab`). With it off the file stays open.
     pub(crate) fn apply(&self, combat: bool, on: bool) -> bool {
+        let flag = if combat { &self.combat_on } else { &self.chat_on };
         let mut files = self.files();
         let name = if combat {
             "WoWCombatLog.txt"
@@ -97,10 +119,12 @@ impl ChatLogFiles {
         let log = files.log(combat);
         log.on = on;
         if !on || log.file.is_some() {
+            flag.store(on, Ordering::Relaxed);
             return on;
         }
         let Some(dir) = dir else {
             log.on = false;
+            flag.store(false, Ordering::Relaxed);
             return false; // hermetic capture, or no state folder
         };
         let path = dir.join(name);
@@ -114,11 +138,13 @@ impl ChatLogFiles {
             Ok(file) => {
                 info!("chat: logging to {}", path.display());
                 log.file = Some(file);
+                flag.store(true, Ordering::Relaxed);
                 true
             }
             Err(e) => {
                 warn!("chat: cannot open {}: {e}", path.display());
                 log.on = false;
+                flag.store(false, Ordering::Relaxed);
                 false
             }
         }
@@ -126,6 +152,8 @@ impl ChatLogFiles {
 
     /// The chat teardown (`0x498700`): close both files and clear both flags.
     pub(crate) fn close_all(&self) {
+        self.chat_on.store(false, Ordering::Relaxed);
+        self.combat_on.store(false, Ordering::Relaxed);
         let mut files = self.files();
         files.chat = Log::default();
         files.combat = Log::default();

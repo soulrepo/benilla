@@ -747,7 +747,18 @@ impl<'a> Notified<'a> {
     /// runs at: the first field of its range the block visits, when any byte of the range differs
     /// from the copy (the watch's `repz cmpsb`, `0x4655bb`).
     fn fired(&self, base: u16, offset: u16, len: u16) -> Option<u16> {
+        if len == 0 || self.moved.is_empty() {
+            return None;
+        }
         let (start, end) = (u32::from(offset), u32::from(offset) + u32::from(len));
+        let start_field = base + (start / 4) as u16;
+        let end_field = base + end.div_ceil(4) as u16;
+        // `self.moved` is sorted ascending by field index: jump directly to `[start_field, end_field)`
+        // instead of scanning every dword in wide watches (`VISIBLE_ITEMS`, `SKILLS`, `BRIDGE_IDS`).
+        let mut idx = self.moved.partition_point(|&(f, _, _)| f < start_field);
+        if idx >= self.moved.len() || self.moved[idx].0 >= end_field {
+            return None;
+        }
         let below = |n: u32| {
             if n >= 4 {
                 u32::MAX
@@ -755,28 +766,49 @@ impl<'a> Notified<'a> {
                 (1u32 << (8 * n)) - 1
             }
         };
-        let mut first = None;
         let mut moved = false;
-        let mut at = start & !3;
-        while at < end {
-            let field = base + (at / 4) as u16;
-            if first.is_none() && self.visits(field) {
-                first = Some(field);
+        while idx < self.moved.len() {
+            let (field, old, new) = self.moved[idx];
+            if field >= end_field {
+                break;
             }
-            if let Some((old, new)) = self.edge(field) {
-                let mask = below(end.min(at + 4) - at) & !below(start.max(at) - at);
-                moved |= (old ^ new) & mask != 0;
+            let at = u32::from(field - base) * 4;
+            let mask = below(end.min(at + 4) - at) & !below(start.max(at) - at);
+            if (old ^ new) & mask != 0 {
+                moved = true;
+                break;
             }
-            at += 4;
+            idx += 1;
         }
-        first.filter(|_| moved)
+        if !moved {
+            return None;
+        }
+        match self.sent {
+            Sent::All => Some(start_field),
+            Sent::Fields(fields) => {
+                let p = fields.partition_point(|&f| f < start_field);
+                fields.get(p).copied().filter(|&f| f < end_field)
+            }
+        }
     }
 
     /// Whether a watch over the whole dwords of `range` runs: the block visits one of them and
     /// one of them moved.
     pub(crate) fn runs(&self, range: std::ops::Range<u16>) -> bool {
-        self.moved.iter().any(|(i, _, _)| range.contains(i))
-            && range.into_iter().any(|i| self.visits(i))
+        if range.is_empty() || self.moved.is_empty() {
+            return false;
+        }
+        let m = self.moved.partition_point(|&(f, _, _)| f < range.start);
+        if m >= self.moved.len() || self.moved[m].0 >= range.end {
+            return false;
+        }
+        match self.sent {
+            Sent::All => true,
+            Sent::Fields(fields) => {
+                let p = fields.partition_point(|&f| f < range.start);
+                fields.get(p).is_some_and(|&f| f < range.end)
+            }
+        }
     }
 
     /// The place of a watch on `list` over the whole dwords of `range`, when it runs
@@ -786,10 +818,14 @@ impl<'a> Notified<'a> {
             return None;
         }
         let first = range.start;
-        range
-            .into_iter()
-            .find(|&i| self.visits(i))
-            .map(|fired| (fired, first, list))
+        let fired = match self.sent {
+            Sent::All => first,
+            Sent::Fields(fields) => {
+                let p = fields.partition_point(|&f| f < first);
+                fields.get(p).copied().filter(|&f| f < range.end)?
+            }
+        };
+        Some((fired, first, list))
     }
 
     /// The moved dwords the block visits, as `(index, copy, now)`: the edges

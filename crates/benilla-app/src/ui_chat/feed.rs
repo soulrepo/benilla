@@ -1369,9 +1369,7 @@ fn deliver_hosted(
     let flag = set.p0().channels.defense_channel;
     let dropping = deliver_before(script, &mut set.p0().channels, event);
     defense_flip(script, set, flag);
-    crate::script_calls::lent(script, set.p1_valid().as_mut(), |script| {
-        route(script, windows, event)
-    });
+    crate::script_calls::lent_lazy(script, set, |script| route(script, windows, event));
     let flag = set.p0().channels.defense_channel;
     deliver_after(script, &mut set.p0().channels, dropping);
     defense_flip(script, set, flag);
@@ -1389,11 +1387,11 @@ fn defense_flip(script: &mut benilla_ui::script::UiScript, set: &mut SlotsAndHos
         return;
     };
     let scoped = states.scope().is_some();
-    crate::script_calls::lent(script, set.p1_valid().as_mut(), |script| {
-        if scoped {
+    if scoped {
+        crate::script_calls::lent_lazy(script, set, |script| {
             script.fire_event("UPDATE_WORLD_STATES", Vec::new());
-        }
-    });
+        });
+    }
 }
 
 /// [`deliver`]'s half before the event: the confirm and the stamp. Returns the name whose slot
@@ -1736,12 +1734,16 @@ fn fire_one(
         item => Some(item),
     };
     let item = item?;
+    if let Pending::Tee { combat, line } = item {
+        windows.logs.record(combat, &line);
+        return None;
+    }
     // The knobs as the line's Lua begins; a write its handlers make moves the next line's.
     let (filters, bubbles) = {
         let slots = set.p0();
         (*slots.filters, *slots.bubbles)
     };
-    crate::script_calls::lent(script, set.p1_valid().as_mut(), |script| {
+    crate::script_calls::lent_lazy(script, set, |script| {
         match item {
             Pending::UnitCombat(ev) => {
                 crate::ui_unit::fire_unit_combat(script, &ev);
@@ -1754,9 +1756,9 @@ fn fire_one(
                 };
                 script.fire_event(combat_edge, vec![]);
             }
-            Pending::Tee { combat, line } => windows.logs.record(combat, &line),
+            Pending::Tee { .. }
             // Delivered above.
-            Pending::Event(_)
+            | Pending::Event(_)
             | Pending::Display(_)
             | Pending::Broadcast(_)
             | Pending::Latched(_)

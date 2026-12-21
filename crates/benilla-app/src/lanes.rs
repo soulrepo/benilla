@@ -538,12 +538,11 @@ fn fire_before(world: &mut World, limit: Stamp) {
 
 /// Where a span of packets begins: each log reads its starting state ([`LaneApp::add_span_start`]).
 pub(crate) fn span_starts(world: &mut World) {
-    let starts = world
-        .get_resource::<SpanStarts>()
-        .map(|s| s.0.clone())
-        .unwrap_or_default();
-    for start in starts {
-        start(world);
+    if let Some(starts) = world.remove_resource::<SpanStarts>() {
+        for &start in &starts.0 {
+            start(world);
+        }
+        world.insert_resource(starts);
     }
 }
 
@@ -563,21 +562,30 @@ fn fire_through(world: &mut World, frame: bool, limit: Option<Stamp>) {
         begin(world);
     }
     if frame {
-        let begins = world
-            .get_resource::<FrameBegins>()
-            .map(|b| b.0.clone())
-            .unwrap_or_default();
-        for begin in begins {
-            begin(world);
+        if let Some(begins) = world.remove_resource::<FrameBegins>() {
+            for &begin in &begins.0 {
+                begin(world);
+            }
+            world.insert_resource(begins);
         }
     }
     let fence = CLOCK.load(Ordering::Relaxed);
-    let mut heads: Vec<Option<Stamp>> = Vec::with_capacity(lanes.0.len());
+    let n_lanes = lanes.0.len();
+    let mut stack_heads = [None::<Stamp>; 64];
+    let mut heap_heads: Vec<Option<Stamp>> = if n_lanes > stack_heads.len() {
+        vec![None; n_lanes]
+    } else {
+        Vec::new()
+    };
     loop {
-        heads.clear();
-        heads.extend(lanes.0.iter().map(|l| {
-            (l.peek)(world).filter(|s| s.first() < fence && limit.is_none_or(|l| *s < l))
-        }));
+        let heads: &mut [Option<Stamp>] = if n_lanes <= stack_heads.len() {
+            &mut stack_heads[..n_lanes]
+        } else {
+            &mut heap_heads[..n_lanes]
+        };
+        for (dst, l) in heads.iter_mut().zip(&lanes.0) {
+            *dst = (l.peek)(world).filter(|s| s.first() < fence && limit.is_none_or(|l| *s < l));
+        }
         let Some((i, head)) = heads
             .iter()
             .enumerate()
@@ -618,12 +626,11 @@ fn fire_through(world: &mut World, frame: bool, limit: Option<Stamp>) {
         }
     }
     world.insert_resource(lanes);
-    let ends = world
-        .get_resource::<DrainEnds>()
-        .map(|e| e.0.clone())
-        .unwrap_or_default();
-    for end in ends {
-        end(world);
+    if let Some(ends) = world.remove_resource::<DrainEnds>() {
+        for &end in &ends.0 {
+            end(world);
+        }
+        world.insert_resource(ends);
     }
 }
 

@@ -1162,6 +1162,14 @@ fn fire_unit_views(
                 None
             };
             let entries = log.take();
+            // Fast path (release builds without a `SpanStart` assertion): when every logged entry
+            // is already admitted by `until` (the common single-packet `SMSG_UPDATE_OBJECT` /
+            // `PartyMemberStats` flush), rewinding and immediately re-applying every entry is a
+            // pure no-op — the live world already holds the exact post-replay state.
+            if start.is_none() && entries.iter().all(|e| until.admits(e.at)) {
+                views.clear();
+                return;
+            }
             let seats = Seats {
                 me: self_q.iter().next().map(|(e, g)| (g.0, Some(e))),
                 target: selection.guid.map(|g| (g, selection.target)),

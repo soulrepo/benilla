@@ -1606,6 +1606,17 @@ pub(crate) fn lent<R>(
     }
 }
 
+/// Like [`lent`], but defers `ScriptCallHost::validate_param` (~92 disjoint SystemParam checks)
+/// until Lua actually invokes a host call.
+pub(crate) fn lent_lazy<'w, 's, P: SystemParam + 'static, R>(
+    script: &mut UiScript,
+    pair: &mut disjoint::Pair<'w, 's, P, Option<ScriptCallHost<'w, 's>>>,
+    f: impl FnOnce(&mut UiScript) -> R,
+) -> R {
+    let mut lazy = LazyCallHost(pair);
+    script.hosted(&mut lazy, f)
+}
+
 /// Defers `ScriptCallHost::validate_param` until a `CallHost` method is actually invoked, saving
 /// ~92 disjoint-set validations on every frame whose Lua makes no host calls.
 struct LazyCallHost<'a, H>(&'a mut H);
