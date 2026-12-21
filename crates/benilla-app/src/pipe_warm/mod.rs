@@ -300,9 +300,11 @@ struct WarmBoothCam;
 /// Warm-pass state; the loading screen holds its cover on [`Self::satisfied`].
 #[derive(Resource, Default)]
 pub(crate) struct WarmPass {
-    /// `Time<Real>` when the menagerie spawned under this cover, `None` when idle. Real, because
-    /// `Time<Virtual>` clamps its delta at 250 ms and would shrink the stalls being timed.
-    spawned_at: Option<f32>,
+    /// Wall-clock `Instant` when the menagerie finished spawning under this cover (`None` when
+    /// idle). Captured inside `run_warm_pass` rather than from `Time<Real>`, because `Time<Real>`
+    /// is stamped at frame start — before a multi-second synchronous addon load on the world-entry
+    /// frame — which otherwise ate most of `WARM_TIMEOUT_SECS` before the first slice rendered.
+    spawned_at: Option<std::time::Instant>,
     /// This cover's warm work is done (drained, timed out, or not applicable).
     done: bool,
     /// The 1x1 stand-in texture [`warm_effect_lane`] binds, held strong for the pass's life.
@@ -318,7 +320,7 @@ pub(crate) struct WarmPass {
     /// Pacing state: rigs warmed so far, when the last slice went out, frames the reveal spanned,
     /// and the slice on screen now (hidden again next frame).
     revealed: usize,
-    last_reveal: f32,
+    last_reveal: Option<std::time::Instant>,
     reveal_frames: u32,
     showing: Vec<Entity>,
 }
@@ -379,14 +381,15 @@ type WarmRigVis<'w, 's> = Query<
 >;
 
 /// Never hold a cover unbounded: on timeout the pass warns and releases, and what remains
-/// compiles live.
+/// compiles live. `WARM_STALL_TIMEOUT_SECS` guards against stalled compiles after reveal;
+/// `WARM_HARD_TIMEOUT_SECS` caps total wall time even if frames keep advancing slowly.
 const WARM_TIMEOUT_SECS: f32 = 10.0;
+const WARM_HARD_TIMEOUT_SECS: f32 = 30.0;
 fn run_warm_pass(
     mut commands: Commands,
     mut warm: ResMut<WarmPass>,
     watch: Res<PipeWatch>,
     cover: Res<crate::loading_screen::EntryCover>,
-    time: Res<Time<Real>>,
     camera: Query<Entity, With<benilla_world::view::WorldCamera>>,
     rigs: Query<(Entity, Option<&ChildOf>), With<WarmRig>>,
     mut rig_vis: WarmRigVis,
@@ -402,6 +405,7 @@ fn run_warm_pass(
         // No cover: a leftover menagerie despawns, and `done` keeps the gate open.
         warm.done = true;
         warm.spawned_at = None;
+        warm.last_reveal = None;
         warm.effect_tex = None;
         warm.showing.clear();
         benilla_world::thread_qos::COMPILE_BURST.store(false, Ordering::Relaxed);
@@ -413,7 +417,6 @@ fn run_warm_pass(
         warm.done = true;
         return;
     }
-    let now = time.elapsed_secs();
     // Already warmed in this process: nothing to compile.
     if warm.warmed_once {
         warm.done = true;
@@ -430,8 +433,6 @@ fn run_warm_pass(
         if !cover.presented() {
             return;
         }
-        warm.spawned_at = Some(now);
-        warm.last_reveal = now;
         warm.revealed = 0;
         warm.reveal_frames = 0;
         // The twin booth warms the custom-projection view key real bakes install; the real
@@ -441,8 +442,11 @@ fn run_warm_pass(
             .entity(warm_booth.0)
             .insert((WarmRig, WarmBoothCam));
         // The orthographic twin, the projection class the UI model tile atlas draws through.
+        // Tagged `WarmBoothCam` so `WarmRigVis` never hides the camera itself.
         let warm_ortho = crate::ui_models::spawn_warm_tile_cam(&mut commands, &mut lanes.images);
-        commands.entity(warm_ortho.0).insert(WarmRig);
+        commands
+            .entity(warm_ortho.0)
+            .insert((WarmRig, WarmBoothCam));
         // The effect lane's stand-in texture, held for the life of the pass.
         warm.effect_tex = Some(lanes.images.add(Image::default()));
         // Every camera the menagerie hangs rigs on, for the census.
@@ -461,12 +465,16 @@ fn run_warm_pass(
             &mut cache,
             &light.0,
         );
+        let now = std::time::Instant::now();
+        warm.spawned_at = Some(now);
+        warm.last_reveal = Some(now);
         info!("pipeline warm: menagerie up ({count} variants, {WARM_REVEAL_PER_FRAME}/frame)");
         return;
     };
     if warm.done {
         return;
     }
+    let now = std::time::Instant::now();
     // Gizmos are immediate-mode, so each frame draws one tiny line in the default config group,
     // the bowstring's, to compile the `LineGizmo` pipeline.
     gizmos.line(
@@ -497,17 +505,20 @@ fn run_warm_pass(
     let revealed_now = warm.showing.len();
     if revealed_now > 0 {
         warm.revealed += revealed_now;
-        warm.last_reveal = now;
+        warm.last_reveal = Some(now);
         warm.reveal_frames += 1;
     }
     let all_revealed = revealed_now == 0;
-    let last_reveal = warm.last_reveal;
+    let since_reveal = warm
+        .last_reveal
+        .map_or(0.0, |t| now.saturating_duration_since(t).as_secs_f32());
+    let total_elapsed = now.saturating_duration_since(spawned).as_secs_f32();
     let pending = watch
         .0
         .created
         .load(Ordering::Relaxed)
         .saturating_sub(watch.0.settled.load(Ordering::Relaxed));
-    if all_revealed && pending == 0 && now - last_reveal >= WARM_SETTLE_SECS {
+    if all_revealed && pending == 0 && since_reveal >= WARM_SETTLE_SECS {
         warm.done = true;
         warm.warmed_once = true;
         warm.effect_tex = None;
@@ -516,10 +527,12 @@ fn run_warm_pass(
         info!(
             "pipeline warm: {} rigs drained in {:.2}s over {} paced frames",
             warm.revealed,
-            now - spawned,
+            total_elapsed,
             warm.reveal_frames,
         );
-    } else if now - spawned >= WARM_TIMEOUT_SECS {
+    } else if (all_revealed && since_reveal >= WARM_TIMEOUT_SECS)
+        || total_elapsed >= WARM_HARD_TIMEOUT_SECS
+    {
         warm.done = true;
         warm.effect_tex = None;
         benilla_world::thread_qos::COMPILE_BURST.store(false, Ordering::Relaxed);

@@ -426,7 +426,7 @@ fn mark_dirty_trees_hier(
 ) {
     for entity in changed_transforms.iter() {
         if static_leaves.contains(entity) {
-            commands.entity(entity).insert(StaticTransformSettled);
+            commands.entity(entity).try_insert(StaticTransformSettled);
         }
         let mut next = entity;
         while let Ok(mut tree) = transforms.get_mut(next) {
@@ -609,7 +609,8 @@ fn propagate_parent_transforms_fast(
                 continue;
             };
             stack.clear();
-            let root_changed = root_global.set_if_neq(GlobalTransform::from(*transform));
+            let root_changed =
+                root_global.set_if_neq(GlobalTransform::from(*transform)) || transform.is_changed();
             let root_gt = *root_global;
             // SAFETY: `dirty_roots` holds distinct root entities (`Without<ChildOf>`), run
             // sequentially, and `propagate_children_unchecked` asserts `child_of.parent() == parent`
@@ -649,7 +650,8 @@ fn propagate_parent_transforms_fast(
                         continue;
                     };
                     stack.clear();
-                    let root_changed = root_global.set_if_neq(GlobalTransform::from(*transform));
+                    let root_changed =
+                root_global.set_if_neq(GlobalTransform::from(*transform)) || transform.is_changed();
                     let root_gt = *root_global;
                     unsafe {
                         propagate_children_unchecked(
@@ -770,7 +772,7 @@ fn unmark_static_vis_settled(
     mut commands: Commands,
 ) {
     if settled.contains(trigger.entity) {
-        commands.entity(trigger.entity).remove::<StaticVisSettled>();
+        commands.entity(trigger.entity).try_remove::<StaticVisSettled>();
     }
 }
 
@@ -870,7 +872,7 @@ fn visibility_propagate_fast(
 
     for (entity, visibility, child_of, children) in &changed_hier {
         if settle_candidates.contains(entity) {
-            commands.entity(entity).insert(StaticVisSettled);
+            commands.entity(entity).try_insert(StaticVisSettled);
         }
         propagate_root(
             entity,
@@ -1225,7 +1227,7 @@ fn strip_inactive_view_bindings(
     >,
 ) {
     for entity in &stale {
-        commands.entity(entity).remove::<(
+        commands.entity(entity).try_remove::<(
             bevy::pbr::ViewShadowBindings,
             bevy::pbr::ViewClusterBindings,
             bevy::pbr::MeshViewBindGroup,

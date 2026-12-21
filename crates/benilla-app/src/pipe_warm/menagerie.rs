@@ -178,7 +178,7 @@ pub(super) fn spawn_menagerie(
         }
         // The WMO-skybox lane: `sky_depth` is a `WowModelKey` axis (the forced-far-depth branch).
         // Built as `M2BatchMaterials::skybox` builds it: depth-write off, depth-test on, every
-        // blend and sidedness.
+        // blend and sidedness, plus `fade = true` for Opaque/AlphaTest fade_blend twins.
         for blend in [
             ModelBlend::Opaque,
             ModelBlend::AlphaTest,
@@ -186,36 +186,42 @@ pub(super) fn spawn_menagerie(
             ModelBlend::Mod,
             ModelBlend::Mod2x,
         ] {
-            for additive in [false, true] {
-                sky_mats.push(model_material(
-                    cache,
-                    materials,
-                    None,
-                    blend,
-                    two_sided,
-                    false,
-                    false,
-                    true, // every shipped skybox batch is unlit
-                    additive,
-                    false,
-                    true,  // depth-write off
-                    false, // depth-test on
-                    FogPolicy::Off,
-                    false,
-                    None, // stage 1: a uniform and a binding, not pipeline state
-                    None, // …nor the stage-0 combine
-                    ShadeSel::Lit,
-                    0,
-                    None, // no transparent-order keys: the order is no pipeline key
-                    None,
-                    None,
-                    None,
-                    None,
-                    false,
-                    true, // the sky lane
-                    light,
-                    None, // the shared lane
-                ));
+            let fade_modes: &[bool] = match blend {
+                ModelBlend::Opaque | ModelBlend::AlphaTest => &[false, true],
+                _ => &[false],
+            };
+            for &fade in fade_modes {
+                for additive in [false, true] {
+                    sky_mats.push(model_material(
+                        cache,
+                        materials,
+                        None,
+                        blend,
+                        two_sided,
+                        false,
+                        false,
+                        true, // every shipped skybox batch is unlit
+                        additive,
+                        false,
+                        true,  // depth-write off
+                        false, // depth-test on
+                        FogPolicy::Off,
+                        false,
+                        None, // stage 1: a uniform and a binding, not pipeline state
+                        None, // …nor the stage-0 combine
+                        ShadeSel::Lit,
+                        0,
+                        None, // no transparent-order keys: the order is no pipeline key
+                        None,
+                        None,
+                        None,
+                        None,
+                        fade,
+                        true, // the sky lane
+                        light,
+                        None, // the shared lane
+                    ));
+                }
             }
         }
     }
@@ -266,49 +272,55 @@ pub(super) fn spawn_menagerie(
     }
 
     // The shard-rung rows: a model particle's `depth_bias` carries its owner-last rung, a key
-    // axis, so the runtime stamps only the closed bucket set and this compiles it. Every 1.12.1
-    // shard batch is Blend, either sidedness, either additive, no depth write (`benilla-extract
-    // shardcensus`); built as bias-stamped copies as the runtime does.
+    // axis, so the runtime stamps only the closed bucket set and this compiles it.
     let mut shard_mats: Vec<Handle<WowModelMaterial>> = Vec::new();
     for &bucket in benilla_formats::OWNER_RUNG_BUCKETS.iter() {
         for two_sided in [false, true] {
-            for additive in [false, true] {
-                for no_depth_write in [false, true] {
-                    let h = model_material(
-                        cache,
-                        materials,
-                        None,
-                        ModelBlend::Blend,
-                        two_sided,
-                        false,
-                        false,
-                        false,
-                        additive,
-                        false,
-                        no_depth_write,
-                        false,
-                        FogPolicy::Scene,
-                        // Not a `WowModelKey` axis: it swaps a sampled UV, not pipeline state.
-                        false,
-                        None, // stage 1: a uniform and a binding, not pipeline state
-                        None, // …nor the stage-0 combine
-                        ShadeSel::Lit,
-                        0,
-                        None, // no transparent-order keys: the order is no pipeline key
-                        None,
-                        None,
-                        None,
-                        None,
-                        false,
-                        false, // the world lane
-                        light,
-                        None, // the shared lane
-                    );
-                    benilla_world::model_render::lazy::realize_all(materials);
-                    if let Some(m) = materials.get(&h) {
-                        let mut m = m.clone();
-                        m.base.depth_bias = bucket;
-                        shard_mats.push(materials.add(m));
+            for blend in [ModelBlend::Blend, ModelBlend::Mod, ModelBlend::Mod2x] {
+                let additives: &[bool] = match blend {
+                    ModelBlend::Blend => &[false, true],
+                    _ => &[false],
+                };
+                for &additive in additives {
+                    for no_depth_write in [false, true] {
+                        for no_depth_test in [false, true] {
+                            let h = model_material(
+                                cache,
+                                materials,
+                                None,
+                                blend,
+                                two_sided,
+                                false,
+                                false,
+                                false,
+                                additive,
+                                false,
+                                no_depth_write,
+                                no_depth_test,
+                                FogPolicy::Scene,
+                                // Not a `WowModelKey` axis: it swaps a sampled UV, not pipeline state.
+                                false,
+                                None, // stage 1: a uniform and a binding, not pipeline state
+                                None, // …nor the stage-0 combine
+                                ShadeSel::Lit,
+                                0,
+                                None, // no transparent-order keys: the order is no pipeline key
+                                None,
+                                None,
+                                None,
+                                None,
+                                false,
+                                false, // the world lane
+                                light,
+                                None, // the shared lane
+                            );
+                            benilla_world::model_render::lazy::realize_all(materials);
+                            if let Some(m) = materials.get(&h) {
+                                let mut m = m.clone();
+                                m.base.depth_bias = bucket;
+                                shard_mats.push(materials.add(m));
+                            }
+                        }
                     }
                 }
             }
@@ -663,6 +675,8 @@ fn spawn_model_rig(
         Transform::from_xyz(0.0, 0.0, -0.5).with_scale(Vec3::splat(0.01)),
         tag,
         WarmRig,
+        // Never frustum-cull a warming rig if the camera snaps mid-pass.
+        bevy::camera::visibility::NoFrustumCulling,
         // Hidden at spawn, so it queues no pipeline until `super::reveal_slice` reveals it.
         Visibility::Hidden,
         ChildOf(cam),
@@ -690,6 +704,7 @@ fn spawn_lane_rig<M: Material>(
         MeshMaterial3d(mat),
         Transform::from_xyz(0.0, 0.0, -0.5).with_scale(Vec3::splat(0.01)),
         WarmRig,
+        bevy::camera::visibility::NoFrustumCulling,
         // Hidden at spawn, revealed a slice at a time.
         Visibility::Hidden,
         ChildOf(cam),

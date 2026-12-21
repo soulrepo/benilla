@@ -60,6 +60,12 @@ pub(crate) struct SoundKits {
     catalog: SoundKitCatalog,
     /// Decoded SFX by lowercased path, cloned per play with shared frames (SoundFileDataCache).
     cache: HashMap<String, StaticSoundData>,
+    /// Lowercased paths that failed to read or decode (missing/truncated/unsupported format).
+    /// Retained across `MapChange` so repeated combat triggers do not re-read the MPQ or
+    /// synchronously probe Symphonia to EOF on the main thread.
+    failed_paths: std::collections::HashSet<String>,
+    /// Unknown sound kit IDs already logged once.
+    warned_unknown_kits: std::collections::HashSet<u32>,
     pick: HashMap<u32, PickState>,
     rng: Rng,
 }
@@ -452,10 +458,20 @@ pub(super) fn play_kit_ext(
         return Ok(false);
     }
     let kit = match kit_ref {
-        KitRef::Id(id) => kits.catalog.get(id),
-        KitRef::Name(name) => kits.catalog.interface_sound(name),
-    }
-    .ok_or_else(|| anyhow!("unknown sound kit"))?;
+        KitRef::Id(id) => match kits.catalog.get(id) {
+            Some(k) => k,
+            None => {
+                if kits.warned_unknown_kits.insert(id) {
+                    return Err(anyhow!("unknown sound kit"));
+                }
+                return Ok(false);
+            }
+        },
+        KitRef::Name(name) => kits
+            .catalog
+            .interface_sound(name)
+            .ok_or_else(|| anyhow!("unknown sound kit"))?,
+    };
 
     let (id, volume, flags, min_dist, cutoff, eax_def) = (
         kit.id,
@@ -511,8 +527,10 @@ pub(super) fn play_kit_ext(
         return Ok(false);
     }
 
-    // Decode (cached).
-    let data = kits.sfx(assets, &path)?;
+    // Decode (cached, with negative caching for missing/unsupported files).
+    let Some(data) = kits.sfx(assets, &path)? else {
+        return Ok(false);
+    };
 
     // Per-shot variation: 0x800 volume (`0x458c60`), 0x400 pitch (`0x458da0`). No 1.12 kit sets
     // 0x800.
@@ -764,7 +782,9 @@ pub(crate) fn play_file(
     let Some(bus) = sound_file_bus(out.channels.iter().map(|c| c.bus)) else {
         return Ok(());
     };
-    let data = kits.sfx(assets, path)?;
+    let Some(data) = kits.sfx(assets, path)? else {
+        return Ok(());
+    };
     let amp = config.category_amp(category);
     let data = data.volume(mixer::amp_to_db(amp));
     if !claim_voice(out, amp) {
@@ -823,6 +843,8 @@ impl SoundKits {
         Self {
             catalog,
             cache: HashMap::new(),
+            failed_paths: std::collections::HashSet::new(),
+            warned_unknown_kits: std::collections::HashSet::new(),
             pick: HashMap::new(),
             rng: Rng(0x9e37_79b9),
         }
@@ -877,21 +899,43 @@ impl SoundKits {
         st.remaining.len() - 1
     }
 
-    /// A decoded kit file, read and decoded whole on a cache miss.
-    fn sfx(&mut self, assets: &WorldAssets, path: &str) -> Result<StaticSoundData> {
+    /// A decoded kit file, read and decoded whole on a cache miss. Returns `Ok(None)` immediately
+    /// on subsequent hits for a path that previously failed to read or decode, avoiding repeated
+    /// synchronous MPQ I/O and Symphonia EOF probes during combat.
+    fn sfx(&mut self, assets: &WorldAssets, path: &str) -> Result<Option<StaticSoundData>> {
         let key = path.to_ascii_lowercase();
         if let Some(d) = self.cache.get(&key) {
-            return Ok(d.clone());
+            return Ok(Some(d.clone()));
+        }
+        if self.failed_paths.contains(&key) {
+            return Ok(None);
         }
         // An addon's loose file, then the chain ([`benilla_assets::read_loose_or_chain`]):
         // `PlaySoundFile` is by path, and addon audio lives on disk, never in an MPQ.
-        let bytes = assets
+        let bytes = match assets
             .read_file_or_loose(path)
-            .with_context(|| format!("reading {path}"))?;
-        let data = mixer::sfx_from_bytes(bytes)?;
+            .with_context(|| format!("reading {path}"))
+        {
+            Ok(b) => b,
+            Err(e) => {
+                self.failed_paths.insert(key);
+                return Err(e);
+            }
+        };
+        if bytes.len() < 4 {
+            self.failed_paths.insert(key);
+            return Err(anyhow!("decoding sfx {path}: truncated ({} bytes)", bytes.len()));
+        }
+        let data = match mixer::sfx_from_bytes(bytes) {
+            Ok(d) => d,
+            Err(e) => {
+                self.failed_paths.insert(key);
+                return Err(e);
+            }
+        };
         self.cache.insert(key, data.clone());
         DECODES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Ok(data)
+        Ok(Some(data))
     }
 }
 

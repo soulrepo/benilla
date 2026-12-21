@@ -116,7 +116,7 @@ pub(super) fn on_add_unit_model_part(
         if matches!(part.kind, ModelKind::Creature | ModelKind::GameObject) {
             commands
                 .entity(trigger.entity)
-                .insert(super::StaticUnitVisPart);
+                .try_insert(super::StaticUnitVisPart);
             dirty.0.push(trigger.entity);
         }
     }
@@ -133,7 +133,7 @@ pub(super) fn on_add_dynamic_vis_feature<C: Component>(
     if tagged.contains(trigger.entity) {
         commands
             .entity(trigger.entity)
-            .remove::<super::StaticUnitVisPart>();
+            .try_remove::<super::StaticUnitVisPart>();
         dirty.0.push(trigger.entity);
     }
 }
