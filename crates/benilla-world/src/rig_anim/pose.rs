@@ -88,8 +88,6 @@ pub struct RigPose {
     /// Transient per-frame marker set by `finalize_rig_worlds` Pass 2 when only `palette_origin`
     /// changed and existing palette rows remain bit-exact.
     pub(crate) origin_only: bool,
-    /// Transient per-frame marker set by `finalize_rig_worlds` Pass 1 and consumed by Pass 2.
-    pub(crate) needs_finalize: bool,
     /// Bumped each time [`Self::compose`] writes `model`, letting `write_rig_riders` skip
     /// stationary rigs without recomposing attachment transforms.
     pub(crate) model_version: u32,
@@ -158,7 +156,6 @@ impl RigPose {
             last_root_affine: None,
             last_root_rel: None,
             origin_only: false,
-            needs_finalize: false,
             model_version: 0,
             world_version: 0,
             ibp_pivots_cache: None,

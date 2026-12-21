@@ -273,13 +273,10 @@ pub fn finalize_rig_worlds(
     // that billboards under a newly rotated camera.
     {
         let roots_changed = worlds_params.p0();
-        for (holder, mut rig, _, _) in rigs.iter_mut() {
+        for (holder, rig, _, _) in rigs.iter() {
             let billboard_dirty =
                 rig.has_billboard && !rig.lod_skip && rig.last_cam_basis != cam_basis;
             let need = rig.pose_dirty || roots_changed.contains(rig.joints_root) || billboard_dirty;
-            if rig.needs_finalize != need {
-                rig.needs_finalize = need;
-            }
             if !need {
                 continue;
             }
@@ -301,7 +298,6 @@ pub fn finalize_rig_worlds(
         let globals_ro = globals.as_readonly();
         let ibps_ref = &*ibps;
         let eval_one = |rig: &mut RigPose, skin: Option<&RigSkin>, rider: bool| {
-            rig.needs_finalize = false;
             rig.palette_n = 0;
             rig.origin_only = false;
             let was_pose_dirty = rig.pose_dirty;
@@ -487,20 +483,32 @@ pub fn finalize_rig_worlds(
         if refresh.len() <= 8 {
             for &holder in refresh.iter() {
                 if let Ok((_, mut rig, skin, rider)) = rigs.get_mut(holder) {
-                    if rig.needs_finalize {
-                        eval_one(&mut rig, skin, rider);
-                    }
+                    eval_one(&mut rig, skin, rider);
                 }
             }
         } else {
-            rigs.par_iter_mut()
-                .batching_strategy(bevy::ecs::batching::BatchingStrategy::fixed(8))
-                .for_each(|(_, rig, skin, rider)| {
-                    if !rig.needs_finalize {
-                        return;
-                    }
-                    eval_one(rig.into_inner(), skin, rider);
-                });
+            // Dispatch directly over the collected `refresh` holders instead of scanning every
+            // unparked rig via `rigs.par_iter_mut()` (most of which are idle/LOD-skipped).
+            let pool = bevy::tasks::ComputeTaskPool::get();
+            let threads = pool.thread_num().max(1);
+            let chunk_size = refresh.len().div_ceil(threads * 2).clamp(4, 12);
+            let rigs_ref = &rigs;
+            let eval_ref = &eval_one;
+            pool.scope(|scope| {
+                for chunk in refresh.chunks(chunk_size) {
+                    scope.spawn(async move {
+                        for &holder in chunk {
+                            // SAFETY: `refresh` was built from `rigs.iter()`, so every `holder`
+                            // across all chunks is distinct.
+                            if let Ok((_, mut rig, skin, rider)) =
+                                unsafe { rigs_ref.get_unchecked(holder) }
+                            {
+                                eval_ref(&mut rig, skin, rider);
+                            }
+                        }
+                    });
+                }
+            });
         }
     }
 
