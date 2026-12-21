@@ -1057,10 +1057,24 @@ fn setup_entities(
     }
 }
 
+/// Reusable per-frame scratch and pending-build latch for [`update_display_models`].
+#[derive(Default)]
+struct DisplayBuildScratch {
+    initialized: bool,
+    has_pending: bool,
+    actives: Vec<(EntityKind, u32)>,
+    bones_wanted: Vec<(u8, u8)>,
+}
+
 /// Ensure a [`DisplayModel`] for every display id in use and build its parts once the model loads.
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
 fn update_display_models(
     // For corpses: `CORPSE_FLAG_BONES` decides which cache holds the model.
-    entities: Query<(&NetEntity, Option<&crate::net::ObjectStore>)>,
+    entity_queries: (
+        Query<(&NetEntity, Option<&crate::net::ObjectStore>)>,
+        Query<(), Changed<NetEntity>>,
+        Query<&NetEntity, Changed<crate::net::ObjectStore>>,
+    ),
     mut creatures: Option<ResMut<Creatures>>,
     mut gameobjects: Option<ResMut<GameObjects>>,
     mut held: Option<ResMut<ItemDisplays>>,
@@ -1073,16 +1087,41 @@ fn update_display_models(
     mut uv_reg: ResMut<benilla_world::doodad_anim::UvAnimMaterials>,
     mut anim_table: ResMut<benilla_world::mat_anim_table::MatAnimTable>,
     mut bones: ResMut<corpse::BonesModels>,
-    // The glue screens' body display, wanted with no wire entity.
-    glue_preview: Option<Res<crate::portrait::GluePreview>>,
-    char_create: Option<Res<CharCreate>>,
-    // The character panes' creature displays (`SetPetStablePaperdoll`, `0x4cb870` → `0x505a70`),
-    // with no wire entity.
-    pane_displays: Option<Res<crate::portrait::PaneDisplays>>,
+    // Glue screens' body display and character panes' creature displays, wanted with no wire entity.
+    previews: (
+        Option<Res<crate::portrait::GluePreview>>,
+        Option<Res<CharCreate>>,
+        Option<Res<crate::portrait::PaneDisplays>>,
+    ),
+    mut scratch: Local<DisplayBuildScratch>,
 ) {
     if !mats.ready() {
         return; // no lighting yet → no materials to build
     }
+    let (entities, changed_net, changed_corpse_stores) = entity_queries;
+    let (glue_preview, char_create, pane_displays) = previews;
+
+    // Fast path when every cached model is already built and no entity/cache/preview changed.
+    let caches_changed = creatures.as_ref().is_some_and(|r| r.is_changed())
+        || gameobjects.as_ref().is_some_and(|r| r.is_changed())
+        || held.as_ref().is_some_and(|r| r.is_changed())
+        || spell_fx.as_ref().is_some_and(|r| r.is_changed())
+        || glows.as_ref().is_some_and(|r| r.is_changed())
+        || bones.is_changed()
+        || glue_preview.as_ref().is_some_and(|r| r.is_changed())
+        || char_create.as_ref().is_some_and(|r| r.is_changed())
+        || pane_displays.as_ref().is_some_and(|r| r.is_changed());
+    if scratch.initialized
+        && !scratch.has_pending
+        && !caches_changed
+        && changed_net.is_empty()
+        && !changed_corpse_stores
+            .iter()
+            .any(|e| e.kind == EntityKind::Corpse)
+    {
+        return;
+    }
+
     let (m2s, wmos) = (&model_assets.0, &model_assets.1);
     // Shared per display, so the materials belong to the batch; a GameObject that needs its own
     // clones them at spawn (`attach::dress`).
@@ -1092,27 +1131,23 @@ fn update_display_models(
         instance: None,
     };
 
-    let mut actives: Vec<(EntityKind, u32)> = entities
-        .iter()
+    let DisplayBuildScratch {
+        initialized,
+        has_pending,
+        actives,
+        bones_wanted,
+    } = &mut *scratch;
+    actives.clear();
+    bones_wanted.clear();
+    for (e, store) in &entities {
         // A bone pile keeps the body's display id, which the client ignores; its own model is
-        // collected below.
-        .filter(|(e, store)| {
-            !matches!(
-                corpse::corpse_model(e, *store),
-                Some(corpse::CorpseModel::Bones(..))
-            )
-        })
-        .filter_map(|(e, _)| e.display_id.map(|d| (e.kind, d)))
-        .collect();
-    // Bone piles want the (race, sex) cache; a flesh corpse's display id is a
-    // `CreatureDisplayInfo` id, resolved below like a unit's.
-    let bones_wanted: Vec<(u8, u8)> = entities
-        .iter()
-        .filter_map(|(e, store)| match corpse::corpse_model(e, store) {
-            Some(corpse::CorpseModel::Bones(race, sex)) => Some((race, sex)),
-            _ => None,
-        })
-        .collect();
+        // collected into `bones_wanted`.
+        if let Some(corpse::CorpseModel::Bones(race, sex)) = corpse::corpse_model(e, store) {
+            bones_wanted.push((race, sex));
+        } else if let Some(d) = e.display_id {
+            actives.push((e.kind, d));
+        }
+    }
     // The glue stage's character, which nothing streamed in.
     if let (Some(preview), Some(cc)) = (glue_preview.as_deref(), char_create.as_deref()) {
         if let Some(look) = preview.look {
@@ -1134,7 +1169,7 @@ fn update_display_models(
         actives.push((EntityKind::Unit, display));
     }
 
-    for (kind, disp) in actives {
+    for &(kind, disp) in actives.iter() {
         match kind {
             // A player's body resolves through the creature chain (`CreatureDisplayInfo` →
             // `CreatureModelData` → a `Character\…` model), as does a flesh corpse's
@@ -1207,7 +1242,7 @@ fn update_display_models(
     // Each wanted `(race, sex)` skeleton, built as its M2 lands. Its path needs the race's file
     // string from the char-create data; without it there are no skeletons.
     if let Some(cc) = char_create.as_deref() {
-        for key in bones_wanted {
+        for &key in bones_wanted.iter() {
             corpse::ensure_bones_display(&mut bones, &cc.0, key, &asset_server);
             if let Some(dm) = bones.0.get_mut(&key) {
                 if dm.parts.is_none() {
@@ -1289,6 +1324,14 @@ fn update_display_models(
             }
         }
     }
+
+    *initialized = true;
+    *has_pending = creatures.as_deref().is_some_and(|c| unbuilt(&c.models))
+        || gameobjects.as_deref().is_some_and(|g| unbuilt(&g.models))
+        || unbuilt(&bones.0)
+        || held.as_deref().is_some_and(|h| unbuilt(&h.models))
+        || spell_fx.as_deref().is_some_and(|f| unbuilt(&f.models))
+        || glows.as_deref().is_some_and(|g| unbuilt(&g.models));
 }
 
 /// Write a unit part's animated colour alpha into its `MeshTag` alpha field, the dimming factor of
