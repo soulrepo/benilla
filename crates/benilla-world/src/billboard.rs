@@ -536,7 +536,31 @@ pub(crate) fn face_billboards(
                     }
                     if owner_changed || vis_changed || !initialized {
                         let pivot = card.local_pivot;
-                        card.re_place(gt.compute_transform(), pivot);
+                        if card.kind == BillboardKind::Spherical && card.seq_translation.is_none()
+                        {
+                            let aff = gt.affine();
+                            let new_pivot = aff.transform_point3(pivot);
+                            let new_scale = Vec3::new(
+                                aff.matrix3.x_axis.length(),
+                                aff.matrix3.y_axis.length(),
+                                aff.matrix3.z_axis.length(),
+                            );
+                            if card.world_pivot != new_pivot || card.scale != new_scale {
+                                card.world_pivot = new_pivot;
+                                card.scale = new_scale;
+                            }
+                        } else {
+                            let tf_owner = gt.compute_transform();
+                            let new_pivot = tf_owner.transform_point(pivot);
+                            if card.world_pivot != new_pivot
+                                || card.scale != tf_owner.scale
+                                || card.placement_rot != tf_owner.rotation
+                            {
+                                card.world_pivot = new_pivot;
+                                card.scale = tf_owner.scale;
+                                card.placement_rot = tf_owner.rotation;
+                            }
+                        }
                     }
                     if initialized && !card_in_frustum(&card, aabb, layers) {
                         continue;
