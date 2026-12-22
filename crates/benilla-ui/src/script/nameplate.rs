@@ -1260,7 +1260,9 @@ impl Plate {
         };
         let world_id = model.frame_id(world);
 
-        // Re-seated whenever it moves, as the reference does (`0x509ec0`).
+        // Re-seated whenever it moves, as the reference does (`0x509ec0`). When the layout graph
+        // is already converged, resolve the plate and its small anchored subtree directly in place
+        // without invalidating the whole layout pass (`WOW_LAYOUT_VERIFY` cross-checks bit-exact).
         if shown.seat != Some(state.top_centre) {
             let input = model.layout_inputs.entry(frame).or_default();
             input.anchors = Anchors::from([Anchor::new(
@@ -1270,8 +1272,10 @@ impl Plate {
                 state.top_centre.0,
                 state.top_centre.1,
             )]);
-            // `SetPoint` with the invalidate flag (`0x50a044`).
-            model.invalidate_frame(frame, true);
+            if !super::layout::try_fast_move_anchored_frame(model, frame) {
+                // `SetPoint` with the invalidate flag (`0x50a044`).
+                model.invalidate_frame(frame, true);
+            }
         }
         if shown.alpha != Some(state.alpha) {
             model.arena.set_alpha(frame, state.alpha);

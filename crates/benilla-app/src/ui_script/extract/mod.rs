@@ -914,25 +914,38 @@ pub(super) fn paint_script(
                         prev.splice_ranges.clear();
                         let mut scratch_links = Vec::new();
                         let mut scratch_slot = None;
+                        let mut n_spliced = 0usize;
+                        let mut n_dropped = 0usize;
                         for &j in dirty {
                             let at = prev.splice_scratch.len();
-                            convert_entry(
-                                &entries[j],
-                                s,
-                                w,
-                                h,
-                                dpi,
-                                &mut assets,
-                                &mut images,
-                                &mut font_atlas,
-                                &mut booths,
-                                text_ui.as_ref(),
-                                capture.is_some(),
-                                &mut prev.splice_scratch,
-                                &mut scratch_links,
-                                &mut scratch_slot,
-                                movies,
-                            );
+                            if matches!(
+                                entries[j].content,
+                                benilla_ui::script::QuadContent::Frame
+                            ) {
+                                let (a, b) = span_bounds(&prev.spans, j);
+                                if b > a {
+                                    n_dropped += 1;
+                                }
+                            } else {
+                                n_spliced += 1;
+                                convert_entry(
+                                    &entries[j],
+                                    s,
+                                    w,
+                                    h,
+                                    dpi,
+                                    &mut assets,
+                                    &mut images,
+                                    &mut font_atlas,
+                                    &mut booths,
+                                    text_ui.as_ref(),
+                                    capture.is_some(),
+                                    &mut prev.splice_scratch,
+                                    &mut scratch_links,
+                                    &mut scratch_slot,
+                                    movies,
+                                );
+                            }
                             prev.splice_ranges.push(at..prev.splice_scratch.len());
                         }
                         if scratch_links.is_empty() && scratch_slot.is_none() {
@@ -998,8 +1011,8 @@ pub(super) fn paint_script(
                             return CacheStep::Spliced {
                                 n_extracted: entries.len(),
                                 dirtied: dirtied && !patched_in_place,
-                                n_spliced: dirty.len(),
-                                n_dropped: 0,
+                                n_spliced,
+                                n_dropped,
                             };
                         }
                     }
@@ -3004,8 +3017,8 @@ mod extract_gate_tests {
         let cost = app.world().resource::<crate::ui_script::UiFrameCost>();
         assert_eq!(
             (cost.spliced, cost.dropped),
-            (1, 0),
-            "the clear rides the incremental tombstone splice (1 -> 0 quads via stitch branch)"
+            (0, 1),
+            "the clear rides the incremental tombstone splice (1 -> 0 quads dropped without conversion)"
         );
         let quads = app.world().resource::<UiQuads>();
         assert!(quads.dirty, "a vanished quad is a real change");

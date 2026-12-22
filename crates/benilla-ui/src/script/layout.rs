@@ -916,6 +916,363 @@ fn queue_size_changes(
     }
 }
 
+/// Whether a visible mouse-enabled frame `h` moving from `old` to `new` (both in layout units)
+/// can change the cached hover pick at `hover_cache`'s cursor position.
+///
+/// Converts `old`/`new` to root units via `space.rect_to_root` (matching `pointer::frame_contains`)
+/// and compares against `hover_cache`'s own `(cx_bits, cy_bits)` rather than `cursor_pos`. Returns
+/// `true` unconditionally for ScrollFrames, the currently hovered frame, absent `hover_cache`, or
+/// any frame with non-zero hit-rect insets.
+fn rect_move_affects_hover(
+    arena: &crate::widget::WidgetArena,
+    space: &layout::LayoutSpace,
+    hover_cache: Option<((u32, u32), u64, u64, u64, bool, Option<FrameHandle>)>,
+    mouseover: Option<FrameHandle>,
+    h: FrameHandle,
+    is_scroll: bool,
+    old: Option<Rect>,
+    new: Option<Rect>,
+) -> bool {
+    if is_scroll || mouseover == Some(h) {
+        return true;
+    }
+    let Some(((cx_bits, cy_bits), _, _, _, _, _)) = hover_cache else {
+        return true;
+    };
+    let insets = arena.hit_rect_insets(h);
+    let u = space.units();
+    if insets.iter().any(|i| i.script(u) != 0.0) {
+        return true;
+    }
+    let cx = f32::from_bits(cx_bits);
+    let cy = f32::from_bits(cy_bits);
+    let contains = |raw: Option<Rect>| -> bool {
+        raw.is_some_and(|r| {
+            let rr = space.rect_to_root(r);
+            cx >= rr.left && cx <= rr.right && cy >= rr.bottom && cy <= rr.top
+        })
+    };
+    contains(old) || contains(new)
+}
+
+/// Bit-exact fast path for re-anchoring a single frame (typically a world nameplate updated every
+/// frame in 40-man raids) when the layout graph is already converged and the anchor target edge
+/// did not change. Solves `root` and its `<= 32`-node dependent subtree in topological order using
+/// the exact [`layout::resolve_rect`] and [`layout::resolve_rect_edges_reads_sized`] kernels,
+/// committing atomically only if every node resolves without size change, clamping, deferral, or
+/// cycles; returns `false` (leaving `model` untouched) to fall back to full `invalidate_frame`.
+pub(super) fn try_fast_move_anchored_frame(model: &mut Model, root: FrameHandle) -> bool {
+    const MAX_SUB: usize = 32;
+
+    let space = model.layout_space();
+    if model.layout_epoch_resolved != Some(model.layout_epoch)
+        || !model.layout_touched.as_ref().is_some_and(Vec::is_empty)
+        || !model.layout_pending.is_empty()
+        || !model.layout_force.is_empty()
+        || !model.content_writes.is_empty()
+        || !model.layout_pass.is_empty()
+        || !model.layout_pull.is_empty()
+        || model.layout_screen != Some(space.root())
+        || model.layout_chain.is_some()
+    {
+        return false;
+    }
+    let Some(&root_id) = model.frame_to_id.get(&root) else {
+        return false;
+    };
+    let Some(&root_node) = model.layout_scope.node_of.get(root_id as usize) else {
+        return false;
+    };
+    if root_node == u32::MAX || root_node & REGION_TAG != 0 {
+        return false;
+    }
+    let Some(root_frame) = model.arena.frame(root) else {
+        return false;
+    };
+    if matches!(root_frame.kind_state, crate::widget::KindState::Scroll(_)) {
+        return false;
+    }
+    if node_deferred(&model.arena, &model.id_to_frame, &model.id_to_region, root_id)
+        || hold_get(&model.layout_hold, root_id) != 0
+    {
+        return false;
+    }
+    let Some(root_input) = model.layout_inputs.get(&root) else {
+        return false;
+    };
+    if root_input.clamp || root_input.anchors.len() != 1 {
+        return false;
+    }
+    let Some(target_id) = root_input.anchors.iter().next().map(|a| a.relative_to) else {
+        return false;
+    };
+    if model
+        .layout_scope
+        .out
+        .get(root_id as usize)
+        .map(Vec::as_slice)
+        != Some(&[target_id][..])
+    {
+        return false;
+    }
+    if !model.frame_rects.contains_key(&root) {
+        return false;
+    }
+
+    // Collect the dependent subtree via stack BFS (`<= MAX_SUB` nodes).
+    let mut sub_ids = [0u32; MAX_SUB];
+    sub_ids[0] = root_id;
+    let mut sub_len = 1usize;
+    let mut bfs = 0usize;
+    while bfs < sub_len {
+        let cur = sub_ids[bfs];
+        bfs += 1;
+        for dep in model.layout_scope.readers_of(cur) {
+            if dep == root_id {
+                return false;
+            }
+            if sub_ids[..sub_len].contains(&dep) {
+                continue;
+            }
+            if sub_len >= MAX_SUB {
+                return false;
+            }
+            let Some(&node) = model.layout_scope.node_of.get(dep as usize) else {
+                return false;
+            };
+            if node == u32::MAX
+                || node_deferred(&model.arena, &model.id_to_frame, &model.id_to_region, dep)
+                || hold_get(&model.layout_hold, dep) != 0
+            {
+                return false;
+            }
+            if node & REGION_TAG == 0 {
+                let (fh, _) = model.layout_scope.plan[node as usize];
+                let Some(f) = model.arena.frame(fh) else {
+                    return false;
+                };
+                if matches!(f.kind_state, crate::widget::KindState::Scroll(_)) {
+                    return false;
+                }
+                let Some(inp) = model.layout_inputs.get(&fh) else {
+                    return false;
+                };
+                if inp.clamp || !model.frame_rects.contains_key(&fh) {
+                    return false;
+                }
+            } else {
+                let row = model.layout_scope.regions[(node & !REGION_TAG) as usize];
+                if !model.region_data.contains_key(&row.rh)
+                    || model.region_kept_rects.contains_key(&row.rh)
+                {
+                    return false;
+                }
+            }
+            sub_ids[sub_len] = dep;
+            sub_len += 1;
+        }
+    }
+
+    // Topological sort (Kahn's algorithm) on the induced subgraph.
+    let mut indeg = [0u8; MAX_SUB];
+    for i in 1..sub_len {
+        let id = sub_ids[i] as usize;
+        if let Some(outs) = model.layout_scope.out.get(id) {
+            let mut count = 0u8;
+            for (k, &t) in outs.iter().enumerate() {
+                // Deduplicate multi-anchors pointing to the same target inside `sub_ids`.
+                if !outs[..k].contains(&t) && sub_ids[..sub_len].contains(&t) {
+                    count += 1;
+                }
+            }
+            indeg[i] = count;
+        }
+    }
+    let mut order = [0usize; MAX_SUB];
+    let mut order_len = 0usize;
+    let mut q_head = 0usize;
+    for (i, &deg) in indeg[..sub_len].iter().enumerate() {
+        if deg == 0 {
+            order[order_len] = i;
+            order_len += 1;
+        }
+    }
+    while q_head < order_len {
+        let u_idx = order[q_head];
+        q_head += 1;
+        let u_id = sub_ids[u_idx];
+        for dep in model.layout_scope.readers_of(u_id) {
+            if let Some(v_idx) = sub_ids[..sub_len].iter().position(|&x| x == dep) {
+                if indeg[v_idx] > 0 {
+                    indeg[v_idx] -= 1;
+                    if indeg[v_idx] == 0 {
+                        order[order_len] = v_idx;
+                        order_len += 1;
+                    }
+                }
+            }
+        }
+    }
+    if order_len != sub_len {
+        return false;
+    }
+
+    // Pure transactional solve in topological order before mutating `model`.
+    let units = space.units();
+    let resolve_eps = layout::RESOLVE_EPS;
+    let size_eps = layout::SIZE_EPS;
+    let mut new_rects = [Rect::new(0.0, 0.0, 0.0, 0.0); MAX_SUB];
+    let mut computed = [false; MAX_SUB];
+    let mut scratch = LayoutInput::default();
+    let screen_root = space.root();
+
+    let lookup_rect = |id: u32,
+                       is_frame: bool,
+                       sub_ids: &[u32],
+                       new_rects: &[Rect],
+                       computed: &[bool]|
+     -> Option<Rect> {
+        if id == SCREEN {
+            return is_frame.then_some(screen_root);
+        }
+        if let Some(pos) = sub_ids.iter().position(|&x| x == id) {
+            return computed[pos].then_some(new_rects[pos]);
+        }
+        if let Some(fh) = model.id_to_frame.get(&id) {
+            return model.frame_rects.get(fh).copied();
+        }
+        model
+            .id_to_region
+            .get(&id)
+            .and_then(|rh| model.region_rects.get(rh).copied())
+    };
+
+    for &sub_idx in &order[..order_len] {
+        let id = sub_ids[sub_idx];
+        let node = model.layout_scope.node_of[id as usize];
+        if node & REGION_TAG == 0 {
+            let (fh, _) = model.layout_scope.plan[node as usize];
+            let Some(inp) = model.layout_inputs.get(&fh) else {
+                return false;
+            };
+            let Some(old) = model.frame_rects.get(&fh).copied() else {
+                return false;
+            };
+            let stored = inp.stored(&space);
+            let layout::ResolveOutcome::Resolved(raw) = layout::resolve_rect(&stored, |tid| {
+                lookup_rect(tid, true, &sub_ids[..sub_len], &new_rects, &computed)
+            }) else {
+                return false;
+            };
+            let rect = if layout::keeps_rect(old, raw, resolve_eps) {
+                old
+            } else {
+                raw
+            };
+            if f64::from((rect.width() - old.width()).abs()) >= size_eps
+                || f64::from((rect.height() - old.height()).abs()) >= size_eps
+            {
+                return false;
+            }
+            new_rects[sub_idx] = rect;
+            computed[sub_idx] = true;
+        } else {
+            let row = model.layout_scope.regions[(node & !REGION_TAG) as usize];
+            let Some(data) = model.region_data.get(&row.rh) else {
+                return false;
+            };
+            let scale = model
+                .arena
+                .frame(row.owner)
+                .map(|f| f.effective_scale)
+                .unwrap_or(1.0);
+            let zero = layout::Len::Script(0.0);
+            let (aw, ah) = data.size.unwrap_or((zero, zero));
+            let size = if row.is_fontstring {
+                let measured = effective_measure(data);
+                (
+                    fontstring_slot(units, aw, measured.map(|m| m.w)),
+                    fontstring_slot(units, ah, measured.map(|m| m.h)),
+                )
+            } else {
+                let (sw, sh) = (aw.layout(units), ah.layout(units));
+                let content = (sw == 0.0 || sh == 0.0)
+                    .then(|| content_span(data, model.texture_size_probe.as_ref()))
+                    .flatten();
+                (
+                    texture_slot(units, sw, content.map(|c| c.0)),
+                    texture_slot(units, sh, content.map(|c| c.1)),
+                )
+            };
+            scratch.anchors = data.anchors.stored(units);
+            scratch.scale = scale;
+            let (edges, _) = layout::resolve_rect_edges_reads_sized(&scratch, size, |tid| {
+                lookup_rect(tid, false, &sub_ids[..sub_len], &new_rects, &computed)
+            });
+            let (Some(bottom), Some(left), Some(top), Some(right)) =
+                (edges[0], edges[1], edges[2], edges[3])
+            else {
+                return false;
+            };
+            let raw = Rect::new(bottom, left, top, right);
+            let old = model.region_rects.get(&row.rh).copied();
+            let rect = old
+                .filter(|&c| layout::keeps_rect(c, raw, resolve_eps))
+                .unwrap_or(raw);
+            new_rects[sub_idx] = rect;
+            computed[sub_idx] = true;
+        }
+    }
+
+    // Atomic commit: update graph hash, rects, dirty lists, strata mask, and localized hover gen.
+    let root_hash = frame_node_hash(model.layout_inputs.get(&root).expect("checked above"));
+    model.layout_scope.last[root_id as usize] = root_hash;
+    model.layout_fingerprint = None;
+    let mut moved_strata = 0u16;
+    for &sub_idx in &order[..order_len] {
+        let id = sub_ids[sub_idx];
+        let node = model.layout_scope.node_of[id as usize];
+        let rect = new_rects[sub_idx];
+        if node & REGION_TAG == 0 {
+            let (fh, _) = model.layout_scope.plan[node as usize];
+            let old = model.frame_rects.get(&fh).copied();
+            if !opt_rect_bits_eq(old, Some(rect)) {
+                model.frame_rects.insert(fh, rect);
+                model.paint_dirty_frames.push(fh);
+                if let Some(f) = model.arena.frame(fh) {
+                    moved_strata |= 1 << f.strata.index();
+                    if f.effective_visible
+                        && f.mouse_enabled
+                        && rect_move_affects_hover(
+                            &model.arena,
+                            &space,
+                            model.hover_cache,
+                            model.mouseover,
+                            fh,
+                            false,
+                            old,
+                            Some(rect),
+                        )
+                    {
+                        model.mouse_rect_gen = model.mouse_rect_gen.wrapping_add(1);
+                    }
+                }
+            }
+        } else {
+            let row = model.layout_scope.regions[(node & !REGION_TAG) as usize];
+            let old = model.region_rects.get(&row.rh).copied();
+            if !opt_rect_bits_eq(old, Some(rect)) {
+                model.region_rects.insert(row.rh, rect);
+                model.paint_dirty_regions.push(row.rh);
+            }
+        }
+    }
+    if moved_strata != 0 {
+        model.arena.mark_levels_dirty(moved_strata);
+    }
+    true
+}
+
 impl UiScript {
     /// [`UiScript::resolve`]'s body on a bare `Model`, so a Lua binding can force a fresh resolve,
     /// as a scroll frame's range recompute must reflect a same-tick `SetHeight`.
@@ -957,6 +1314,11 @@ impl UiScript {
         let cached = std::mem::take(&mut model.layout_scope);
         let before = (model.frame_rects.clone(), model.region_rects.clone());
         let kept_before = model.region_kept_rects.clone();
+        let paint_before = (
+            model.paint_full_dirty,
+            model.paint_dirty_frames.len(),
+            model.paint_dirty_regions.len(),
+        );
         let meters = (
             model.layout_solves,
             model.layout_rounds,
@@ -979,6 +1341,9 @@ impl UiScript {
         let deferral_after = (deferral_state(model), model.layout_hold.clone());
         model.pending_size_changed.truncate(queued);
         model.warnings.truncate(warned);
+        model.paint_full_dirty = paint_before.0;
+        model.paint_dirty_frames.truncate(paint_before.1);
+        model.paint_dirty_regions.truncate(paint_before.2);
         (
             model.layout_solves,
             model.layout_rounds,
@@ -1105,6 +1470,8 @@ impl UiScript {
             layout_verify_recheck,
             layout_solves,
             mouse_rect_gen,
+            hover_cache,
+            mouseover,
             layout_last_scope,
             layout_rounds,
             pending_size_changed,
@@ -1547,9 +1914,22 @@ impl UiScript {
                                     *paint_full_dirty = true;
                                 }
                                 // Only visible mouse-enabled frames or ScrollFrame clip ancestors
-                                // can affect mouse hit-testing; skip bumping `mouse_rect_gen` for
-                                // cast bars, hidden frames, status bars, and non-mouse buffs.
-                                if f.effective_visible && (f.mouse_enabled || is_scroll) {
+                                // whose old or new rect touches the cached cursor can affect mouse
+                                // hit-testing; skip bumping `mouse_rect_gen` for distant moving
+                                // nameplates, cast bars, hidden frames, status bars, and buffs.
+                                if f.effective_visible
+                                    && (f.mouse_enabled || is_scroll)
+                                    && rect_move_affects_hover(
+                                        arena,
+                                        &space,
+                                        *hover_cache,
+                                        *mouseover,
+                                        h,
+                                        is_scroll,
+                                        old,
+                                        Some(r),
+                                    )
+                                {
                                     *mouse_rect_gen = mouse_rect_gen.wrapping_add(1);
                                 }
                             }
@@ -1569,7 +1949,19 @@ impl UiScript {
                                 if is_scroll {
                                     *paint_full_dirty = true;
                                 }
-                                if f.effective_visible && (f.mouse_enabled || is_scroll) {
+                                if f.effective_visible
+                                    && (f.mouse_enabled || is_scroll)
+                                    && rect_move_affects_hover(
+                                        arena,
+                                        &space,
+                                        *hover_cache,
+                                        *mouseover,
+                                        h,
+                                        is_scroll,
+                                        Some(old),
+                                        None,
+                                    )
+                                {
                                     *mouse_rect_gen = mouse_rect_gen.wrapping_add(1);
                                 }
                             }

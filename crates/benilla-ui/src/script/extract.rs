@@ -80,10 +80,12 @@ pub(crate) struct PaintCache {
     message_ranges: FastHashMap<FrameHandle, CachedMessageRange>,
     pub(crate) dirty_indices: Vec<usize>,
     dirty_frames_scratch: Vec<FrameHandle>,
+    rect_dirty_frames_scratch: Vec<FrameHandle>,
     dirty_regions_scratch: Vec<RegionHandle>,
     dirty_targets_scratch: FastHashSet<ZTarget>,
     dirty_msg_frames_scratch: Vec<FrameHandle>,
     msg_lines_scratch: Vec<ExtractedQuad>,
+    dirty_batches_scratch: Vec<((u64, u64), usize)>,
 }
 
 enum SingleTarget {
@@ -111,6 +113,9 @@ fn eval_paint_target(
     match target {
         ZTarget::Frame(fh) => {
             let frame = model.arena.frame(fh);
+            if !frame.is_some_and(|f| f.effective_visible) {
+                return SingleTarget::Omitted;
+            }
             let has_message_lines = match frame.map(|f| &f.kind_state) {
                 Some(crate::widget::KindState::ScrollingMessage(smf)) => !smf.lines.is_empty(),
                 Some(crate::widget::KindState::Message(mf)) => !mf.lines.is_empty(),
@@ -188,6 +193,9 @@ fn eval_paint_target(
             }
             let owner = region.map(|r| r.owner);
             let owner_frame = owner.and_then(|o| model.arena.frame(o));
+            if !owner_frame.is_some_and(|f| f.effective_visible) {
+                return SingleTarget::Omitted;
+            }
             if let (Some(r), Some(f)) = (region, owner_frame) {
                 if f.disabled_layers & (1 << r.draw_layer.index()) != 0 {
                     return SingleTarget::Omitted;
@@ -793,7 +801,9 @@ impl UiScript {
     }
 
     /// Refresh [`Model::paint_cache`] incrementally when possible; returns `true` if updated in
-    /// place (`paint_cache.dirty_indices` lists every modified slot) or `false` if rebuilt in full.
+    /// place without shifting entry indices (`paint_cache.dirty_indices` lists every modified
+    /// slot), or `false` if rebuilt in full or if a message-frame splice shifted entry indices
+    /// (signaling downstream consumers to re-align from the updated `paint_cache.entries`).
     fn update_paint_cache(&self) -> bool {
         let mut model = self.model_mut();
         model.texels.flush();
@@ -801,10 +811,15 @@ impl UiScript {
         let mut cache = std::mem::take(&mut model.paint_cache);
         cache.dirty_indices.clear();
         cache.dirty_frames_scratch.clear();
+        cache.rect_dirty_frames_scratch.clear();
         cache.dirty_regions_scratch.clear();
+        cache.dirty_batches_scratch.clear();
+        // Arena dirty frames (visibility, alpha, scale, disabled layers) cascade to all regions.
         let arena_full = model.arena.take_paint_dirty(&mut cache.dirty_frames_scratch);
+        // Layout/messageframe dirty frames only affect the frame itself (or StatusBar::bar /
+        // Slider::thumb / MessageFrame lines) — never cascade to unrelated sibling regions.
         cache
-            .dirty_frames_scratch
+            .rect_dirty_frames_scratch
             .append(&mut model.paint_dirty_frames);
         let region_full = model
             .region_data
@@ -815,14 +830,14 @@ impl UiScript {
         let model_full = std::mem::take(&mut model.paint_full_dirty);
         if cache.last_mouseover != model.mouseover {
             // Only `Button` highlight regions read `model.mouseover`; dirty just the old and new
-            // hovered buttons instead of invalidating the entire ~4,000-entry `PaintCache`.
+            // buttons' highlight regions instead of every region on the button.
             for fh in [cache.last_mouseover, model.mouseover].into_iter().flatten() {
-                if model
-                    .arena
-                    .frame(fh)
-                    .is_some_and(|f| matches!(f.kind_state, crate::widget::KindState::Button(_)))
+                if let Some(crate::widget::KindState::Button(bs)) =
+                    model.arena.frame(fh).map(|f| &f.kind_state)
                 {
-                    cache.dirty_frames_scratch.push(fh);
+                    if let Some(hl) = bs.highlight {
+                        cache.dirty_regions_scratch.push(hl);
+                    }
                 }
             }
             cache.last_mouseover = model.mouseover;
@@ -833,6 +848,12 @@ impl UiScript {
                 .dirty_frames_scratch
                 .sort_unstable_by_key(|h| h.fingerprint_bits());
             cache.dirty_frames_scratch.dedup();
+        }
+        if cache.rect_dirty_frames_scratch.len() > 1 {
+            cache
+                .rect_dirty_frames_scratch
+                .sort_unstable_by_key(|h| h.fingerprint_bits());
+            cache.rect_dirty_frames_scratch.dedup();
         }
         if cache.dirty_regions_scratch.len() > 1 {
             cache
@@ -847,10 +868,16 @@ impl UiScript {
             && !region_full
             && !model_full
             && !key.has_movies
-            && cache.dirty_frames_scratch.len() + cache.dirty_regions_scratch.len() <= 1024;
+            && cache.dirty_frames_scratch.len()
+                + cache.rect_dirty_frames_scratch.len()
+                + cache.dirty_regions_scratch.len()
+                <= 1024;
 
         if can_incremental {
-            if cache.dirty_frames_scratch.is_empty() && cache.dirty_regions_scratch.is_empty() {
+            if cache.dirty_frames_scratch.is_empty()
+                && cache.rect_dirty_frames_scratch.is_empty()
+                && cache.dirty_regions_scratch.is_empty()
+            {
                 model.paint_cache = cache;
                 drop(model);
                 if extract_verify_enabled() {
@@ -861,6 +888,7 @@ impl UiScript {
             cache.dirty_targets_scratch.clear();
             cache.dirty_msg_frames_scratch.clear();
             let mut need_full = false;
+            // Cascading arena-dirty frames (visibility, alpha, scale, disabled layers).
             for &fh in &cache.dirty_frames_scratch {
                 if let Some(f) = model.arena.frame(fh) {
                     if !f.effective_visible
@@ -885,7 +913,6 @@ impl UiScript {
                                     cache.dirty_targets_scratch.insert(ZTarget::Region(rh));
                                 }
                             } else {
-                                // Only force full rebuild if this message frame actually has lines now.
                                 let has_lines = match &f.kind_state {
                                     crate::widget::KindState::Message(mf) => !mf.lines.is_empty(),
                                     crate::widget::KindState::ScrollingMessage(smf) => {
@@ -916,6 +943,65 @@ impl UiScript {
                     break;
                 }
             }
+            // Non-cascading rect/messageframe-dirty frames.
+            if !need_full {
+                for &fh in &cache.rect_dirty_frames_scratch {
+                    if let Some(f) = model.arena.frame(fh) {
+                        match &f.kind_state {
+                            crate::widget::KindState::Scroll(_) => {
+                                need_full = true;
+                                break;
+                            }
+                            crate::widget::KindState::Message(_)
+                            | crate::widget::KindState::ScrollingMessage(_) => {
+                                if cache.message_ranges.contains_key(&fh) {
+                                    cache.dirty_msg_frames_scratch.push(fh);
+                                } else {
+                                    let has_lines = match &f.kind_state {
+                                        crate::widget::KindState::Message(mf) => {
+                                            !mf.lines.is_empty()
+                                        }
+                                        crate::widget::KindState::ScrollingMessage(smf) => {
+                                            !smf.lines.is_empty()
+                                        }
+                                        _ => false,
+                                    };
+                                    if has_lines && f.effective_visible {
+                                        need_full = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            crate::widget::KindState::StatusBar(sb) => {
+                                if let Some(bar) = sb.bar {
+                                    cache.dirty_targets_scratch.insert(ZTarget::Region(bar));
+                                }
+                            }
+                            crate::widget::KindState::Slider(sl) => {
+                                if let Some(thumb) = sl.thumb {
+                                    cache.dirty_targets_scratch.insert(ZTarget::Region(thumb));
+                                }
+                            }
+                            _ => {
+                                if cache.target_meta.contains_key(&ZTarget::Frame(fh))
+                                    || matches!(
+                                        f.kind_state,
+                                        crate::widget::KindState::Minimap(_)
+                                            | crate::widget::KindState::Model(_)
+                                    )
+                                {
+                                    cache.dirty_targets_scratch.insert(ZTarget::Frame(fh));
+                                }
+                            }
+                        }
+                    } else if cache.target_meta.contains_key(&ZTarget::Frame(fh))
+                        || cache.message_ranges.contains_key(&fh)
+                    {
+                        need_full = true;
+                        break;
+                    }
+                }
+            }
             if !need_full {
                 for &rh in &cache.dirty_regions_scratch {
                     cache.dirty_targets_scratch.insert(ZTarget::Region(rh));
@@ -931,11 +1017,19 @@ impl UiScript {
                     }
                 }
             }
+            if cache.dirty_msg_frames_scratch.len() > 1 {
+                cache
+                    .dirty_msg_frames_scratch
+                    .sort_unstable_by_key(|h| h.fingerprint_bits());
+                cache.dirty_msg_frames_scratch.dedup();
+            }
+            let mut layout_shifted = false;
             if !need_full && cache.dirty_targets_scratch.len() <= 1024 {
-                // Incremental `MessageFrame` / `ScrollingMessageFrame` fade updates: while the
-                // emitted line count stays equal to the cached range, diff and update in place.
+                // Incremental `MessageFrame` / `ScrollingMessageFrame` updates: shrink/same-length
+                // updates reuse slots in place (padding shrunk slots with tombstones); growth
+                // splices `cache.entries` and shifts `target_meta` + sibling `message_ranges`.
                 for &fh in &cache.dirty_msg_frames_scratch {
-                    let Some(mr) = cache.message_ranges.get(&fh) else {
+                    let Some(mr) = cache.message_ranges.get(&fh).cloned() else {
                         need_full = true;
                         break;
                     };
@@ -963,16 +1057,56 @@ impl UiScript {
                             let _ = sink.finish();
                         }
                     }
-                    if cache.msg_lines_scratch.len() != mr.range.len() {
-                        need_full = true;
-                        break;
-                    }
-                    for (offset, line) in cache.msg_lines_scratch.drain(..).enumerate() {
-                        let idx = mr.range.start + offset;
-                        if cache.entries[idx] != line {
-                            cache.entries[idx] = line;
-                            cache.dirty_indices.push(idx);
+                    let old_len = mr.range.len();
+                    let new_len = cache.msg_lines_scratch.len();
+                    if new_len <= old_len {
+                        for (offset, line) in cache.msg_lines_scratch.drain(..).enumerate() {
+                            let idx = mr.range.start + offset;
+                            if cache.entries[idx] != line {
+                                cache.entries[idx] = line;
+                                cache.dirty_indices.push(idx);
+                            }
                         }
+                        for idx in (mr.range.start + new_len)..mr.range.end {
+                            if !matches!(cache.entries[idx].content, QuadContent::Frame) {
+                                cache.entries[idx] = ExtractedQuad {
+                                    target: ZTarget::Frame(fh),
+                                    z: mr.zkey.raw(),
+                                    rect: None,
+                                    alpha: 0.0,
+                                    scale: 1.0,
+                                    content: QuadContent::Frame,
+                                    clip: None,
+                                };
+                                cache.dirty_indices.push(idx);
+                            }
+                        }
+                    } else {
+                        let delta = new_len - old_len;
+                        let insert_at = mr.range.end;
+                        let mr_zkey = mr.zkey;
+                        cache
+                            .entries
+                            .splice(mr.range.clone(), cache.msg_lines_scratch.drain(..));
+                        if let Some(cur) = cache.message_ranges.get_mut(&fh) {
+                            cur.range.end = cur.range.start + new_len;
+                        }
+                        for meta in cache.target_meta.values_mut() {
+                            if meta.idx >= insert_at {
+                                meta.idx += delta;
+                            }
+                        }
+                        for (&other_fh, other_mr) in &mut cache.message_ranges {
+                            if other_fh != fh
+                                && (other_mr.range.start > insert_at
+                                    || (other_mr.range.start == insert_at
+                                        && other_mr.zkey > mr_zkey))
+                            {
+                                other_mr.range.start += delta;
+                                other_mr.range.end += delta;
+                            }
+                        }
+                        layout_shifted = true;
                     }
                 }
             }
@@ -982,6 +1116,8 @@ impl UiScript {
                 let has_movies = key.has_movies;
                 for &target in &cache.dirty_targets_scratch {
                     if let Some(&meta) = cache.target_meta.get(&target) {
+                        let was_tombstone =
+                            matches!(cache.entries[meta.idx].content, QuadContent::Frame);
                         match eval_paint_target(
                             &model,
                             target,
@@ -994,7 +1130,7 @@ impl UiScript {
                             SingleTarget::One {
                                 mut quad,
                                 batch_rank,
-                            } if batch_rank == meta.batch_rank => {
+                            } if batch_rank == meta.batch_rank && !was_tombstone => {
                                 // Preserve post-`sort_batches` z key.
                                 quad.z = cache.entries[meta.idx].z;
                                 if cache.entries[meta.idx] != quad {
@@ -1006,41 +1142,41 @@ impl UiScript {
                                 mut quad,
                                 batch_rank,
                             } => {
-                                // If neither adjacent entry shares the same frame/layer batch
-                                // prefix (strata, level, layer), changing `batch_rank` (e.g. a
-                                // standalone buff/debuff icon swapping textures) cannot reorder
-                                // any batch — update `batch_rank` and the entry in place.
-                                let prefix = cache.entries[meta.idx].z >> 64;
-                                let prev_same = meta
-                                    .idx
-                                    .checked_sub(1)
-                                    .is_some_and(|i| (cache.entries[i].z >> 64) == prefix);
-                                let next_same = cache
-                                    .entries
-                                    .get(meta.idx + 1)
-                                    .is_some_and(|e| (e.z >> 64) == prefix);
-                                if !prev_same && !next_same {
-                                    if let Some(m) = cache.target_meta.get_mut(&target) {
-                                        m.batch_rank = batch_rank;
+                                // Update `batch_rank` and entry; if this entry sits in a
+                                // multi-entry `quad_batch`, schedule a local batch re-sort so
+                                // texture order and post-sort `z` keys match a full extract.
+                                if let Some(m) = cache.target_meta.get_mut(&target) {
+                                    m.batch_rank = batch_rank;
+                                }
+                                let batch = order::quad_batch(meta.zkey.raw());
+                                quad.z = cache.entries[meta.idx].z;
+                                if cache.entries[meta.idx] != quad {
+                                    cache.entries[meta.idx] = quad;
+                                    cache.dirty_indices.push(meta.idx);
+                                }
+                                if let Some(b) = batch {
+                                    let prev_same = meta
+                                        .idx
+                                        .checked_sub(1)
+                                        .is_some_and(|i| order::quad_batch(cache.entries[i].z) == Some(b));
+                                    let next_same = cache
+                                        .entries
+                                        .get(meta.idx + 1)
+                                        .is_some_and(|e| order::quad_batch(e.z) == Some(b));
+                                    if prev_same || next_same {
+                                        cache.dirty_batches_scratch.push((b, meta.idx));
                                     }
-                                    quad.z = cache.entries[meta.idx].z;
-                                    if cache.entries[meta.idx] != quad {
-                                        cache.entries[meta.idx] = quad;
-                                        cache.dirty_indices.push(meta.idx);
-                                    }
-                                } else {
-                                    need_full = true;
-                                    break;
                                 }
                             }
                             SingleTarget::Omitted => {
                                 // Keep a zero-quad `QuadContent::Frame` tombstone in place so
-                                // toggling highlight / flash / empty text back on stays O(1)
-                                // instead of forcing a full 4,000-entry extract rebuild.
-                                if !matches!(cache.entries[meta.idx].content, QuadContent::Frame) {
+                                // toggling visibility / highlight / flash / empty text back on
+                                // stays O(1) instead of forcing a full 4,000-entry rebuild.
+                                if !was_tombstone {
+                                    let batch = order::quad_batch(meta.zkey.raw());
                                     cache.entries[meta.idx] = ExtractedQuad {
                                         target,
-                                        z: cache.entries[meta.idx].z,
+                                        z: meta.zkey.raw(),
                                         rect: None,
                                         alpha: 0.0,
                                         scale: 1.0,
@@ -1048,6 +1184,18 @@ impl UiScript {
                                         clip: None,
                                     };
                                     cache.dirty_indices.push(meta.idx);
+                                    if let Some(b) = batch {
+                                        let prev_same = meta.idx.checked_sub(1).is_some_and(|i| {
+                                            order::quad_batch(cache.entries[i].z) == Some(b)
+                                        });
+                                        let next_same = cache
+                                            .entries
+                                            .get(meta.idx + 1)
+                                            .is_some_and(|e| order::quad_batch(e.z) == Some(b));
+                                        if prev_same || next_same {
+                                            cache.dirty_batches_scratch.push((b, meta.idx));
+                                        }
+                                    }
                                 }
                             }
                             _ => {
@@ -1087,6 +1235,9 @@ impl UiScript {
                     }
                 }
                 if !need_full {
+                    if !cache.dirty_batches_scratch.is_empty() {
+                        resort_dirty_quad_batches(&mut cache);
+                    }
                     cache.dirty_indices.sort_unstable();
                     cache.dirty_indices.dedup();
                     model.paint_cache = cache;
@@ -1094,7 +1245,7 @@ impl UiScript {
                     if extract_verify_enabled() {
                         self.verify_paint_cache();
                     }
-                    return true;
+                    return !layout_shifted;
                 }
             }
         }
@@ -1247,36 +1398,47 @@ impl UiScript {
                             }
                             _ => QuadContent::Frame,
                         };
+                        let is_msg_frame = matches!(
+                            frame.map(|f| &f.kind_state),
+                            Some(
+                                crate::widget::KindState::ScrollingMessage(_)
+                                    | crate::widget::KindState::Message(_)
+                            )
+                        );
                         if paint_only && matches!(content, QuadContent::Frame) {
-                            if has_message_lines {
-                                if let Some(fr) = model.frame_rect(fh) {
-                                    let alpha =
-                                        frame.map_or(1.0, |f| crate::color::alpha_f32(f.alpha));
-                                    let scale = frame.map(|f| f.effective_scale).unwrap_or(1.0);
-                                    let paint = super::layout::FramePaint { alpha, scale };
-                                    let start = sink.len();
-                                    Self::emit_message_lines(
-                                        &model,
-                                        fh,
-                                        fr,
-                                        zkey.raw(),
-                                        paint,
-                                        clip,
-                                        &mut sink,
-                                    );
-                                    let end = sink.len();
-                                    if end > start {
-                                        if let Some(mr) = message_ranges.as_deref_mut() {
-                                            mr.insert(
-                                                fh,
-                                                CachedMessageRange {
-                                                    range: start..end,
-                                                    zkey,
-                                                    clip,
-                                                },
-                                            );
-                                        }
+                            if is_msg_frame {
+                                let start = sink.len();
+                                if has_message_lines {
+                                    if let Some(fr) = model.frame_rect(fh) {
+                                        let alpha =
+                                            frame.map_or(1.0, |f| crate::color::alpha_f32(f.alpha));
+                                        let scale =
+                                            frame.map(|f| f.effective_scale).unwrap_or(1.0);
+                                        let paint = super::layout::FramePaint { alpha, scale };
+                                        Self::emit_message_lines(
+                                            &model,
+                                            fh,
+                                            fr,
+                                            zkey.raw(),
+                                            paint,
+                                            clip,
+                                            &mut sink,
+                                        );
                                     }
+                                }
+                                let end = sink.len();
+                                // Always record the anchor range (even empty `start..start`) so
+                                // subsequent lines splice in place instead of triggering a full
+                                // 4,000-entry rebuild.
+                                if let Some(mr) = message_ranges.as_deref_mut() {
+                                    mr.insert(
+                                        fh,
+                                        CachedMessageRange {
+                                            range: start..end,
+                                            zkey,
+                                            clip,
+                                        },
+                                    );
                                 }
                             }
                             continue;
@@ -1788,4 +1950,291 @@ fn modified_rect(r: Rect, tex_coords: Option<TexCoords>) -> Rect {
         r.bottom + r.height() * down,
         r.left + r.width() * across,
     )
+}
+
+/// Locally re-sort each dirty multi-entry `quad_batch` in `cache.entries` using the exact same
+/// CRT `qsort` (`layer_batch::sort_batches`) as a full extract: restores pre-sort `zkey` order on
+/// live entries, sorts live entries by `batch_rank`, parks tombstones at the tail of the batch's
+/// contiguous slice with their original `zkey`, and updates `target_meta[*].idx` + `dirty_indices`.
+fn resort_dirty_quad_batches(cache: &mut PaintCache) {
+    cache
+        .dirty_batches_scratch
+        .sort_unstable_by_key(|&(batch, _)| batch);
+    cache
+        .dirty_batches_scratch
+        .dedup_by_key(|&mut (batch, _)| batch);
+
+    let mut live: Vec<(ExtractedQuad, u64)> = Vec::new();
+    let mut dead: Vec<ExtractedQuad> = Vec::new();
+    let mut batch_quads: Vec<layer_batch::BatchQuad> = Vec::new();
+    let mut sort_scratch = layer_batch::Scratch::default();
+
+    for &(batch, seed_idx) in &cache.dirty_batches_scratch {
+        if seed_idx >= cache.entries.len()
+            || order::quad_batch(cache.entries[seed_idx].z) != Some(batch)
+        {
+            continue;
+        }
+        let mut lo = seed_idx;
+        while lo > 0 && order::quad_batch(cache.entries[lo - 1].z) == Some(batch) {
+            lo -= 1;
+        }
+        let mut hi = seed_idx + 1;
+        while hi < cache.entries.len() && order::quad_batch(cache.entries[hi].z) == Some(batch) {
+            hi += 1;
+        }
+        if hi - lo <= 1 {
+            continue;
+        }
+        live.clear();
+        dead.clear();
+        for q in &cache.entries[lo..hi] {
+            let meta = cache.target_meta.get(&q.target).copied();
+            let orig_z = meta.map_or(q.z, |m| m.zkey.raw());
+            let mut restored = q.clone();
+            restored.z = orig_z;
+            if matches!(q.content, QuadContent::Frame) {
+                dead.push(restored);
+            } else {
+                let rank = meta.and_then(|m| m.batch_rank).unwrap_or(0);
+                live.push((restored, rank));
+            }
+        }
+        // Restore original pre-sort traversal order before running CRT `qsort`.
+        live.sort_unstable_by_key(|(q, _)| q.z);
+        let mut live_quads: Vec<ExtractedQuad> = Vec::with_capacity(live.len());
+        batch_quads.clear();
+        for (i, (q, rank)) in live.drain(..).enumerate() {
+            live_quads.push(q);
+            batch_quads.push(layer_batch::BatchQuad {
+                index: i,
+                batch,
+                rank,
+            });
+        }
+        if !live_quads.is_empty() {
+            layer_batch::sort_batches(&mut live_quads, &batch_quads, &mut sort_scratch);
+        }
+        let mut out_idx = lo;
+        for q in live_quads.into_iter().chain(dead.drain(..)) {
+            if let Some(m) = cache.target_meta.get_mut(&q.target) {
+                m.idx = out_idx;
+            }
+            cache.entries[out_idx] = q;
+            cache.dirty_indices.push(out_idx);
+            out_idx += 1;
+        }
+        debug_assert_eq!(out_idx, hi);
+    }
+}
+
+#[cfg(test)]
+mod paint_cache_wave26_tests {
+    use super::*;
+
+    #[test]
+    fn hide_in_multi_entry_quad_batch_matches_full_extract() {
+        let mut ui = UiScript::new().unwrap();
+        ui.run(
+            r#"
+            local f = CreateFrame("Frame", "W26BatchFrame")
+            f:SetWidth(100); f:SetHeight(100); f:SetPoint("CENTER", 0, 0)
+            local t1 = f:CreateTexture("W26T1", "ARTWORK")
+            t1:SetAllPoints(); t1:SetTexture("Interface\\Icons\\INV_Misc_QuestionMark")
+            local t2 = f:CreateTexture("W26T2", "ARTWORK")
+            t2:SetAllPoints(); t2:SetTexture("Interface\\Icons\\Ability_BackStab")
+            local t3 = f:CreateTexture("W26T3", "ARTWORK")
+            t3:SetAllPoints(); t3:SetTexture("Interface\\Icons\\INV_Misc_QuestionMark")
+            "#,
+        )
+        .unwrap();
+        ui.resolve();
+        // Prime PaintCache.
+        ui.with_paint_cache(|_, _| {});
+        let initial_order = ui.model_ref().arena.paint_order_mutations();
+
+        // Hide the entire frame (hide_step must NOT bump paint_order_mutations for non-ScrollFrame).
+        ui.run("W26BatchFrame:Hide()").unwrap();
+        assert_eq!(
+            ui.model_ref().arena.paint_order_mutations(),
+            initial_order,
+            "non-ScrollFrame hide_step must not bump paint_order_mutations"
+        );
+        let incremental = ui.update_paint_cache();
+        assert!(
+            incremental,
+            "hiding a non-ScrollFrame must update PaintCache incrementally"
+        );
+        ui.verify_paint_cache();
+
+        // Also test hiding a non-tail texture inside a 3-texture batch, swapping texture rank,
+        // and hiding/showing the tail texture (tail restamp keeps paint_order unchanged).
+        ui.run("W26BatchFrame:Show()").unwrap();
+        ui.resolve();
+        ui.with_paint_cache(|_, _| {});
+        ui.run("W26T2:Hide()").unwrap();
+        assert!(ui.update_paint_cache());
+        ui.verify_paint_cache();
+        ui.run(r#"W26T1:SetTexture("Interface\\Icons\\Spell_Fire_Fireball02")"#)
+            .unwrap();
+        assert!(ui.update_paint_cache());
+        ui.verify_paint_cache();
+        ui.run("W26T3:Hide()").unwrap();
+        assert!(ui.update_paint_cache());
+        ui.verify_paint_cache();
+        ui.run("W26T3:Show()").unwrap();
+        assert!(ui.update_paint_cache());
+        ui.verify_paint_cache();
+    }
+
+    #[test]
+    fn scrolling_message_frame_grow_and_shrink_incremental() {
+        let mut ui = UiScript::new().unwrap();
+        ui.run(
+            r#"
+            local smf = CreateFrame("ScrollingMessageFrame", "W26Smf")
+            smf:SetWidth(200); smf:SetHeight(100); smf:SetPoint("CENTER", 0, 0)
+            smf:SetFont("Fonts\\FRIZQT__.TTF", 12)
+            local after = CreateFrame("Frame", "W26After")
+            after:SetWidth(50); after:SetHeight(50); after:SetPoint("TOPLEFT", 0, 0)
+            local tex = after:CreateTexture("W26AfterTex", "ARTWORK")
+            tex:SetAllPoints(); tex:SetTexture(1, 0, 0, 1)
+            "#,
+        )
+        .unwrap();
+        ui.resolve();
+        // Prime cache while SMF is empty (0 lines).
+        ui.with_paint_cache(|_, _| {});
+        assert!(!ui.model_ref().paint_cache.message_ranges.is_empty());
+
+        // Grow from 0 -> 2 lines (splice path, shifts `W26AfterTex` in `target_meta`).
+        ui.run(r#"W26Smf:AddMessage("hello"); W26Smf:AddMessage("world")"#)
+            .unwrap();
+        ui.resolve();
+        let in_place = ui.update_paint_cache();
+        assert!(!in_place, "growing message range must signal layout shift");
+        ui.verify_paint_cache();
+
+        // Now dirty `W26AfterTex` to verify its shifted `target_meta.idx` is exact.
+        ui.run("W26AfterTex:SetTexture(0, 1, 0, 1)").unwrap();
+        assert!(ui.update_paint_cache());
+        ui.verify_paint_cache();
+
+        // Clear (shrink 2 -> 0) stays in-place with tombstones.
+        ui.run("W26Smf:Clear()").unwrap();
+        assert!(ui.update_paint_cache());
+        ui.verify_paint_cache();
+
+        // Grow back 0 -> 1 inside existing tombstone range stays in-place!
+        let mr_before = ui
+            .model_ref()
+            .paint_cache
+            .message_ranges
+            .values()
+            .next()
+            .map(|m| m.range.clone());
+        ui.run(r#"W26Smf:AddMessage("again")"#).unwrap();
+        ui.resolve();
+        assert!(
+            ui.update_paint_cache(),
+            "mr_before={mr_before:?}, mr_after={:?}, entries={}",
+            ui.model_ref()
+                .paint_cache
+                .message_ranges
+                .values()
+                .next()
+                .map(|m| m.range.clone()),
+            ui.model_ref().paint_cache.entries.len(),
+        );
+        ui.verify_paint_cache();
+    }
+
+    #[test]
+    fn fast_move_anchored_frame_matches_scratch_solve_and_keeps_epoch_clean() {
+        let mut ui = UiScript::new().unwrap();
+        ui.run(
+            r#"
+            local world = CreateFrame("WorldFrame", "W26World")
+            world:SetAllPoints()
+            local plate = CreateFrame("Frame", "W26Plate", world)
+            plate:SetWidth(120); plate:SetHeight(30); plate:EnableMouse(true)
+            plate:SetPoint("TOP", world, "BOTTOMLEFT", 400, 400)
+            local bar = CreateFrame("StatusBar", "W26PlateBar", plate)
+            bar:SetWidth(100); bar:SetHeight(10)
+            bar:SetPoint("BOTTOM", plate, "BOTTOM", 0, 2)
+            local tex = plate:CreateTexture("W26PlateTex", "ARTWORK")
+            tex:SetAllPoints(plate); tex:SetTexture(1, 0, 0, 1)
+            "#,
+        )
+        .unwrap();
+        ui.resolve();
+        // First move sets `mouseover = Some(W26World)`; second steady move populates `hover_cache`.
+        ui.mouse_move(10.0, 10.0);
+        ui.mouse_move(10.0, 10.0);
+        let plate_h = ui.model_ref().arena.lookup("W26Plate").unwrap();
+        let world_h = ui.model_ref().arena.lookup("W26World").unwrap();
+        let world_id = ui.model_mut().frame_id(world_h);
+        let gen0 = ui.model_ref().mouse_rect_gen;
+        let solves0 = ui.model_ref().layout_solves;
+
+        {
+            let mut model = ui.model_mut();
+            let input = model.layout_inputs.entry(plate_h).or_default();
+            input.anchors = crate::layout::Anchors::from([crate::layout::Anchor::new(
+                crate::layout::Point::Top,
+                world_id,
+                crate::layout::Point::BottomLeft,
+                425.5,
+                412.25,
+            )]);
+            assert!(
+                super::super::layout::try_fast_move_anchored_frame(&mut model, plate_h),
+                "converged plate move must take the fast path"
+            );
+            assert_eq!(model.layout_epoch_resolved, Some(model.layout_epoch));
+            assert_eq!(model.mouse_rect_gen, gen0, "distant plate move keeps hover cache");
+            assert_eq!(model.layout_solves, solves0);
+            assert!(
+                super::super::UiScript::scratch_divergence(&mut model).is_none(),
+                "fast move must match a fresh scratch layout derivation bit-for-bit"
+            );
+        }
+    }
+
+    #[test]
+    fn cursor_localized_mouse_rect_gen_skips_distant_moves() {
+        let mut ui = UiScript::new().unwrap();
+        ui.run(
+            r#"
+            local a = CreateFrame("Frame", "W26MouseFar")
+            a:SetWidth(40); a:SetHeight(20); a:EnableMouse(true)
+            a:SetPoint("BOTTOMLEFT", nil, "BOTTOMLEFT", 500, 500)
+            "#,
+        )
+        .unwrap();
+        ui.resolve();
+        // Park hover_cache at (10, 10), far away from W26MouseFar at (500, 500).
+        ui.mouse_move(10.0, 10.0);
+        let gen0 = ui.model_ref().mouse_rect_gen;
+
+        // Move W26MouseFar from (500, 500) to (520, 510): neither touches (10, 10).
+        ui.run(r#"W26MouseFar:SetPoint("BOTTOMLEFT", nil, "BOTTOMLEFT", 520, 510)"#)
+            .unwrap();
+        ui.resolve();
+        assert_eq!(
+            ui.model_ref().mouse_rect_gen,
+            gen0,
+            "distant frame move must not bump mouse_rect_gen"
+        );
+
+        // Move W26MouseFar onto (10, 10): MUST bump mouse_rect_gen.
+        ui.run(r#"W26MouseFar:SetPoint("BOTTOMLEFT", nil, "BOTTOMLEFT", 0, 0)"#)
+            .unwrap();
+        ui.resolve();
+        assert_ne!(
+            ui.model_ref().mouse_rect_gen,
+            gen0,
+            "moving a mouse-enabled frame under the cursor must bump mouse_rect_gen"
+        );
+    }
 }

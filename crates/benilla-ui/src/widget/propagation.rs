@@ -70,6 +70,7 @@ impl WidgetArena {
         match self.frame_mut_untracked(h) {
             Some(f) if f.effective_visible => {
                 let paint_effect = Self::has_paint_effect(f);
+                let is_scroll = matches!(f.kind_state, KindState::Scroll(_));
                 let mouse_enabled = f.mouse_enabled;
                 f.effective_visible = false;
                 if let KindState::Model(m) = &mut f.kind_state {
@@ -77,7 +78,12 @@ impl WidgetArena {
                 }
                 if paint_effect {
                     self.mark_paint_dirty(h);
-                    self.bump_paint_order();
+                    // Non-ScrollFrame hides are handled incrementally by tombstoning the hidden
+                    // frame and its regions inside `PaintCache`, avoiding a full 4,000-entry
+                    // extract rebuild every time a cooldown/aura/castbar/plate hides.
+                    if is_scroll {
+                        self.bump_paint_order();
+                    }
                 }
                 self.bump_draw_order();
                 if mouse_enabled {
