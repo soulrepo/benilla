@@ -24,6 +24,9 @@ const fn tagged(tag: u64, payload: u64) -> u64 {
     TAGGED | (tag << TAG_SHIFT) | payload
 }
 
+const COLLECTABLE_LO: u64 = tagged(T_STR, 0);
+const COLLECTABLE_HI: u64 = tagged(T_LIGHT, 0);
+
 /// A string's id bits in a value; the rest of the payload is its hash's low bits.
 pub const STR_ID_BITS: u32 = 24;
 /// The hash bits a string value carries, enough to place it in a table of `2^23` nodes.
@@ -141,6 +144,13 @@ impl Value {
     #[inline(always)]
     pub fn Light(p: usize) -> Value {
         Value(tagged(T_LIGHT, p as u64 & PAYLOAD))
+    }
+
+    /// True for GC-managed handles (`Str`, `Table`, `Func`, `User`), false for numbers, nil,
+    /// booleans, and light userdata. Contiguous tags `T_STR..=T_USER` make this a range check.
+    #[inline(always)]
+    pub(crate) const fn is_collectable(self) -> bool {
+        self.0 >= COLLECTABLE_LO && self.0 < COLLECTABLE_HI
     }
 
     #[inline(always)]

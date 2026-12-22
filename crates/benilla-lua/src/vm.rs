@@ -343,9 +343,14 @@ impl RootTable {
             .map_or(Value::Nil, |r| r.0)
     }
 
-    fn live(&self) -> Vec<Value> {
+    fn push_live(&self, out: &mut Vec<Value>) {
         let slots = self.slots.borrow();
-        slots.iter().filter(|r| r.1 > 0).map(|r| r.0).collect()
+        out.reserve(slots.len());
+        for r in slots.iter() {
+            if r.1 > 0 {
+                out.push(r.0);
+            }
+        }
     }
 }
 
@@ -2463,7 +2468,7 @@ impl Vm {
             roots.push(Value::Func(f.func));
         }
         roots.extend(self.handlers.iter().flatten().copied());
-        roots.extend(self.roots.0.live());
+        self.roots.0.push_live(&mut roots);
         // The generic `for` fast path compares against it by identity: a freed `next` whose id
         // a new function took would step a table without calling that function.
         roots.push(self.builtin_next);

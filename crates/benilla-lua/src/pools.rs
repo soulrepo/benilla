@@ -47,13 +47,24 @@ const fn per_chunk(i: usize) -> u32 {
 impl Pools {
     /// Where a new block of `size` bytes goes: the first pool whose blocks hold it (`0x6fb1a3`),
     /// else the system heap.
+    #[inline(always)]
     pub(crate) fn place(size: usize) -> Block {
         if size == 0 {
-            return Block::None;
-        }
-        match BLOCK_SIZES.iter().position(|&b| size <= b as usize) {
-            Some(i) => Block::Pool(i as u8),
-            None => Block::System,
+            Block::None
+        } else if size <= 0x10 {
+            Block::Pool(0)
+        } else if size <= 0x20 {
+            Block::Pool(1)
+        } else if size <= 0x40 {
+            Block::Pool(2)
+        } else if size <= 0x60 {
+            Block::Pool(3)
+        } else if size <= 0x80 {
+            Block::Pool(4)
+        } else if size <= 0x100 {
+            Block::Pool(5)
+        } else {
+            Block::System
         }
     }
 
@@ -155,14 +166,21 @@ pub(crate) struct Tally {
 }
 
 impl Tally {
+    #[inline(always)]
     pub(crate) fn count(&mut self, b: Block) {
         if let Block::Pool(i) = b {
             self.used[i as usize] += 1;
         }
     }
 
+    #[inline(always)]
+    pub(crate) fn add_pool(&mut self, pool: usize, n: u32) {
+        self.used[pool] += n;
+    }
+
     /// A block of `size` bytes made at that size and never reallocated: where [`Pools::place`]
     /// puts it.
+    #[inline(always)]
     pub(crate) fn count_size(&mut self, size: usize) {
         self.count(Pools::place(size));
     }

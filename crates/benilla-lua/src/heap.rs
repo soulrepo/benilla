@@ -738,6 +738,38 @@ impl Heap {
         self.strt = strt;
     }
 
+    /// Remove a single dead string `(id, hash)` from `self.strt` in place via backward-shift
+    /// linear-probe deletion. Must be called while every remaining live entry in `self.strt`
+    /// still has its valid `hash` in `self.strs.items[eid].hash`.
+    fn strt_remove(&mut self, id: u32, hash: u32) {
+        let mask = self.strt.len() - 1;
+        let target = strt_entry(hash, id);
+        let mut i = strt_home(hash, mask);
+        while self.strt[i] != target {
+            if self.strt[i] == STRT_EMPTY {
+                return;
+            }
+            i = (i + 1) & mask;
+        }
+        // Backward-shift subsequent entries in the same probe cluster so no lookup breaks.
+        let mut j = (i + 1) & mask;
+        loop {
+            let e = self.strt[j];
+            if e == STRT_EMPTY {
+                self.strt[i] = STRT_EMPTY;
+                return;
+            }
+            let eid = (e & STR_ID_MASK) as usize;
+            let home = strt_home(self.strs.items[eid].hash, mask);
+            // Move `e` back into slot `i` if `i` lies on `e`'s probe path from `home` to `j`.
+            if i.wrapping_sub(home) & mask < j.wrapping_sub(home) & mask {
+                self.strt[i] = e;
+                i = j;
+            }
+            j = (j + 1) & mask;
+        }
+    }
+
     /// The string `fill` writes, built in a buffer the heap keeps: a string made from heap
     /// strings without a fresh allocation.
     pub fn intern_with(&mut self, fill: impl FnOnce(&Heap, &mut Vec<u8>)) -> StrRef {
@@ -1005,120 +1037,328 @@ impl Heap {
     ) -> usize {
         self.asked = false;
         self.trigger = self.threshold;
-        let mut gray: Vec<Value> = roots.to_vec();
-        gray.push(Value::Str(self.oom_str));
-        let mut gray_upvals: Vec<u32> = extra_upvals.to_vec();
+
+        // Typed mark-on-push worklists: each Table/Func/Upval is pushed at most once (when its
+        // arena state transitions LIVE -> MARKED), while Str and User (+ meta) are marked inline.
+        // This eliminates tens of thousands of duplicate `_G` / metatable / string pushes.
+        let mut gray_tables: Vec<u32> = Vec::with_capacity(256);
+        let mut gray_funcs: Vec<u32> = Vec::with_capacity(128);
+        let mut gray_upvals: Vec<u32> = Vec::with_capacity(extra_upvals.len().max(64));
         let mut weak_tables: Vec<u32> = Vec::new();
         // Empty entries with a collectable key, `(table, node)`: the key dies with its object.
         let mut empty_keys: Vec<(u32, u32)> = Vec::new();
+        // 128-entry direct-mapped cache of metatable `__mode` flags (most UI widgets share ~20 MTs).
+        let mut weak_cache: [(u32, u8); 128] = [(u32::MAX, 0); 128];
+
         // Constants of every reached prototype, once each.
         // A number no other collection, in any VM, has used: prototypes are shared by forks.
         let epoch = GC_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         let mut proto_bytes = 0;
         // The client's blocks that stay, each pool: the pools' book is recounted from them.
         let mut tally = Tally::default();
-        for (p, ups) in code {
-            mark_proto(p, &mut gray, epoch, &mut proto_bytes, &mut tally);
-            gray_upvals.extend_from_slice(ups);
-        }
-        loop {
-            if let Some(u) = gray_upvals.pop() {
-                if self.upvals.mark(u) {
-                    if let UpvalObj::Closed(v) = self.upval(u) {
-                        gray.push(v);
-                    }
-                }
-                continue;
+
+        #[inline(always)]
+        fn push_val(
+            v: Value,
+            strs: &mut Arena<StrObj>,
+            tables: &mut Tables,
+            funcs: &mut Arena<FuncObj>,
+            users: &mut Arena<UserObj>,
+            gray_tables: &mut Vec<u32>,
+            gray_funcs: &mut Vec<u32>,
+        ) {
+            if !v.is_collectable() {
+                return;
             }
-            let Some(v) = gray.pop() else { break };
-            // A register the VM never cleared may hold a handle whose object died; such a
-            // handle is skipped (`Vm::precall` leaves registers above the parameters as they
-            // were, and the compiler writes every register before it reads it).
-            if !self.is_live(v) {
-                continue;
-            }
+            // `Arena::mark` checks `state.get_mut(id) == Some(&mut LIVE)`, safely ignoring both
+            // already-marked ids and stale FREE handles left in uninitialized stack registers.
             match v.unpack() {
                 V::Str(s) => {
-                    self.strs.mark(s.id);
+                    strs.mark(s.id);
                 }
                 V::Table(t) => {
-                    if !self.tables.mark(t.0) {
-                        continue;
+                    if tables.mark(t.0) {
+                        gray_tables.push(t.0);
                     }
-                    let meta = self.tables.get(t.0).meta;
-                    let weak = match meta {
-                        Some(m) => self.weak_mode(m, mode_key),
-                        None => 0,
-                    };
-                    if let Some(m) = meta {
-                        gray.push(Value::Table(m));
-                    }
-                    let (wk, wv) = (weak & 1 != 0, weak & 2 != 0);
-                    if weak != 0 {
-                        weak_tables.push(t.0);
-                    }
-                    // Strings are values, never cleared from a weak table: always marked, here,
-                    // since they hold nothing. A table's contents are live objects. Any other
-                    // collectable goes gray unless the table holds it weakly.
-                    let strs = &mut self.strs;
-                    let tab = self.tables.get_mut(t.0);
-                    let mut reach = |v: Value, weak: bool| match v.unpack() {
-                        V::Str(s) => {
-                            strs.mark(s.id);
-                        }
-                        V::Table(_) | V::Func(_) | V::User(_) if !weak => gray.push(v),
-                        _ => {}
-                    };
-                    for &v in &tab.array {
-                        reach(v, wv);
-                    }
-                    for (i, n) in tab.node.iter().enumerate() {
-                        if n.val.is_nil() {
-                            // `cleartablekeys`' `valismarked` marks every string key (`0x6f79f0`).
-                            if wk && matches!(n.key.unpack(), V::Str(_)) {
-                                reach(n.key, wk);
-                                continue;
-                            }
-                            // 5.0's `traversetable` (`0x6f7590`) passes an empty entry by
-                            // (`0x6f76be`) and leaves its key as it is: found again while its
-                            // object lives, which only the end of the marking settles.
-                            if !n.dead && is_collectable(n.key) {
-                                empty_keys.push((t.0, i as u32));
-                            }
-                            continue;
-                        }
-                        reach(n.key, wk);
-                        reach(n.val, wv);
-                    }
-                    tab.weak = weak;
                 }
                 V::Func(f) => {
-                    if !self.funcs.mark(f.0) {
-                        continue;
-                    }
-                    match self.funcs.get(f.0) {
-                        FuncObj::Lua(LuaFunc {
-                            proto, upvals, env, ..
-                        }) => {
-                            gray.push(Value::Table(*env));
-                            gray_upvals.extend_from_slice(upvals);
-                            mark_proto(proto, &mut gray, epoch, &mut proto_bytes, &mut tally);
-                        }
-                        FuncObj::Native { upvals, env, .. } => {
-                            gray.push(Value::Table(*env));
-                            gray.extend_from_slice(upvals);
-                        }
+                    if funcs.mark(f.0) {
+                        gray_funcs.push(f.0);
                     }
                 }
                 V::User(u) => {
-                    if !self.users.mark(u.0) {
-                        continue;
-                    }
-                    if let Some(m) = self.users.get(u.0).meta {
-                        gray.push(Value::Table(m));
+                    if users.mark(u.0) {
+                        if let Some(m) = users.get(u.0).meta {
+                            if tables.mark(m.0) {
+                                gray_tables.push(m.0);
+                            }
+                        }
                     }
                 }
                 _ => {}
+            }
+        }
+
+        self.strs.mark(self.oom_str.id);
+        for &v in roots {
+            push_val(
+                v,
+                &mut self.strs,
+                &mut self.tables,
+                &mut self.funcs,
+                &mut self.users,
+                &mut gray_tables,
+                &mut gray_funcs,
+            );
+        }
+        for &u in extra_upvals {
+            if self.upvals.mark(u) {
+                gray_upvals.push(u);
+            }
+        }
+        for (p, ups) in code {
+            mark_proto(
+                p,
+                &mut self.strs,
+                &mut self.tables,
+                &mut self.funcs,
+                &mut self.users,
+                &mut gray_tables,
+                &mut gray_funcs,
+                epoch,
+                &mut proto_bytes,
+                &mut tally,
+            );
+            for &u in ups.iter() {
+                if self.upvals.mark(u) {
+                    gray_upvals.push(u);
+                }
+            }
+        }
+
+        loop {
+            if let Some(u) = gray_upvals.pop() {
+                if let UpvalObj::Closed(v) = self.upval(u) {
+                    push_val(
+                        v,
+                        &mut self.strs,
+                        &mut self.tables,
+                        &mut self.funcs,
+                        &mut self.users,
+                        &mut gray_tables,
+                        &mut gray_funcs,
+                    );
+                }
+                continue;
+            }
+            if let Some(f_id) = gray_funcs.pop() {
+                let (func_items, func_state) = (&self.funcs.items, &mut self.funcs.state);
+                match &func_items[f_id as usize] {
+                    FuncObj::Lua(LuaFunc {
+                        proto, upvals, env, ..
+                    }) => {
+                        let env = *env;
+                        let proto = proto.clone();
+                        if self.tables.mark(env.0) {
+                            gray_tables.push(env.0);
+                        }
+                        for &u in upvals.iter() {
+                            if self.upvals.mark(u) {
+                                gray_upvals.push(u);
+                            }
+                        }
+                        mark_proto(
+                            &proto,
+                            &mut self.strs,
+                            &mut self.tables,
+                            &mut self.funcs,
+                            &mut self.users,
+                            &mut gray_tables,
+                            &mut gray_funcs,
+                            epoch,
+                            &mut proto_bytes,
+                            &mut tally,
+                        );
+                    }
+                    FuncObj::Native { upvals, env, .. } => {
+                        let env = *env;
+                        if self.tables.mark(env.0) {
+                            gray_tables.push(env.0);
+                        }
+                        for &v in upvals {
+                            if !v.is_collectable() {
+                                continue;
+                            }
+                            match v.unpack() {
+                                V::Str(s) => {
+                                    self.strs.mark(s.id);
+                                }
+                                V::Table(t) => {
+                                    if self.tables.mark(t.0) {
+                                        gray_tables.push(t.0);
+                                    }
+                                }
+                                V::Func(f) => {
+                                    if func_state.get_mut(f.0 as usize).is_some_and(|s| {
+                                        if *s == LIVE {
+                                            *s = MARKED;
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    }) {
+                                        gray_funcs.push(f.0);
+                                    }
+                                }
+                                V::User(u) => {
+                                    if self.users.mark(u.0) {
+                                        if let Some(m) = self.users.get(u.0).meta {
+                                            if self.tables.mark(m.0) {
+                                                gray_tables.push(m.0);
+                                            }
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            let Some(t_id) = gray_tables.pop() else {
+                break;
+            };
+            let meta = self.tables.get(t_id).meta;
+            let weak = match meta {
+                Some(m) => {
+                    let slot = (m.0 as usize) & 127;
+                    let w = if weak_cache[slot].0 == m.0 {
+                        weak_cache[slot].1
+                    } else {
+                        let w = self.weak_mode(m, mode_key);
+                        weak_cache[slot] = (m.0, w);
+                        w
+                    };
+                    if self.tables.mark(m.0) {
+                        gray_tables.push(m.0);
+                    }
+                    w
+                }
+                None => 0,
+            };
+            let (wk, wv) = (weak & 1 != 0, weak & 2 != 0);
+            if weak != 0 {
+                weak_tables.push(t_id);
+            }
+            // Split borrows across arenas (`self.tables.arena.items` vs `.state`).
+            let strs = &mut self.strs;
+            let funcs = &mut self.funcs;
+            let users = &mut self.users;
+            let table_state = &mut self.tables.arena.state;
+            let tab = &mut self.tables.arena.items[t_id as usize];
+            tab.weak = weak;
+
+            #[inline(always)]
+            fn reach_in_table(
+                v: Value,
+                weak: bool,
+                strs: &mut Arena<StrObj>,
+                table_state: &mut [u8],
+                funcs: &mut Arena<FuncObj>,
+                users: &mut Arena<UserObj>,
+                gray_tables: &mut Vec<u32>,
+                gray_funcs: &mut Vec<u32>,
+            ) {
+                if !v.is_collectable() {
+                    return;
+                }
+                match v.unpack() {
+                    V::Str(s) => {
+                        strs.mark(s.id);
+                    }
+                    V::Table(r) if !weak => {
+                        if let Some(s) = table_state.get_mut(r.0 as usize) {
+                            if *s == LIVE {
+                                *s = MARKED;
+                                gray_tables.push(r.0);
+                            }
+                        }
+                    }
+                    V::Func(f) if !weak => {
+                        if funcs.mark(f.0) {
+                            gray_funcs.push(f.0);
+                        }
+                    }
+                    V::User(u) if !weak => {
+                        if users.mark(u.0) {
+                            if let Some(m) = users.get(u.0).meta {
+                                if let Some(s) = table_state.get_mut(m.0 as usize) {
+                                    if *s == LIVE {
+                                        *s = MARKED;
+                                        gray_tables.push(m.0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            if !tab.array.is_empty() {
+                for &v in &tab.array {
+                    reach_in_table(
+                        v,
+                        wv,
+                        strs,
+                        table_state,
+                        funcs,
+                        users,
+                        &mut gray_tables,
+                        &mut gray_funcs,
+                    );
+                }
+            }
+            if tab.lsizenode != 0 {
+                for (i, n) in tab.node.iter().enumerate() {
+                    if n.val.is_nil() {
+                        // `cleartablekeys`' `valismarked` marks every string key (`0x6f79f0`).
+                        if wk && matches!(n.key.unpack(), V::Str(_)) {
+                            if let V::Str(s) = n.key.unpack() {
+                                strs.mark(s.id);
+                            }
+                            continue;
+                        }
+                        // 5.0's `traversetable` (`0x6f7590`) passes an empty entry by
+                        // (`0x6f76be`) and leaves its key as it is: found again while its
+                        // object lives, which only the end of the marking settles.
+                        if !n.dead && n.key.is_collectable() {
+                            empty_keys.push((t_id, i as u32));
+                        }
+                        continue;
+                    }
+                    reach_in_table(
+                        n.key,
+                        wk,
+                        strs,
+                        table_state,
+                        funcs,
+                        users,
+                        &mut gray_tables,
+                        &mut gray_funcs,
+                    );
+                    reach_in_table(
+                        n.val,
+                        wv,
+                        strs,
+                        table_state,
+                        funcs,
+                        users,
+                        &mut gray_tables,
+                        &mut gray_funcs,
+                    );
+                }
             }
         }
         // An empty entry whose key's object is unmarked loses its key: the object is freed, and
@@ -1161,62 +1401,126 @@ impl Heap {
                     }
                 }
             }
-            for i in 0..tab.node.len() {
-                let n = &tab.node[i];
-                if (wk && !alive(n.key)) || (wv && !alive(n.val)) {
-                    tab.remove_node(i);
+            if tab.lsizenode != 0 {
+                for i in 0..tab.node.len() {
+                    let n = &tab.node[i];
+                    if (wk && !alive(n.key)) || (wv && !alive(n.val)) {
+                        tab.remove_node(i);
+                    }
                 }
             }
         }
-        // Sweep. Dead strings leave the intern chains.
+        // Sweep. Dead strings leave the intern table in-place when death rate is low.
         let mut live = 0usize;
+        let mut live_tables = 0u32;
         live += sweep(
             &mut self.tables,
             |t| {
-                tally.count_size(0x20);
+                live_tables += 1;
                 tally.count(t.array_block);
-                tally.count_size(40 * t.node_count());
+                if t.lsizenode != 0 {
+                    tally.count_size(40 * t.node_count());
+                }
                 t.bytes()
             },
             |_| false,
             drop,
         );
+        // Every table header is 0x20 bytes (`Pool(1)`).
+        tally.add_pool(1, live_tables);
         // A host closure's captures run Rust destructors, which may reach the VM: they wait in
         // `freed_hosts` until the collection ends (`Vm::full_gc`).
         let freed = &mut self.freed_hosts;
         live += sweep(
             &mut self.funcs,
             |f| {
-                tally.count_size(func_bytes(f));
-                func_bytes(f)
+                let sz = func_bytes(f);
+                tally.count_size(sz);
+                sz
             },
             |f| matches!(f, FuncObj::Native { host: Some(_), .. }),
             |f| freed.push(f),
         );
-        let mut fixed_size = |n: usize| {
-            tally.count_size(n);
-            n
-        };
-        live += sweep(
-            &mut self.upvals,
-            |_| fixed_size(UPVAL_BYTES),
-            |_| false,
-            drop,
-        );
-        live += sweep(&mut self.users, |_| fixed_size(USER_BYTES), |_| false, drop);
-        let strs_before = self.strs.live();
-        live += sweep(
-            &mut self.strs,
-            |s| fixed_size(str_bytes(s.bytes())),
-            |_| false,
-            drop,
-        );
-        let dead_str = self.strs.live() != strs_before;
-        let live_strs = self.strs.live() as u32;
+        // Upvals (`0x20`, Pool 1) and users (`0x10`, Pool 0) have fixed sizes — scan state bytes
+        // without loading live items.
+        let live_upvals = sweep_fixed(&mut self.upvals);
+        live += live_upvals * UPVAL_BYTES;
+        tally.add_pool(1, live_upvals as u32);
+        let live_users = sweep_fixed(&mut self.users);
+        live += live_users * USER_BYTES;
+        tally.add_pool(0, live_users as u32);
+
+        // String sweep: collect dead `(id, hash)` before overwriting `items[id]` so low-churn GCs
+        // can remove dead entries from `self.strt` in-place via backward-shift deletion instead of
+        // allocating and rehashing all 200k+ live strings every collection.
+        let mut dead_strs: Vec<(u32, u32)> = Vec::new();
+        {
+            let a = &mut self.strs;
+            let n = a.used as usize;
+            let (items, state) = (&a.items[..n], &mut a.state[..n]);
+            a.free.clear();
+            let mut top = 0usize;
+            for i in (0..n).rev() {
+                match state[i] {
+                    FREE => {
+                        if top != 0 {
+                            a.free.push(i as u32);
+                        }
+                    }
+                    MARKED => {
+                        state[i] = LIVE;
+                        let sz = str_bytes(items[i].bytes());
+                        live += sz;
+                        tally.count_size(sz);
+                        if top == 0 {
+                            top = i + 1;
+                        }
+                    }
+                    _ => {
+                        dead_strs.push((i as u32, items[i].hash));
+                        state[i] = FREE;
+                        if top != 0 {
+                            a.free.push(i as u32);
+                        }
+                    }
+                }
+            }
+            a.used = top as u32;
+        }
+        let live_strs_usize = self.strs.live();
+        let live_strs = live_strs_usize as u32;
         self.str_gc_at = live_strs + (self.str_id_limit.saturating_sub(live_strs)) / 2;
-        if dead_str {
-            let size = self.strt.len();
-            self.resize_strt(size);
+        if !dead_strs.is_empty() {
+            if self.strt.len() > 128 && live_strs_usize * 8 < self.strt.len() {
+                for &(id, _) in &dead_strs {
+                    self.strs.items[id as usize] = StrObj::dead();
+                }
+                let target = (live_strs_usize * 4).next_power_of_two().max(128);
+                self.resize_strt(target);
+            } else if dead_strs.len() * 4 <= live_strs_usize {
+                for &(id, hash) in &dead_strs {
+                    self.strt_remove(id, hash);
+                }
+                for &(id, _) in &dead_strs {
+                    self.strs.items[id as usize] = StrObj::dead();
+                }
+            } else {
+                for &(id, _) in &dead_strs {
+                    self.strs.items[id as usize] = StrObj::dead();
+                }
+                self.strt.fill(STRT_EMPTY);
+                let mask = self.strt.len() - 1;
+                for (i, o) in self.strs.iter_live() {
+                    let mut b = strt_home(o.hash, mask);
+                    while self.strt[b] != STRT_EMPTY {
+                        b = (b + 1) & mask;
+                    }
+                    self.strt[b] = strt_entry(o.hash, i as u32);
+                }
+            }
+            shrink_arena(&mut self.strs);
+        } else {
+            shrink_arena(&mut self.strs);
         }
         // A dead key may name a freed object, whose handle a new one may take: it is found only
         // by `next`, by identity (`Table::slot_for`).
@@ -1329,17 +1633,6 @@ impl Heap {
         self.bytes
     }
 
-    /// Whether a value's object still exists; anything not collectable does.
-    fn is_live(&self, v: Value) -> bool {
-        match v.unpack() {
-            V::Str(s) => self.strs.is_live(s.id),
-            V::Table(t) => self.tables.is_live(t.0),
-            V::Func(f) => self.funcs.is_live(f.0),
-            V::User(u) => self.users.is_live(u.0),
-            _ => true,
-        }
-    }
-
     /// `__mode` of a metatable: bit 0 weak keys, bit 1 weak values.
     fn weak_mode(&self, meta: TableRef, mode_key: StrRef) -> u8 {
         match (self.table(meta).get(Value::Str(mode_key))).unpack() {
@@ -1387,20 +1680,20 @@ fn dead_function(vm: &mut crate::vm::Vm, _: usize) -> Result<usize, crate::vm::L
     Err(vm.rt_error("attempt to call a dead function"))
 }
 
-fn is_collectable(v: Value) -> bool {
-    matches!(
-        v.unpack(),
-        V::Str(_) | V::Table(_) | V::Func(_) | V::User(_)
-    )
-}
-
 /// Hands out collection numbers for `Proto::gc_mark`.
 static GC_EPOCH: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
-/// Constants of `p` and its nested prototypes, once per collection.
+/// Constants of `p` and its nested prototypes, once per collection. Marks strings inline
+/// without pushing them onto any worklist.
+#[allow(clippy::too_many_arguments)]
 fn mark_proto(
     p: &Rc<Proto>,
-    gray: &mut Vec<Value>,
+    strs: &mut Arena<StrObj>,
+    tables: &mut Tables,
+    funcs: &mut Arena<FuncObj>,
+    users: &mut Arena<UserObj>,
+    gray_tables: &mut Vec<u32>,
+    gray_funcs: &mut Vec<u32>,
     epoch: u32,
     bytes: &mut usize,
     tally: &mut Tally,
@@ -1414,55 +1707,55 @@ fn mark_proto(
     for (elem, count) in p.vectors() {
         tally.count(crate::pools::vector_block(elem, count));
     }
-    gray.extend(p.consts.iter().copied().filter(|v| is_collectable(*v)));
-    gray.extend_from_slice(&p.names);
+    for &v in p.consts.iter().chain(p.names.iter()) {
+        if !v.is_collectable() {
+            continue;
+        }
+        match v.unpack() {
+            V::Str(s) => {
+                strs.mark(s.id);
+            }
+            V::Table(t) => {
+                if tables.mark(t.0) {
+                    gray_tables.push(t.0);
+                }
+            }
+            V::Func(f) => {
+                if funcs.mark(f.0) {
+                    gray_funcs.push(f.0);
+                }
+            }
+            V::User(u) => {
+                if users.mark(u.0) {
+                    if let Some(m) = users.get(u.0).meta {
+                        if tables.mark(m.0) {
+                            gray_tables.push(m.0);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
     for q in &p.protos {
-        mark_proto(q, gray, epoch, bytes, tally);
+        mark_proto(
+            q,
+            strs,
+            tables,
+            funcs,
+            users,
+            gray_tables,
+            gray_funcs,
+            epoch,
+            bytes,
+            tally,
+        );
     }
 }
 
-/// Free every live object the mark left unmarked, and unmark the rest; answers the bytes that
-/// stay.
-///
-/// The slots past the last live one are given back, and the free list is rebuilt so `alloc`
-/// takes the lowest free slot first: new objects fill the bottom, and the next sweep's range
-/// follows the live set instead of the most the arena ever held.
-fn sweep<T: Dead>(
-    a: &mut Arena<T>,
-    mut size: impl FnMut(&T) -> usize,
-    keep: impl Fn(&T) -> bool,
-    mut kept: impl FnMut(T),
-) -> usize {
-    let mut live = 0;
-    let n = a.used as usize;
-    let (items, state) = (&mut a.items[..n], &mut a.state[..n]);
-    let mut top = 0;
-    for i in 0..n {
-        match state[i] {
-            FREE => {}
-            MARKED => {
-                state[i] = LIVE;
-                live += size(&items[i]);
-                top = i + 1;
-            }
-            _ => {
-                if keep(&items[i]) {
-                    kept(std::mem::replace(&mut items[i], T::dead()));
-                } else {
-                    items[i] = T::dead();
-                }
-                state[i] = FREE;
-            }
-        }
-    }
-    a.used = top as u32;
-    a.free.clear();
-    a.free.extend(
-        (0..top as u32)
-            .rev()
-            .filter(|&i| a.state[i as usize] == FREE),
-    );
-    // Halve while a quarter or less is in use, so a spike's arena does not stay that size.
+/// Halve an arena while a quarter or less is in use, so a spike's arena does not stay that size.
+fn shrink_arena<T: Dead>(a: &mut Arena<T>) {
+    let top = a.used as usize;
     let mut len = a.items.len();
     while len > ARENA_FIRST && top <= len / 4 {
         len /= 2;
@@ -1474,6 +1767,87 @@ fn sweep<T: Dead>(
         a.state.shrink_to_fit();
         a.mask = len - 1;
     }
+}
+
+/// Single-pass reverse sweep for fixed-size arenas (`upvals`, `users`): scans only `state` bytes
+/// for live slots (zero cold `items[i]` loads) and returns the live count.
+fn sweep_fixed<T: Dead>(a: &mut Arena<T>) -> usize {
+    let mut live_count = 0usize;
+    let n = a.used as usize;
+    let (items, state) = (&mut a.items[..n], &mut a.state[..n]);
+    a.free.clear();
+    let mut top = 0usize;
+    for i in (0..n).rev() {
+        match state[i] {
+            FREE => {
+                if top != 0 {
+                    a.free.push(i as u32);
+                }
+            }
+            MARKED => {
+                state[i] = LIVE;
+                live_count += 1;
+                if top == 0 {
+                    top = i + 1;
+                }
+            }
+            _ => {
+                items[i] = T::dead();
+                state[i] = FREE;
+                if top != 0 {
+                    a.free.push(i as u32);
+                }
+            }
+        }
+    }
+    a.used = top as u32;
+    shrink_arena(a);
+    live_count
+}
+
+/// Free every live object the mark left unmarked, and unmark the rest; answers the bytes that
+/// stay. Single reverse pass so `a.free` is rebuilt in descending order (lowest free slot popped
+/// first) without scanning the arena twice.
+fn sweep<T: Dead>(
+    a: &mut Arena<T>,
+    mut size: impl FnMut(&T) -> usize,
+    keep: impl Fn(&T) -> bool,
+    mut kept: impl FnMut(T),
+) -> usize {
+    let mut live = 0;
+    let n = a.used as usize;
+    let (items, state) = (&mut a.items[..n], &mut a.state[..n]);
+    a.free.clear();
+    let mut top = 0;
+    for i in (0..n).rev() {
+        match state[i] {
+            FREE => {
+                if top != 0 {
+                    a.free.push(i as u32);
+                }
+            }
+            MARKED => {
+                state[i] = LIVE;
+                live += size(&items[i]);
+                if top == 0 {
+                    top = i + 1;
+                }
+            }
+            _ => {
+                if keep(&items[i]) {
+                    kept(std::mem::replace(&mut items[i], T::dead()));
+                } else {
+                    items[i] = T::dead();
+                }
+                state[i] = FREE;
+                if top != 0 {
+                    a.free.push(i as u32);
+                }
+            }
+        }
+    }
+    a.used = top as u32;
+    shrink_arena(a);
     live
 }
 
