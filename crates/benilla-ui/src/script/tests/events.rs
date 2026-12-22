@@ -40,6 +40,51 @@ fn an_event_handler_gets_no_arguments_and_reads_the_globals() {
     assert_eq!(s.eval::<i64>("return r_arg2").unwrap(), 42);
 }
 
+/// Every `argN` is set for the handler and put back after it, past the fast path's count too, with
+/// an event fired inside the handler in between.
+#[test]
+fn a_long_event_sets_and_restores_every_arg() {
+    for n in [12i64, 13, 20, 32, 33, 40] {
+        let mut s = script();
+        s.run(&format!(
+            r#"
+            for i = 1, {n} do setglobal("arg" .. i, "outer" .. i) end
+            local inner = CreateFrame("Frame")
+            inner:RegisterEvent("PLAYER_LOGIN")
+            inner:SetScript("OnEvent", function() r_inner = arg1 .. "," .. tostring(arg2) end)
+            local f = CreateFrame("Frame", "LF")
+            f:RegisterEvent("UNIT_HEALTH")
+            f:SetScript("OnEvent", function()
+                TestFire()
+                r_sum = 0
+                for i = 1, {n} do r_sum = r_sum + getglobal("arg" .. i) * i end
+                arg{n} = "written"
+            end)
+        "#
+        ))
+        .unwrap();
+        let lua = s.lua().clone();
+        let fire = lua
+            .create_function(|lua, ()| {
+                crate::script::tick::fire_event_one_str_into(lua, "PLAYER_LOGIN", "in");
+                Ok(())
+            })
+            .unwrap();
+        lua.globals().set("TestFire", fire).unwrap();
+        s.fire_event("UNIT_HEALTH", (1..=n).map(ScriptValue::Int).collect());
+        assert!(s.errors().is_empty(), "{:?}", s.errors());
+        assert_eq!(s.eval::<String>("return r_inner").unwrap(), "in,2");
+        let sum: i64 = (1..=n).map(|i| i * i).sum();
+        assert_eq!(s.eval::<i64>("return r_sum").unwrap(), sum, "{n} args");
+        let restored: bool = s
+            .eval(&format!(
+                r#"for i = 1, {n} do if getglobal("arg" .. i) ~= "outer" .. i then return false end end return true"#
+            ))
+            .unwrap();
+        assert!(restored, "{n} args");
+    }
+}
+
 #[test]
 fn globals_are_restored_after_firing_nesting_safe() {
     let mut s = script();

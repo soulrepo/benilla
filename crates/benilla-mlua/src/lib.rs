@@ -50,6 +50,9 @@ pub mod prelude {
 // The state
 // ─────────────────────────────────────────────────────────────────────────────────────────────
 
+/// The most `argN` values [`Lua::call_frame_event`] takes.
+pub const EVENT_ARGS: usize = 32;
+
 /// Rooted interned keys cached per VM for [`Lua::call_frame_update`] and [`Lua::call_frame_event`]
 /// so firing `OnUpdate` / `OnEvent` handlers avoids re-interning strings on every widget every frame.
 struct UpdateKeys {
@@ -63,7 +66,7 @@ struct UpdateKeys {
     wrappers_k: benilla_lua::Value,
     err_k: benilla_lua::Value,
     this_k: benilla_lua::value::StrRef,
-    arg_k: [benilla_lua::value::StrRef; 12],
+    arg_k: [benilla_lua::value::StrRef; EVENT_ARGS],
     scripts_t: Option<benilla_lua::value::TableRef>,
     wrappers_t: Option<benilla_lua::value::TableRef>,
     err_fn: Option<Option<benilla_lua::Value>>,
@@ -1615,12 +1618,8 @@ impl Lua {
         Option<benilla_lua::value::TableRef>,
         Option<benilla_lua::Value>,
         benilla_lua::value::StrRef,
-        [benilla_lua::value::StrRef; 12],
+        [benilla_lua::value::StrRef; EVENT_ARGS],
     ) {
-        const ARG_BYTES: [&[u8]; 12] = [
-            b"arg1", b"arg2", b"arg3", b"arg4", b"arg5", b"arg6", b"arg7", b"arg8", b"arg9",
-            b"arg10", b"arg11", b"arg12",
-        ];
         let vm_id = self.vm().vm_id();
         let mut slot = self.0.update_keys.borrow_mut();
         let hit = slot.as_ref().is_some_and(|k| {
@@ -1632,9 +1631,9 @@ impl Lua {
         if !hit {
             let (sk, ok, ek_ev, wk, ek, tk, arg_k) = {
                 let vm = self.vm();
-                let mut ak = [benilla_lua::value::StrRef { id: 0, hash: 0 }; 12];
-                for (dst, &bytes) in ak.iter_mut().zip(&ARG_BYTES) {
-                    *dst = vm.heap.intern(bytes);
+                let mut ak = [benilla_lua::value::StrRef { id: 0, hash: 0 }; EVENT_ARGS];
+                for (i, dst) in ak.iter_mut().enumerate() {
+                    *dst = vm.heap.intern(format!("arg{}", i + 1).as_bytes());
                 }
                 (
                     vm.str(scripts_key.as_bytes()),
@@ -1646,7 +1645,7 @@ impl Lua {
                     ak,
                 )
             };
-            let mut roots = Vec::with_capacity(18);
+            let mut roots = Vec::with_capacity(6 + EVENT_ARGS);
             roots.push(self.make_ref(sk));
             roots.push(self.make_ref(ok));
             roots.push(self.make_ref(ek_ev));
@@ -1746,7 +1745,7 @@ impl Lua {
     }
 
     /// Zero-allocation fast path for firing a frame's `OnEvent` handler with pre-converted Lua
-    /// `args` (`arg1..argN`, up to 12 args): resolves `scripts[id]["OnEvent"]`, `wrappers[id]`,
+    /// `args` (`arg1..argN`, up to [`EVENT_ARGS`]): resolves `scripts[id]["OnEvent"]`, `wrappers[id]`,
     /// and `error_fn` directly on the VM with no `RefH` roots, string interning, or `Vec` allocs.
     pub fn call_frame_event(
         &self,
@@ -1756,7 +1755,7 @@ impl Lua {
         id: u32,
         args: &[Value],
     ) -> Result<UpdateCall> {
-        debug_assert!(args.len() <= 12);
+        debug_assert!(args.len() <= EVENT_ARGS);
         let (scripts_t, _, on_event_k, wrappers_t, handler, this_k, arg_k) =
             self.ensure_update_keys(scripts_key, wrappers_key, error_fn_key);
         let mut sets = [
@@ -1764,7 +1763,7 @@ impl Lua {
                 benilla_lua::value::StrRef { id: 0, hash: 0 },
                 benilla_lua::Value::Nil,
             );
-            13
+            1 + EVENT_ARGS
         ];
         for (i, v) in args.iter().enumerate() {
             sets[i + 1] = (arg_k[i], self.unwrap(v));

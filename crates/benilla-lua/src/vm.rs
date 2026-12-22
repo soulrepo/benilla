@@ -27,6 +27,8 @@ const BASIC_CI_SIZE: usize = 8;
 /// 5.0's `EXTRA_STACK`: the slots past `stack_last` (`luaD_reallocstack`, `0x6f5e4d`), so a check
 /// leaves this many and one more above what it asks for.
 const EXTRA_STACK: usize = 5;
+/// The keys of [`Vm::call_with_globals`] whose `_G` slot is cached: `this` and `arg1..arg32`.
+const GLOBAL_SLOTS: usize = 33;
 /// 5.0's first stack, `BASIC_STACK_SIZE + EXTRA_STACK` slots (`stack_init`'s 0x2d0 bytes,
 /// `0x6f6bb8`).
 const BASIC_STACK_SIZE: usize = 40 + EXTRA_STACK;
@@ -193,10 +195,10 @@ pub struct Vm {
     pub(crate) builtin_next: Value,
     /// The base library's `ipairs`: a generic `for` over it steps the table array in place.
     pub(crate) builtin_ipairs: Value,
-    /// Cached `_G` hash-node slot indices for the first two keys of [`Self::call_with_globals`]
-    /// (typically `this` and `arg1`) so steady-state `OnUpdate`/`OnEvent` calls avoid re-hashing
-    /// `_G` on entry.
-    global_slots: [(StrRef, usize); 2],
+    /// Cached `_G` hash-node slot indices of [`Self::call_with_globals`]'s keys by position (`this`,
+    /// then `arg1..argN`) so steady-state `OnUpdate`/`OnEvent` calls avoid re-hashing `_G` on
+    /// entry.
+    global_slots: [(StrRef, usize); GLOBAL_SLOTS],
     pub globals: TableRef,
     pub registry: TableRef,
     pub names: Names,
@@ -488,7 +490,7 @@ impl Vm {
             bufs: Vec::new(),
             builtin_next: Value::Nil,
             builtin_ipairs: Value::Nil,
-            global_slots: [(StrRef { id: 0, hash: 0 }, usize::MAX); 2],
+            global_slots: [(StrRef { id: 0, hash: 0 }, usize::MAX); GLOBAL_SLOTS],
             globals,
             registry,
             names,
@@ -768,7 +770,7 @@ impl Vm {
         for &(k, _) in globals {
             self.push(Value::Str(k));
         }
-        let mut fast_slots = [usize::MAX; 8];
+        let mut fast_slots = [usize::MAX; GLOBAL_SLOTS];
         let set = if no_meta {
             // Fast path: `_G` has no metatable, so reading and setting string keys on it cannot
             // raise or invoke metamethods — swap each key in one hash probe and remember its slot

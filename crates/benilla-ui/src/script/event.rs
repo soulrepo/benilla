@@ -21,13 +21,13 @@ pub(super) fn fire_global(lua: &Lua, event: &str, args: &[ScriptValue]) {
 }
 
 /// Fire a frame's `OnEvent` with pre-converted Lua values; the walk has set `event`. Uses the
-/// zero-allocation fused VM fast path when not holding/profiling and `args.len() <= 12`.
+/// zero-allocation fused VM fast path when not holding/profiling, up to [`mlua::EVENT_ARGS`].
 pub(super) fn fire_event_handler_values(
     lua: &Lua,
     id: u32,
     args: &[Value],
 ) -> mlua::Result<()> {
-    if args.len() <= 12 && !super::host::holding(lua) && !super::handler_prof::armed() {
+    if args.len() <= mlua::EVENT_ARGS && !super::host::holding(lua) && !super::handler_prof::armed() {
         let outcome = super::origin::within(super::origin::Origin::Script, || {
             super::stdlib::with_capture(|| {
                 lua.call_frame_event(
