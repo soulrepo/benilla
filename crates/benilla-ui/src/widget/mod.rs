@@ -863,8 +863,11 @@ impl WidgetArena {
         if visible && kind != FrameKind::Frame {
             self.bump_paint_order();
         }
-        // Newly created frames start with `mouse_enabled = false`, so they cannot enter
-        // `mouse_pick_order` until `set_mouse_enabled(..., true)` is called.
+        // A kind whose constructor enables the mouse joins the pick here; any other joins when
+        // `set_mouse_enabled` enables it.
+        if visible && mouse_enabled_by_ctor(kind) {
+            self.bump_pick_order();
+        }
         handle
     }
 

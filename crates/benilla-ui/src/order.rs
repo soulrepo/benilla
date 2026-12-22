@@ -1471,6 +1471,19 @@ mod tests {
         assert_eq!(hit_test(&raised, |_| true), Some(btn));
     }
 
+    /// A Button's constructor enables its mouse (`0x778771`), so one created after the list was
+    /// cached takes clicks with no `EnableMouse` call; a plain frame leaves the list alone.
+    #[test]
+    fn a_new_button_joins_the_cached_mouse_pick_order() {
+        let mut a = WidgetArena::new();
+        a.create(FrameKind::Button, None, None);
+        let first = mouse_pick_order(&a);
+        a.create(FrameKind::Frame, None, None);
+        assert!(std::sync::Arc::ptr_eq(&first, &mouse_pick_order(&a)));
+        let late = a.create(FrameKind::Button, None, None);
+        assert!(mouse_pick_order(&a).iter().any(|&(h, _)| h == late));
+    }
+
     #[test]
     fn paint_traversal_omits_plain_frame_shells_and_title_regions() {
         let mut a = WidgetArena::new();
