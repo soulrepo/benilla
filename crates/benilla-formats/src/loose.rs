@@ -41,6 +41,8 @@ pub struct LooseIndex {
     data_canon: Option<PathBuf>,
     /// Every key asked, with its answer.
     answers: Mutex<HashMap<String, Option<LooseFile>>>,
+    /// Every key asked of a folder that stands outside the walks, by that folder ([`Self::beside`]).
+    beside: Mutex<HashMap<PathBuf, HashMap<String, Option<LooseFile>>>>,
     /// How many folders have been listed.
     listed: AtomicUsize,
 }
@@ -294,6 +296,30 @@ impl LooseIndex {
             .iter()
             .find_map(|walk| self.find(walk, &walk.root, "", &key));
         lock(&self.answers).entry(key).or_insert(answer).clone()
+    }
+
+    /// The answer for `key` in `root`, a folder that stands for one the walks leave out
+    /// (benilla's AddOns folder, for [`NEVER_INDEXED`]): what `open` gives the first time.
+    pub fn beside(
+        &self,
+        root: &Path,
+        key: &str,
+        open: impl FnOnce() -> Option<LooseFile>,
+    ) -> Option<LooseFile> {
+        if let Some(answer) = lock(&self.beside).get(root).and_then(|keys| keys.get(key)) {
+            return answer.clone();
+        }
+        let answer = open();
+        lock(&self.beside)
+            .entry(root.to_path_buf())
+            .or_default()
+            .insert(key.to_owned(), answer.clone());
+        answer
+    }
+
+    /// Ask every key of [`Self::beside`] again.
+    pub fn forget_beside(&self) {
+        lock(&self.beside).clear();
     }
 
     /// `0x646910(root, prefix)` asked for one key, `rest` being its part below `dir` (`rel` below

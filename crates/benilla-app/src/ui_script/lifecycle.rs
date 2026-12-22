@@ -269,8 +269,12 @@ fn install_addon_asset_resolvers(world: &mut World, script: &mut UiScript) {
     let font_loose = loose.clone();
     let movie_chain = chain.clone();
     let movie_loose = loose.clone();
+    // A UI load reads the AddOns folder as it is now, whether or not anything emptied the index.
+    if let Some(index) = &loose.install {
+        index.get().forget_beside();
+    }
     // `SetTexture` runs per frame in the addons that set an icon every `OnUpdate`: the probe
-    // keeps what it read of a file.
+    // keeps what it answered for a name.
     let probe = benilla_assets::SpriteProbe::default();
     script.set_texture_probe(Box::new(move |path| probe.found(&chain, &loose, path)));
     // Keyed by the path exactly as the region carries it, so a hit allocates nothing (this is

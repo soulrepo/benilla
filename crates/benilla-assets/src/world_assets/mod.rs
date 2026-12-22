@@ -216,10 +216,12 @@ pub fn sprite_found(chain: &Mutex<Chain>, loose: &LooseFiles, path: &str) -> boo
 /// `SetTexture`'s 1|nil probe ([`sprite_found`]), which keeps the size gate's answer for each
 /// resolved file it has read: an addon sets an icon from its `OnUpdate`, every frame. The host
 /// makes one probe per UI load, so an answer lasts that load and a `/reload` asks again; a file
-/// edited meanwhile is not read again. A file that will not read is asked again, and whether a
-/// name opens at all is asked each time, since the loose index can change.
+/// edited meanwhile is not read again. A file that will not read is asked again, and a name's
+/// answer lasts as long as the loose index that gave it.
 #[derive(Default)]
 pub struct SpriteProbe {
+    /// The answer by name as written, under the [`LooseIndexCell::generation`] beside them.
+    names: std::cell::RefCell<(u64, HashMap<String, bool>)>,
     /// The gate's answer by resolved file ([`source_key`]).
     gate: std::cell::RefCell<HashMap<String, bool>>,
     /// How many TGA headers [`Self::found`] has read.
@@ -229,39 +231,72 @@ pub struct SpriteProbe {
 impl SpriteProbe {
     /// See [`sprite_found`].
     pub fn found(&self, chain: &Mutex<Chain>, loose: &LooseFiles, path: &str) -> bool {
+        // With no index, nothing says when an answer has gone stale.
+        let Some(generation) = loose.install.as_ref().map(|cell| cell.generation()) else {
+            return self.ask(chain, loose, path).unwrap_or(false);
+        };
+        {
+            let mut names = self.names.borrow_mut();
+            if names.0 != generation {
+                *names = (generation, HashMap::new());
+            }
+            if let Some(&answer) = names.1.get(path) {
+                return answer;
+            }
+        }
+        let Some(answer) = self.ask(chain, loose, path) else {
+            return false;
+        };
+        self.names.borrow_mut().1.insert(path.to_owned(), answer);
+        answer
+    }
+
+    /// [`Self::found`] asked of the files, `None` for a no that a failed read had a part in.
+    fn ask(&self, chain: &Mutex<Chain>, loose: &LooseFiles, path: &str) -> Option<bool> {
         let open = loose_open_for(path, LooseOpen::Index);
         let candidates = sprite_candidates(path);
         // The loose files first, outside the chain's lock.
         let hits: Vec<Option<LooseFile>> = candidates.iter().map(|c| loose.find(c, open)).collect();
-        candidates.iter().zip(hits).any(|(candidate, hit)| {
+        let mut read_all = true;
+        for (candidate, hit) in candidates.iter().zip(hits) {
             let opens = hit.is_some() || chain.lock_recover().contains(candidate);
-            if !opens || !is_tga_name(candidate) {
-                return opens;
+            if !opens {
+                continue;
+            }
+            if !is_tga_name(candidate) {
+                return Some(true);
             }
             let key = match &hit {
                 Some(file) => source_key(file),
                 None => format!("chain:{candidate}"),
             };
-            self.gate(&key, candidate, || match hit {
+            match self.gate(&key, candidate, || match hit {
                 Some(file) => file.read_prefix(TGA_GATE_PREFIX),
                 None => chain.lock_recover().read_file(candidate).ok(),
-            })
-        })
+            }) {
+                Some(true) => return Some(true),
+                Some(false) => {}
+                None => read_all = false,
+            }
+        }
+        read_all.then_some(false)
     }
 
     /// Whether a `.tga` candidate makes a texture, from the bytes `read` gives, for the resolved
-    /// file `key` names.
-    fn gate(&self, key: &str, candidate: &str, read: impl FnOnce() -> Option<Vec<u8>>) -> bool {
+    /// file `key` names; `None` when it will not read.
+    fn gate(
+        &self,
+        key: &str,
+        candidate: &str,
+        read: impl FnOnce() -> Option<Vec<u8>>,
+    ) -> Option<bool> {
         if let Some(&answer) = self.gate.borrow().get(key) {
-            return answer;
+            return Some(answer);
         }
         self.header_reads.set(self.header_reads.get() + 1);
-        let Some(bytes) = read() else {
-            return false;
-        };
-        let answer = makes_texture(candidate, &bytes);
+        let answer = makes_texture(candidate, &read()?);
         self.gate.borrow_mut().insert(key.to_string(), answer);
-        answer
+        Some(answer)
     }
 }
 
@@ -433,7 +468,8 @@ pub fn file_texture_rgba(
 /// reference's resolver (`0x647e60`) answers from its index of the install (`0x647f89`) before the
 /// chain (`0x648116`): the install's index for any path, and benilla's AddOns folder for an
 /// `Interface\AddOns\` path ([`loose_addon_file`]), which stands in for the install's by a
-/// written deviation (`benilla-app`'s `ui_script::addons::root`).
+/// written deviation (`benilla-app`'s `ui_script::addons::root`). The reference's index holds the
+/// AddOns files too, so an answer from the folder is kept as long as the install's index is.
 #[derive(Clone, Default)]
 pub struct LooseFiles {
     /// benilla's AddOns folder, or `None` (always under `$WOW_CAPTURE`).
@@ -469,11 +505,12 @@ impl LooseFiles {
         }
         let norm = normalize_path(path);
         if norm.starts_with(ADDONS_PREFIX) {
-            return self
-                .addons
-                .as_deref()
-                .and_then(|root| loose_addon_file(root, &norm))
-                .map(LooseFile::Plain);
+            let root = self.addons.as_deref()?;
+            let ask = || loose_addon_file(root, &norm).map(LooseFile::Plain);
+            return match &install {
+                Some(ix) => ix.beside(root, &norm, ask),
+                None => ask(),
+            };
         }
         install.as_ref().and_then(|ix| ix.get(&norm))
     }
@@ -1846,20 +1883,21 @@ mod tests {
             bytes.cloned()
         };
         for _ in 0..3 {
-            assert!(probe.gate("loose", tga, || read(Some(&good))));
+            assert_eq!(probe.gate("loose", tga, || read(Some(&good))), Some(true));
         }
         assert_eq!(reads.get(), 1, "the same file answered from the memo");
         assert_eq!(probe.header_reads.get(), 1);
 
         // Another resolved file under the same name is its own question: the chain's copy, once a
         // loose one shadows it, or the other way round.
-        assert!(!probe.gate("chain", tga, || read(Some(&refused_tga(3, 8, &[])))));
-        assert!(!probe.gate("chain", tga, || read(Some(&good))));
+        let bad = refused_tga(3, 8, &[]);
+        assert_eq!(probe.gate("chain", tga, || read(Some(&bad))), Some(false));
+        assert_eq!(probe.gate("chain", tga, || read(Some(&good))), Some(false));
         assert_eq!(reads.get(), 2);
 
         // A file that will not read says no and is asked again.
-        assert!(!probe.gate("gone", tga, || read(None)));
-        assert!(probe.gate("gone", tga, || read(Some(&good))));
+        assert_eq!(probe.gate("gone", tga, || read(None)), None);
+        assert_eq!(probe.gate("gone", tga, || read(Some(&good))), Some(true));
         assert_eq!(reads.get(), 4);
     }
 
@@ -1885,5 +1923,41 @@ mod tests {
         }
         // One read each of the two files, and none of a name that is not there.
         assert_eq!(probe.header_reads.get(), 2);
+    }
+
+    /// With the install's index, an addon file's answer lasts as long as the index: a file added
+    /// or taken away is seen once the index is emptied, by the open and by the probe alike.
+    #[test]
+    fn an_addon_files_answer_lasts_as_long_as_the_index() {
+        let data = benilla_formats::wow_data_or_skip!();
+        let chain = Mutex::new(Chain::open(&data).expect("open the chain"));
+        let install = Tree::new("lasting-install");
+        std::fs::create_dir_all(install.0.join("Data")).unwrap();
+        let addons = Tree::new("lasting");
+        let dir = addons.0.join("Foo");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("Old.blp"), tiny_blp(8, 8, 1)).unwrap();
+        let root = install.0.clone();
+        let cell = Arc::new(LooseIndexCell::new(move || {
+            LooseIndex::build(Some(&root), &root.join("Data"))
+        }));
+        let loose = LooseFiles {
+            addons: Some(addons.0.clone()),
+            install: Some(cell.clone()),
+        };
+        let probe = SpriteProbe::default();
+        let found = |name: &str| {
+            let path = format!("Interface\\AddOns\\Foo\\{name}");
+            let probed = probe.found(&chain, &loose, &path);
+            let opened = loose.find(&format!("{path}.blp"), LooseOpen::Index);
+            assert_eq!(probed, opened.is_some(), "{name}: the probe and the open");
+            probed
+        };
+        assert!(found("Old") && !found("New"));
+        std::fs::write(dir.join("New.blp"), tiny_blp(8, 8, 2)).unwrap();
+        std::fs::remove_file(dir.join("Old.blp")).unwrap();
+        assert!(found("Old") && !found("New"), "the index stands");
+        cell.clear();
+        assert!(!found("Old") && found("New"));
     }
 }
