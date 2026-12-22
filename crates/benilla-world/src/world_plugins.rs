@@ -2,10 +2,16 @@
 //! order is the client's own, so the client and `benilla-worldview` stay diffable.
 
 use avian3d::prelude::*;
-use bevy::app::PluginGroupBuilder;
+use bevy::app::{MainScheduleOrder, PluginGroupBuilder};
+use bevy::ecs::schedule::ScheduleLabel;
 use bevy::prelude::*;
 
 use benilla_assets::materials::{TerrainMaterial, WowModelMaterial};
+
+/// Physics' own place in the frame, right before `PostUpdate`: in `PostUpdate` itself its systems
+/// would run in no declared order against the ones that read or write what they touch.
+#[derive(ScheduleLabel, Debug, Clone, PartialEq, Eq, Hash)]
+struct PhysicsFrame;
 
 /// The engine in one group; nothing in it may reach for a server, a player or a UI.
 pub struct WorldPlugins;
@@ -19,14 +25,14 @@ impl PluginGroup for WorldPlugins {
             .add(MaterialPlugin::<TerrainMaterial>::default())
             .add(MaterialPlugin::<WowModelMaterial>::default())
             // Physics (avian3d): colliders, their BVH and the shape-casts of controller and picker.
-            // With all dynamics/solver/contact plugins disabled below, running on `PostUpdate`
+            // With all dynamics/solver/contact plugins disabled below, running on [`PhysicsFrame`]
             // keeps `FixedMain` empty (avoiding 64 Hz fixed-schedule overhead) and delivers
             // streamed colliders to the spatial trees on the same frame. `WOW_PHYS_HZ` restores
             // the `FixedPostUpdate` schedule as a measurement lever.
             .add_group(if std::env::var_os("WOW_PHYS_HZ").is_some() {
                 PhysicsPlugins::default()
             } else {
-                PhysicsPlugins::new(PostUpdate)
+                PhysicsPlugins::new(PhysicsFrame)
             })
             // No contact pipeline: nothing reads a contact (the player is a shape-cast controller,
             // units carry no colliders), and trimesh pairs against terrain tiles cost whole ticks.
@@ -166,6 +172,10 @@ impl Plugin for WorldFoundation {
         {
             app.add_systems(Last, crate::dev_state::count_still_inputs);
         }
+        app.init_schedule(PhysicsFrame);
+        app.world_mut()
+            .resource_mut::<MainScheduleOrder>()
+            .insert_before(PostUpdate, PhysicsFrame);
         // No pre-step transform propagation and reactive `GlobalTransform -> Position/Rotation`
         // sync: avian's built-in `transform_to_position` scans every static terrain/WMO/doodad
         // collider every tick calling `compute_transform()`. With `transform_to_position: false`,
@@ -189,12 +199,12 @@ impl Plugin for WorldFoundation {
                 );
             } else {
                 app.add_systems(
-                    PostUpdate,
+                    PhysicsFrame,
                     sync_changed_collider_transforms
                         .in_set(avian3d::physics_transform::PhysicsTransformSystems::TransformToPosition),
                 );
                 app.configure_sets(
-                    PostUpdate,
+                    PhysicsFrame,
                     PhysicsSystems::StepSimulation.run_if(physics_step_needed),
                 );
             }

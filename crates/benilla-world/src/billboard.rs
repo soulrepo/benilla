@@ -652,9 +652,12 @@ impl Plugin for BillboardPlugin {
                 // The collapsed-rig world pass, between the joint rewrite and the card facing:
                 // cards on a unit's billboard-bone anchor read the replaced frame.
                 crate::rig_anim::finalize_rig_worlds,
-                // Read this frame's frustum so off-frustum cards skip scale/bob/facing writes
-                // without 1-frame pop-in when rotating back into view.
-                face_billboards.after(VisibilitySystems::UpdateFrusta),
+                // Read this frame's frustum, bounds and hidden verdicts so off-frustum cards skip
+                // scale/bob/facing writes without 1-frame pop-in when rotating back into view.
+                face_billboards
+                    .after(VisibilitySystems::UpdateFrusta)
+                    .after(VisibilitySystems::CalculateBounds)
+                    .after(crate::exterior_cull::ExteriorCullSet),
             )
                 .chain()
                 .in_set(BillboardPlace),
