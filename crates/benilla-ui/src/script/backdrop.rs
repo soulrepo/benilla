@@ -609,8 +609,33 @@ pub(crate) fn set_color(
     }
 }
 
+/// The frames whose rect was stored since the backdrops last answered ([`after_resolve`]).
+#[derive(Clone, Default)]
+pub(crate) struct Stored {
+    frames: Vec<FrameHandle>,
+    /// More were stored than [`Self::MOST`], so any frame may have been.
+    any: bool,
+    /// The space and size threshold the backdrops last answered under.
+    under: Option<(layout::LayoutSpace, f64)>,
+}
+
+impl Stored {
+    const MOST: usize = 4096;
+
+    /// Frame `fh`'s rect was stored anew.
+    #[inline]
+    pub(crate) fn note(&mut self, fh: FrameHandle) {
+        if self.frames.len() < Self::MOST {
+            self.frames.push(fh);
+        } else {
+            self.any = true;
+        }
+    }
+}
+
 /// After a resolve: re-run the texcoords of every backdrop whose frame rect changed size, as the
 /// rect application `0x76b580` calls `0x77f0c0` (at `0x76b61e`); a move alone re-runs nothing.
+/// Only a frame whose rect was stored can have changed, unless the space itself did.
 pub(crate) fn after_resolve(model: &mut Model) {
     let eps = model.size_eps();
     let space = model.layout_space();
@@ -618,19 +643,42 @@ pub(crate) fn after_resolve(model: &mut Model) {
         backdrops,
         frame_rects,
         region_data,
+        rects_stored: stored,
         ..
     } = model;
-    for (fh, inst) in backdrops.iter_mut() {
+    let mut answer = |fh: &FrameHandle, inst: &mut Installed| {
         let Some(rect) = frame_rects.get(fh).map(|&r| space.rect_to_root(r)) else {
-            continue;
+            return false;
         };
         if inst
             .ran_for
             .is_some_and(|prev| !layout::size_changed(prev, rect, eps))
         {
-            continue;
+            return false;
         }
         rerun(inst, region_data, rect);
+        true
+    };
+    if std::mem::take(&mut stored.any) || stored.under.replace((space, eps)) != Some((space, eps)) {
+        stored.frames.clear();
+        for (fh, inst) in backdrops.iter_mut() {
+            answer(fh, inst);
+        }
+        return;
+    }
+    for fh in stored.frames.drain(..) {
+        if let Some(inst) = backdrops.get_mut(&fh) {
+            answer(&fh, inst);
+        }
+    }
+    if super::layout::layout_verify_enabled() {
+        for (fh, inst) in backdrops.iter_mut() {
+            assert!(
+                !answer(fh, inst),
+                "WOW_LAYOUT_VERIFY: a frame changed size without its store noted, so its \
+                 backdrop kept the old texcoords"
+            );
+        }
     }
 }
 

@@ -1238,6 +1238,7 @@ pub(super) fn try_fast_move_anchored_frame(model: &mut Model, root: FrameHandle)
             let old = model.frame_rects.get(&fh).copied();
             if !opt_rect_bits_eq(old, Some(rect)) {
                 model.frame_rects.insert(fh, rect);
+                model.rects_stored.note(fh);
                 model.paint_dirty_frames.push(fh);
                 if let Some(f) = model.arena.frame(fh) {
                     moved_strata |= 1 << f.strata.index();
@@ -1477,6 +1478,7 @@ impl UiScript {
             pending_size_changed,
             texture_size_probe,
             rects_moved,
+            rects_stored,
             layout_force,
             layout_screen,
             layout_unsettled,
@@ -1898,6 +1900,7 @@ impl UiScript {
                         let old = resolved.get(&h).copied();
                         if !opt_rect_bits_eq(old, Some(r)) {
                             resolved.insert(h, r);
+                            rects_stored.note(h);
                             paint_dirty_frames.push(h);
                             state_hash ^= node_rect_hash(id, old) ^ node_rect_hash(id, Some(r));
                             if moved_sample_len < moved_sample.len() {

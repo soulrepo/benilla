@@ -395,6 +395,8 @@ pub(crate) struct Model {
     /// Each frame's backdrop plate (`<Backdrop>` or `SetBackdrop`, the client's `frame+0x1ac`):
     /// its spec and the nine Texture regions it built.
     pub(crate) backdrops: FastHashMap<FrameHandle, backdrop::Installed>,
+    /// The frames whose rect was stored since the backdrops last answered.
+    pub(crate) rects_stored: backdrop::Stored,
     /// The own font of each EditBox, MessageFrame and ScrollingMessageFrame whose XML made one
     /// (`+0x300`, `+0x320`, `+0x338`; [`super::font_block::own_font`]).
     pub(crate) own_fonts: FastHashMap<FrameHandle, super::font::FontId>,
@@ -1511,6 +1513,7 @@ impl Model {
             paint_cache: super::extract::PaintCache::default(),
             texels: super::texel::Texels::default(),
             backdrops: FastHashMap::default(),
+            rects_stored: backdrop::Stored::default(),
             own_fonts: FastHashMap::default(),
             simple_html: simplehtml::SimpleHtmlStates::new(),
             fonts: super::font::Fonts::default(),
