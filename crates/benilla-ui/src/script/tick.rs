@@ -35,6 +35,22 @@ impl UiScript {
     pub fn fire_event(&mut self, event: &str, args: Vec<ScriptValue>) {
         fire_event_into(&self.lua, event, args);
     }
+
+    /// Whether at least one frame is currently registered for `event`.
+    #[inline]
+    pub fn has_event_listeners(&self, event: &str) -> bool {
+        self.model_ref()
+            .event_to_frames
+            .get(event)
+            .is_some_and(|l| !l.is_empty())
+    }
+
+    /// Zero-allocation fast path for firing a single-string-argument event (e.g. `UNIT_HEALTH`,
+    /// `UNIT_AURA`, `UNIT_MANA` with `arg1 = unit_token`).
+    #[track_caller]
+    pub fn fire_event_str(&mut self, event: &str, arg1: &str) {
+        fire_event_one_str_into(&self.lua, event, arg1);
+    }
 }
 
 impl Model {
@@ -349,6 +365,75 @@ pub(crate) fn fire_event_into(lua: &Lua, event: &str, args: Vec<ScriptValue>) {
         // The successor is read before the handler runs (`0x703ee8`). A saved next the previous
         // handler unregistered still runs, and its zeroed link ends the walk. Check `hint_pos` in
         // O(1) before falling back to a linear scan if a listener mutated the registration list.
+        let (next, next_pos) = match model.event_to_frames.get(event) {
+            Some(l) => {
+                let pos = if l.get(hint_pos) == Some(&h) {
+                    Some(hint_pos)
+                } else {
+                    l.iter().position(|&x| x == h)
+                };
+                match pos {
+                    Some(p) => (l.get(p + 1).copied(), p + 1),
+                    None => (None, 0),
+                }
+            }
+            None => (None, 0),
+        };
+        let id = model.frame_id(h);
+        drop(model);
+        if let Err(e) = event::fire_event_handler_values(lua, id, &lua_args) {
+            model_mut().record_lua_error(&e);
+        }
+        at = next;
+        hint_pos = next_pos;
+    }
+    if let Some(saved) = saved {
+        let _ = globals.set("event", saved);
+    }
+}
+
+/// Single-string-arg fast path of [`fire_event_into`]: avoids `Vec<ScriptValue>`, `String`, and
+/// `Vec<mlua::Value>` heap allocations on every unit field event in a 40-man raid.
+#[track_caller]
+pub(crate) fn fire_event_one_str_into(lua: &Lua, event: &str, arg1: &str) {
+    super::origin::check(event, Some(lua));
+    let model_mut = || lua.app_data_mut::<Model>().expect("model app_data set");
+    let mut at = {
+        let model = model_mut();
+        model
+            .event_to_frames
+            .get(event)
+            .and_then(|l| l.first().copied())
+    };
+    if at.is_none() {
+        return;
+    }
+    if super::host::holding(lua) {
+        super::calls::hold(
+            lua,
+            super::calls::Held::Event(event.to_string(), vec![ScriptValue::Str(arg1.to_string())]),
+        );
+        return;
+    }
+    let globals = lua.globals();
+    let saved = globals.get::<mlua::Value>("event").ok();
+    if let Ok(name) = lua.create_string(event) {
+        let _ = globals.set("event", name);
+    }
+    let arg_val = match lua.create_string(arg1) {
+        Ok(s) => mlua::Value::String(s),
+        Err(e) => {
+            model_mut().record_lua_error(&e);
+            if let Some(saved) = saved {
+                let _ = globals.set("event", saved);
+            }
+            return;
+        }
+    };
+    let lua_args = [arg_val];
+    let mut hint_pos = 0usize;
+    while let Some(h) = at {
+        let mut model = model_mut();
         let (next, next_pos) = match model.event_to_frames.get(event) {
             Some(l) => {
                 let pos = if l.get(hint_pos) == Some(&h) {

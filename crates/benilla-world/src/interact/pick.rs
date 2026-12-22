@@ -520,6 +520,197 @@ pub fn ray_posed_mesh(
     )
 }
 
+/// Per-bone local-space position AABB for one skinned mesh: the convex hull of every vertex
+/// influenced by `bone` with positive weight.
+#[derive(Clone, Copy)]
+struct BoneBound {
+    bone: u16,
+    min: Vec3,
+    max: Vec3,
+}
+
+/// Cached pre-skinning bounds for one skinned `Mesh` asset, enabling O(bones) AABB rejection
+/// before touching any vertices in [`ray_posed_mesh_rows`].
+struct SkinnedMeshBounds {
+    bones: Box<[BoneBound]>,
+    /// False if any vertex has negative weights, weights summing > 1.005, or non-finite inputs.
+    can_bound: bool,
+    /// True if any vertex's active weights sum < 0.9999 (so the zero origin enters its convex hull).
+    has_sub_unit_weight: bool,
+    has_normals: bool,
+    max_normal_len: f32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct MeshBoundKey {
+    mesh_id: AssetId<Mesh>,
+    pos_ptr: usize,
+    pos_len: usize,
+    jnt_ptr: usize,
+    wgt_ptr: usize,
+    nrm_ptr: usize,
+    nrm_len: usize,
+    sample_pos: [[u32; 3]; 3],
+    sample_jnt: [[u16; 4]; 3],
+}
+
+fn mesh_bound_key(
+    mesh_id: AssetId<Mesh>,
+    positions: &[[f32; 3]],
+    joints: &[[u16; 4]],
+    weights: &[[f32; 4]],
+    normals: Option<&[[f32; 3]]>,
+) -> MeshBoundKey {
+    let last = positions.len() - 1;
+    let mid = positions.len() / 2;
+    let idxs = [0, mid, last];
+    let sample_pos = idxs.map(|i| {
+        let p = positions[i];
+        [p[0].to_bits(), p[1].to_bits(), p[2].to_bits()]
+    });
+    let sample_jnt = idxs.map(|i| joints.get(i).copied().unwrap_or([0; 4]));
+    let (nrm_ptr, nrm_len) = normals.map_or((0, 0), |n| (n.as_ptr() as usize, n.len()));
+    MeshBoundKey {
+        mesh_id,
+        pos_ptr: positions.as_ptr() as usize,
+        pos_len: positions.len(),
+        jnt_ptr: joints.as_ptr() as usize,
+        wgt_ptr: weights.as_ptr() as usize,
+        nrm_ptr,
+        nrm_len,
+        sample_pos,
+        sample_jnt,
+    }
+}
+
+fn build_skinned_mesh_bounds(
+    positions: &[[f32; 3]],
+    joints: &[[u16; 4]],
+    weights: &[[f32; 4]],
+    normals: Option<&[[f32; 3]]>,
+) -> SkinnedMeshBounds {
+    let mut bones: Vec<BoneBound> = Vec::new();
+    let mut can_bound = true;
+    let mut has_sub_unit_weight = false;
+
+    for ((p, j), w) in positions.iter().zip(joints.iter()).zip(weights.iter()) {
+        let pos = Vec3::new(p[0], p[1], p[2]);
+        if !pos.is_finite() {
+            can_bound = false;
+            break;
+        }
+        let mut wsum = 0.0f32;
+        for k in 0..4 {
+            let s = w[k];
+            if !s.is_finite() || s < 0.0 {
+                can_bound = false;
+                break;
+            }
+            if s > 0.0 {
+                wsum += s;
+                let bone = j[k];
+                if let Some(bb) = bones.iter_mut().find(|bb| bb.bone == bone) {
+                    bb.min = bb.min.min(pos);
+                    bb.max = bb.max.max(pos);
+                } else {
+                    bones.push(BoneBound {
+                        bone,
+                        min: pos,
+                        max: pos,
+                    });
+                }
+            }
+        }
+        if !can_bound {
+            break;
+        }
+        if wsum > 1.005 {
+            can_bound = false;
+            break;
+        }
+        if wsum < 0.9999 {
+            has_sub_unit_weight = true;
+        }
+    }
+
+    let (has_normals, max_normal_len) = match normals {
+        Some(ns) if ns.len() == positions.len() => {
+            let mut max_sq = 0.0f32;
+            let mut ok = true;
+            for n in ns {
+                let sq = n[0] * n[0] + n[1] * n[1] + n[2] * n[2];
+                if !sq.is_finite() {
+                    ok = false;
+                    break;
+                }
+                max_sq = max_sq.max(sq);
+            }
+            if !ok {
+                can_bound = false;
+                (true, 1.0)
+            } else {
+                (true, max_sq.sqrt())
+            }
+        }
+        _ => (false, 0.0),
+    };
+
+    if bones.is_empty() {
+        can_bound = false;
+    }
+
+    SkinnedMeshBounds {
+        bones: bones.into_boxed_slice(),
+        can_bound,
+        has_sub_unit_weight,
+        has_normals,
+        max_normal_len,
+    }
+}
+
+fn with_skinned_mesh_bounds<R>(
+    mesh_id: AssetId<Mesh>,
+    positions: &[[f32; 3]],
+    joints: &[[u16; 4]],
+    weights: &[[f32; 4]],
+    normals: Option<&[[f32; 3]]>,
+    f: impl FnOnce(&SkinnedMeshBounds) -> R,
+) -> R {
+    thread_local! {
+        static CACHE: std::cell::RefCell<bevy::platform::collections::HashMap<MeshBoundKey, SkinnedMeshBounds>> =
+            std::cell::RefCell::new(bevy::platform::collections::HashMap::default());
+    }
+    let key = mesh_bound_key(mesh_id, positions, joints, weights, normals);
+    CACHE.with(|cell| {
+        let mut map = cell.borrow_mut();
+        if !map.contains_key(&key) {
+            if map.len() >= 4096 {
+                map.clear();
+            }
+            let built = build_skinned_mesh_bounds(positions, joints, weights, normals);
+            map.insert(key, built);
+        }
+        f(map.get(&key).expect("just inserted"))
+    })
+}
+
+/// Transform a bone's local AABB through its 3×4 rig-relative matrix rows (Arvo's method).
+#[inline]
+fn transform_bone_aabb(r0: [f32; 4], r1: [f32; 4], r2: [f32; 4], min: Vec3, max: Vec3) -> (Vec3, Vec3) {
+    let c = (min + max) * 0.5;
+    let e = (max - min) * 0.5;
+    let cx = r0[0] * c.x + r0[1] * c.y + r0[2] * c.z + r0[3];
+    let cy = r1[0] * c.x + r1[1] * c.y + r1[2] * c.z + r1[3];
+    let cz = r2[0] * c.x + r2[1] * c.y + r2[2] * c.z + r2[3];
+    let ex = r0[0].abs() * e.x + r0[1].abs() * e.y + r0[2].abs() * e.z;
+    let ey = r1[0].abs() * e.x + r1[1].abs() * e.y + r1[2].abs() * e.z;
+    let ez = r2[0].abs() * e.x + r2[1].abs() * e.y + r2[2].abs() * e.z;
+    (
+        Vec3::new(cx - ex, cy - ey, cz - ez),
+        Vec3::new(cx + ex, cy + ey, cz + ez),
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn ray_posed_mesh_rows(
     mesh_assets: &Assets<Mesh>,
@@ -560,12 +751,86 @@ fn ray_posed_mesh_rows(
         );
         return None;
     };
-    let normals = match mesh.attribute(Mesh::ATTRIBUTE_NORMAL) {
-        Some(VertexAttributeValues::Float32x3(n)) if inflate => Some(n),
-        _ if inflate => return None, // can't build the halo without normals
+    let all_normals = match mesh.attribute(Mesh::ATTRIBUTE_NORMAL) {
+        Some(VertexAttributeValues::Float32x3(n)) if n.len() == positions.len() => Some(n.as_slice()),
         _ => None,
     };
+    let normals = if inflate {
+        Some(all_normals?) // can't build the halo without normals
+    } else {
+        None
+    };
     let bone_count = rows.len() / 3;
+    let local_origin = origin - rig_origin;
+
+    // Pre-skinning O(bones) AABB reject: transform each referenced bone's cached local AABB by
+    // its 3×4 row. Because each vertex's skinned position is a convex combination of its bone
+    // transforms (plus origin if weights sum < 1 or a bone index is out of range), any ray that
+    // misses the union box (or enters past `max_t`) cannot hit any triangle and skips skinning.
+    let (pre_rejected, halo_pad, has_normals) = with_skinned_mesh_bounds(
+        mesh_id,
+        positions,
+        joints,
+        weights,
+        all_normals,
+        |bounds| {
+            if !bounds.can_bound {
+                return (false, None, bounds.has_normals);
+            }
+            let mut pre_min = Vec3::splat(f32::INFINITY);
+            let mut pre_max = Vec3::splat(f32::NEG_INFINITY);
+            let mut max_rx_sq = 0.0f32;
+            let mut max_ry_sq = 0.0f32;
+            let mut max_rz_sq = 0.0f32;
+            let mut include_origin = bounds.has_sub_unit_weight;
+            for b in bounds.bones.iter() {
+                let idx = b.bone as usize;
+                if idx < bone_count {
+                    let base = 3 * idx;
+                    let r0 = rows[base];
+                    let r1 = rows[base + 1];
+                    let r2 = rows[base + 2];
+                    let (bmin_b, bmax_b) = transform_bone_aabb(r0, r1, r2, b.min, b.max);
+                    pre_min = pre_min.min(bmin_b);
+                    pre_max = pre_max.max(bmax_b);
+                    max_rx_sq = max_rx_sq.max(r0[0] * r0[0] + r0[1] * r0[1] + r0[2] * r0[2]);
+                    max_ry_sq = max_ry_sq.max(r1[0] * r1[0] + r1[1] * r1[1] + r1[2] * r1[2]);
+                    max_rz_sq = max_rz_sq.max(r2[0] * r2[0] + r2[1] * r2[1] + r2[2] * r2[2]);
+                } else {
+                    include_origin = true;
+                }
+            }
+            if include_origin {
+                pre_min = pre_min.min(Vec3::ZERO);
+                pre_max = pre_max.max(Vec3::ZERO);
+            }
+            if !pre_min.is_finite() || !pre_max.is_finite() {
+                return (false, None, bounds.has_normals);
+            }
+            let eps = (pre_max - pre_min) * 1e-4 + Vec3::splat(1e-3);
+            pre_min -= eps;
+            pre_max += eps;
+            let pad = Vec3::new(max_rx_sq.sqrt(), max_ry_sq.sqrt(), max_rz_sq.sqrt())
+                * (bounds.max_normal_len * 1.02)
+                + Vec3::splat(0.01);
+            if inflate {
+                let hit = ray_aabb(local_origin, dir, pre_min - pad, pre_max + pad)
+                    .is_some_and(|t| t < max_t);
+                (!hit, Some(pad), bounds.has_normals)
+            } else {
+                if let Some(flag) = halo_possible.as_deref_mut() {
+                    *flag = bounds.has_normals
+                        && ray_aabb(local_origin, dir, pre_min - pad, pre_max + pad).is_some();
+                }
+                let hit = ray_aabb(local_origin, dir, pre_min, pre_max).is_some_and(|t| t < max_t);
+                (!hit, Some(pad), bounds.has_normals)
+            }
+        },
+    );
+    if pre_rejected {
+        return None;
+    }
+
     // Skin each vertex directly in rig-relative space using the 3×4 rows while accumulating the
     // skinned AABB for a fast pre-triangle reject.
     scratch.clear();
@@ -635,17 +900,19 @@ fn ray_posed_mesh_rows(
         bmax = bmax.max(v);
         scratch.push(v);
     }
-    let local_origin = origin - rig_origin;
     if let Some(flag) = halo_possible.as_deref_mut() {
-        // Conservative upper bound on `|R * n|` for unit normals across any blended bone in this
-        // rig; if the ray misses `[bmin - pad, bmax + pad]`, Pass 2 (`inflate = true`) cannot hit
-        // this mesh and skips re-skinning it completely.
-        let mut max_row_sq = 0.0f32;
-        for r in rows {
-            max_row_sq = max_row_sq.max(r[0] * r[0] + r[1] * r[1] + r[2] * r[2]);
+        if !has_normals {
+            *flag = false;
+        } else {
+            let pad = halo_pad.unwrap_or_else(|| {
+                let mut max_row_sq = 0.0f32;
+                for r in rows {
+                    max_row_sq = max_row_sq.max(r[0] * r[0] + r[1] * r[1] + r[2] * r[2]);
+                }
+                Vec3::splat(max_row_sq.sqrt() * 1.05 + 0.01)
+            });
+            *flag = ray_aabb(local_origin, dir, bmin - pad, bmax + pad).is_some();
         }
-        let pad = Vec3::splat(max_row_sq.sqrt() * 1.05 + 0.01);
-        *flag = ray_aabb(local_origin, dir, bmin - pad, bmax + pad).is_some();
     }
     let entry = ray_aabb(local_origin, dir, bmin, bmax)?;
     if entry >= max_t {
@@ -1147,5 +1414,158 @@ mod tests {
             .expect("the pivot-centred card must be hit where it draws");
         assert!((hit.distance - 8.0).abs() < 1e-4);
         assert!(hit.point.abs_diff_eq(Vec3::ZERO, 1e-4));
+    }
+
+    fn skinned_tri_mesh(
+        positions: Vec<[f32; 3]>,
+        joints: Vec<[u16; 4]>,
+        weights: Vec<[f32; 4]>,
+        normals: Option<Vec<[f32; 3]>>,
+    ) -> Mesh {
+        let mut m = Mesh::new(
+            bevy::mesh::PrimitiveTopology::TriangleList,
+            bevy::asset::RenderAssetUsages::MAIN_WORLD,
+        );
+        m.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
+        m.insert_attribute(
+            benilla_assets::ATTRIBUTE_WOW_JOINT_INDEX,
+            VertexAttributeValues::Uint16x4(joints),
+        );
+        m.insert_attribute(benilla_assets::ATTRIBUTE_WOW_JOINT_WEIGHT, weights);
+        if let Some(n) = normals {
+            m.insert_attribute(Mesh::ATTRIBUTE_NORMAL, n);
+        }
+        m.insert_indices(Indices::U16(vec![0, 1, 2]));
+        m
+    }
+
+    #[test]
+    fn ray_posed_mesh_pre_skin_reject_skips_skinning_and_tracks_halo() {
+        let mut meshes = Assets::<Mesh>::default();
+        let mesh = skinned_tri_mesh(
+            vec![[-1.0, 0.0, -1.0], [1.0, 0.0, -1.0], [0.0, 0.0, 1.0]],
+            vec![[0, 0, 0, 0]; 3],
+            vec![[1.0, 0.0, 0.0, 0.0]; 3],
+            Some(vec![[1.0, 0.0, 0.0]; 3]),
+        );
+        let id = meshes.add(mesh).id();
+        // Bone 0 identity at y = -10.
+        let rows = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, -10.0],
+            [0.0, 0.0, 1.0, 0.0],
+        ];
+        let mut scratch = Vec::new();
+        let mut halo = false;
+        // Far miss: rejected before skinning (scratch stays empty), halo_possible = false.
+        let hit = ray_posed_mesh_rows(
+            &meshes,
+            id,
+            Vec3::ZERO,
+            &rows,
+            Vec3::new(5.0, 0.0, 0.0),
+            Vec3::NEG_Y,
+            false,
+            f32::INFINITY,
+            &mut scratch,
+            Some(&mut halo),
+        );
+        assert!(hit.is_none());
+        assert!(scratch.is_empty(), "pre-skinning reject must skip skinning");
+        assert!(!halo);
+
+        // Near miss inside +X halo (x = 1.5): Pass 1 skips skinning but sets halo_possible = true.
+        let hit = ray_posed_mesh_rows(
+            &meshes,
+            id,
+            Vec3::ZERO,
+            &rows,
+            Vec3::new(1.5, 0.0, 0.0),
+            Vec3::NEG_Y,
+            false,
+            f32::INFINITY,
+            &mut scratch,
+            Some(&mut halo),
+        );
+        assert!(hit.is_none());
+        assert!(scratch.is_empty());
+        assert!(halo);
+
+        // Pass 2 (inflate = true) hits the +X halo at t = 10.
+        let hit = ray_posed_mesh_rows(
+            &meshes,
+            id,
+            Vec3::ZERO,
+            &rows,
+            Vec3::new(1.5, 0.0, 0.0),
+            Vec3::NEG_Y,
+            true,
+            f32::INFINITY,
+            &mut scratch,
+            None,
+        );
+        assert!((hit.expect("halo hit") - 10.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn ray_posed_mesh_multi_bone_and_sub_unit_weight_hits() {
+        let mut meshes = Assets::<Mesh>::default();
+        // Blended 50/50 between bone 0 (x=-4) and bone 1 (x=+4) -> triangle lands at x=0, y=-8.
+        let mesh = skinned_tri_mesh(
+            vec![[-1.0, 0.0, -1.0], [1.0, 0.0, -1.0], [0.0, 0.0, 1.0]],
+            vec![[0, 1, 0, 0]; 3],
+            vec![[0.5, 0.5, 0.0, 0.0]; 3],
+            None,
+        );
+        let id = meshes.add(mesh).id();
+        let rows = [
+            [1.0, 0.0, 0.0, -4.0],
+            [0.0, 1.0, 0.0, -8.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [1.0, 0.0, 0.0, 4.0],
+            [0.0, 1.0, 0.0, -8.0],
+            [0.0, 0.0, 1.0, 0.0],
+        ];
+        let mut scratch = Vec::new();
+        let hit = ray_posed_mesh_rows(
+            &meshes,
+            id,
+            Vec3::ZERO,
+            &rows,
+            Vec3::ZERO,
+            Vec3::NEG_Y,
+            false,
+            f32::INFINITY,
+            &mut scratch,
+            None,
+        );
+        assert!((hit.expect("blended hit") - 8.0).abs() < 1e-4);
+
+        // Sub-unit weight (0.5 on bone 0 at y=-10) pulls vertices halfway to origin (y=-5).
+        let sub_mesh = skinned_tri_mesh(
+            vec![[-2.0, 0.0, -2.0], [2.0, 0.0, -2.0], [0.0, 0.0, 2.0]],
+            vec![[0, 0, 0, 0]; 3],
+            vec![[0.5, 0.0, 0.0, 0.0]; 3],
+            None,
+        );
+        let sub_id = meshes.add(sub_mesh).id();
+        let sub_rows = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, -10.0],
+            [0.0, 0.0, 1.0, 0.0],
+        ];
+        let hit = ray_posed_mesh_rows(
+            &meshes,
+            sub_id,
+            Vec3::ZERO,
+            &sub_rows,
+            Vec3::ZERO,
+            Vec3::NEG_Y,
+            false,
+            f32::INFINITY,
+            &mut scratch,
+            None,
+        );
+        assert!((hit.expect("sub-unit weight hit") - 5.0).abs() < 1e-4);
     }
 }

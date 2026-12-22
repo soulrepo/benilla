@@ -115,6 +115,72 @@ fn follow(objects: &dyn UnitTokenObjects, mut guid: u64, hops: usize) -> Option<
 const PARTY_ROWS: u32 = 4;
 const RAID_ROWS: u32 = 40;
 
+const PARTY_TOKENS: [&str; 4] = ["party1", "party2", "party3", "party4"];
+const PARTYPET_TOKENS: [&str; 4] = ["partypet1", "partypet2", "partypet3", "partypet4"];
+const RAID_TOKENS: [&str; 40] = [
+    "raid1", "raid2", "raid3", "raid4", "raid5", "raid6", "raid7", "raid8", "raid9", "raid10",
+    "raid11", "raid12", "raid13", "raid14", "raid15", "raid16", "raid17", "raid18", "raid19",
+    "raid20", "raid21", "raid22", "raid23", "raid24", "raid25", "raid26", "raid27", "raid28",
+    "raid29", "raid30", "raid31", "raid32", "raid33", "raid34", "raid35", "raid36", "raid37",
+    "raid38", "raid39", "raid40",
+];
+const RAIDPET_TOKENS: [&str; 40] = [
+    "raidpet1", "raidpet2", "raidpet3", "raidpet4", "raidpet5", "raidpet6", "raidpet7",
+    "raidpet8", "raidpet9", "raidpet10", "raidpet11", "raidpet12", "raidpet13", "raidpet14",
+    "raidpet15", "raidpet16", "raidpet17", "raidpet18", "raidpet19", "raidpet20", "raidpet21",
+    "raidpet22", "raidpet23", "raidpet24", "raidpet25", "raidpet26", "raidpet27", "raidpet28",
+    "raidpet29", "raidpet30", "raidpet31", "raidpet32", "raidpet33", "raidpet34", "raidpet35",
+    "raidpet36", "raidpet37", "raidpet38", "raidpet39", "raidpet40",
+];
+
+/// Static spelling for a 0-based party/raid member or pet row (`0..4` or `0..40`).
+pub fn group_token(raid: bool, pet: bool, row: usize) -> Option<&'static str> {
+    match (raid, pet) {
+        (false, false) => PARTY_TOKENS.get(row).copied(),
+        (false, true) => PARTYPET_TOKENS.get(row).copied(),
+        (true, false) => RAID_TOKENS.get(row).copied(),
+        (true, true) => RAIDPET_TOKENS.get(row).copied(),
+    }
+}
+
+/// Stack-allocated list of the up to 7 static unit tokens naming one guid (`player`, `pet`,
+/// `target`, first `party[pet]N`, first `raid[pet]N`, `npc`, `mouseover`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UnitTokenList {
+    tokens: [&'static str; 7],
+    len: u8,
+}
+
+impl UnitTokenList {
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            tokens: [""; 7],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    pub fn push(&mut self, token: &'static str) {
+        let i = self.len as usize;
+        debug_assert!(i < self.tokens.len());
+        if i < self.tokens.len() {
+            self.tokens[i] = token;
+            self.len += 1;
+        }
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[&'static str] {
+        &self.tokens[..self.len as usize]
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
 /// A group row's pet as `0x4e81d0` and `0x491960` read it: the member's descriptor while held,
 /// else the record.
 fn row_pet(objects: &dyn UnitTokenObjects, member: u64, record: impl FnOnce() -> u64) -> u64 {
@@ -157,6 +223,57 @@ pub fn bound_tokens_in(
     out
 }
 
+/// Zero-allocation stack version of [`tokens_in`].
+pub fn tokens_static_in(
+    globals: &dyn UnitTokenGlobals,
+    objects: &dyn UnitTokenObjects,
+    guid: u64,
+) -> UnitTokenList {
+    let mut out = UnitTokenList::new();
+    let me = objects.active_player();
+    if guid == 0 || me == 0 {
+        return out;
+    }
+    let pet = objects.pet_of(me).unwrap_or(0);
+    for (token, at) in [("player", me), ("pet", pet), ("target", globals.target())] {
+        if at == guid {
+            out.push(token);
+        }
+    }
+    let rows = |n: u32, member: &dyn Fn(u32) -> u64, record: &dyn Fn(u32) -> u64| {
+        (0..n).find_map(|row| {
+            let m = member(row);
+            if m == guid {
+                Some((row as usize, false))
+            } else if m != 0 && row_pet(objects, m, || record(row)) == guid {
+                Some((row as usize, true))
+            } else {
+                None
+            }
+        })
+    };
+    if let Some((row, pet)) = rows(PARTY_ROWS, &|r| globals.party(r), &|r| {
+        globals.party_pet_record(r)
+    }) {
+        if let Some(tok) = group_token(false, pet, row) {
+            out.push(tok);
+        }
+    }
+    if let Some((row, pet)) = rows(RAID_ROWS, &|r| globals.raid(r), &|r| {
+        globals.raid_pet_record(r)
+    }) {
+        if let Some(tok) = group_token(true, pet, row) {
+            out.push(tok);
+        }
+    }
+    for (token, at) in [("npc", globals.npc()), ("mouseover", globals.mouseover())] {
+        if at == guid {
+            out.push(token);
+        }
+    }
+    out
+}
+
 /// The tokens naming `guid`, as `0x515c50` lists them for one unit when its event is signalled
 /// (`0x515e50`): `player` (the active player's object, `0x515c80`), `pet` (that object's
 /// `UNIT_FIELD_CHARM`, else `SUMMON`, `0x515cb9`), `target`, the first of party rows 1 to 4 whose
@@ -169,55 +286,11 @@ pub fn tokens_in(
     objects: &dyn UnitTokenObjects,
     guid: u64,
 ) -> Vec<String> {
-    let mut out = Vec::new();
-    let me = objects.active_player();
-    if guid == 0 || me == 0 {
-        return out;
-    }
-    let pet = objects.pet_of(me).unwrap_or(0);
-    for (token, at) in [("player", me), ("pet", pet), ("target", globals.target())] {
-        if at == guid {
-            out.push(token.to_string());
-        }
-    }
-    let rows = |n: u32, member: &dyn Fn(u32) -> u64, record: &dyn Fn(u32) -> u64| {
-        (0..n).find_map(|row| {
-            let m = member(row);
-            if m == guid {
-                Some((row, false))
-            } else if row_pet(objects, m, || record(row)) == guid {
-                Some((row, true))
-            } else {
-                None
-            }
-        })
-    };
-    let party = rows(PARTY_ROWS, &|r| globals.party(r), &|r| {
-        globals.party_pet_record(r)
-    });
-    if let Some((row, pet)) = party {
-        out.push(format!(
-            "{}{}",
-            if pet { "partypet" } else { "party" },
-            row + 1
-        ));
-    }
-    let raid = rows(RAID_ROWS, &|r| globals.raid(r), &|r| {
-        globals.raid_pet_record(r)
-    });
-    if let Some((row, pet)) = raid {
-        out.push(format!(
-            "{}{}",
-            if pet { "raidpet" } else { "raid" },
-            row + 1
-        ));
-    }
-    for (token, at) in [("npc", globals.npc()), ("mouseover", globals.mouseover())] {
-        if at == guid {
-            out.push(token.to_string());
-        }
-    }
-    out
+    tokens_static_in(globals, objects, guid)
+        .as_slice()
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect()
 }
 
 /// Whether `guid` carries the unit-field watchers: `0x51bbb0` registers them while the unit's
@@ -236,7 +309,7 @@ pub fn field_watchers_in(
     let in_rows = |n: u32, member: &dyn Fn(u32) -> u64, record: &dyn Fn(u32) -> u64| {
         (0..n).any(|row| {
             let m = member(row);
-            m == guid || row_pet(objects, m, || record(row)) == guid
+            m == guid || (m != 0 && row_pet(objects, m, || record(row)) == guid)
         })
     };
     guid == me
@@ -694,6 +767,11 @@ impl UnitGuids {
     /// The tokens naming `guid` off the snapshot alone ([`tokens_in`] over it).
     pub fn tokens_of(&self, guid: u64) -> Vec<String> {
         tokens_in(self, self, guid)
+    }
+
+    /// Zero-allocation stack version of [`Self::tokens_of`].
+    pub fn tokens_of_static(&self, guid: u64) -> UnitTokenList {
+        tokens_static_in(self, self, guid)
     }
 
     /// The base token of the first group row naming `guid`, as a member or its pet, or `None`

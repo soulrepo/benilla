@@ -886,8 +886,11 @@ fn signal_unit(script: &mut UiScript, guid: u64, id: u16) {
     let Some(event) = unit_event(id) else {
         return;
     };
-    for token in script.unit_tokens_of(guid) {
-        script.fire_event(event, vec![ScriptValue::Str(token)]);
+    if !script.has_event_listeners(event) {
+        return;
+    }
+    for &token in script.unit_tokens_of_static(guid).as_slice() {
+        script.fire_event_str(event, token);
     }
 }
 

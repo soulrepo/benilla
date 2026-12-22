@@ -370,7 +370,8 @@ pub use petition::{
 pub use protected::InputEvents;
 pub use roster_read::{
     GroupCells, GroupCellsQuery, GroupRow, GroupRows, GroupRowsQuery, MemberOrPetQuery,
-    MemberQuery, Membership, RaidRowQuery, RosterName, RosterNames, RosterNamesQuery, RowQuery,
+    MemberQuery, Membership, RaidRowQuery, RosterName, RosterNames, RosterNamesQuery,
+    RosterTokenMatch, RowQuery, UnitTokensOfQuery,
 };
 pub use stat_read::{CombatRead, NoPlayer, SelfRead, UnitCombatStats};
 pub use tabard::{
@@ -515,14 +516,12 @@ pub use unit::by_name::{
     self, HeldCandidatesQuery, LiveCandidate, LiveCandidates, NameCandidate, SeatedSelection,
 };
 pub use unit::{
-    grey_band, level_reads_unknown, parse_unit_token, power_token, resolve_unit_in, unit_is_grey,
-    ObjectNameQuery, PlayerNameQuery, PlayerRecord, RelationAnswer, RelationQuery,
+    grey_band, group_token, level_reads_unknown, parse_unit_token, power_token, resolve_unit_in,
+    unit_is_grey, ObjectNameQuery, PlayerNameQuery, PlayerRecord, RelationAnswer, RelationQuery,
     SelectionGlobals, SelectionQuery, SelectionRequest, UnitBase, UnitGuids, UnitHeld,
     UnitHeldQuery, UnitIdentityRead, UnitObject, UnitObjectRead, UnitPresence, UnitPresenceQuery,
-    UnitRaidTargetQuery,
-    UnitRecord, UnitRecordQuery,
-    UnitRelations, UnitState, UnitStateAnswer, UnitStateQuery, UnitTokenGlobals, UnitTokenObjects,
-    UnitTokenParse,
+    UnitRaidTargetQuery, UnitRecord, UnitRecordQuery, UnitRelations, UnitState, UnitStateAnswer,
+    UnitStateQuery, UnitTokenGlobals, UnitTokenList, UnitTokenObjects, UnitTokenParse,
 };
 pub use unit_watch::{
     HealthWatch, TokenChange, TokenFlagsCarry, TOKEN_PARTY, TOKEN_PARTY_PET, TOKEN_PET,

@@ -69,14 +69,62 @@ impl super::UiScript {
             .unwrap_or_else(|| guids.bound_tokens())
     }
 
+    /// Zero-allocation stack version of [`Self::unit_tokens_of`], using the host's per-tick
+    /// [`super::roster_read::UnitTokensOfQuery`] cache when available and merging live selection
+    /// (`target`/`npc`) and `mouseover` fresh in `0x515c50` order.
+    pub fn unit_tokens_of_static(&self, guid: u64) -> super::unit::UnitTokenList {
+        if guid == 0 {
+            return super::unit::UnitTokenList::new();
+        }
+        let model = self.model_ref();
+        let guids = &model.unit_guids;
+        if let Some(m) = super::live::ask(self.lua(), &super::roster_read::UnitTokensOfQuery(guid))
+        {
+            let mut out = super::unit::UnitTokenList::new();
+            if !m.active_player_present {
+                return out;
+            }
+            let selection = super::unit::live_selection(self.lua());
+            let target = selection.map_or(guids.target, |s| s.target);
+            let npc = selection.map_or(guids.npc, |s| s.npc);
+            if m.me {
+                out.push("player");
+            }
+            if m.me_pet {
+                out.push("pet");
+            }
+            if target == guid {
+                out.push("target");
+            }
+            if let Some(t) = m.party {
+                out.push(t);
+            }
+            if let Some(t) = m.raid {
+                out.push(t);
+            }
+            if npc == guid {
+                out.push("npc");
+            }
+            if guids.mouseover == guid {
+                out.push("mouseover");
+            }
+            return out;
+        }
+        let globals = super::unit::LiveGlobals::asked(self.lua(), guids);
+        super::unit::with_live_objects(self.lua(), |o| {
+            super::unit::tokens_static_in(&globals, o, guid)
+        })
+        .unwrap_or_else(|| guids.tokens_of_static(guid))
+    }
+
     /// The tokens naming one unit as its event is signalled ([`super::unit::tokens_in`]), the list
     /// `0x515e50` signals a unit event for, read as [`Self::bound_unit_tokens`] reads.
     pub fn unit_tokens_of(&self, guid: u64) -> Vec<String> {
-        let model = self.model_ref();
-        let guids = &model.unit_guids;
-        let globals = super::unit::LiveGlobals::asked(self.lua(), guids);
-        super::unit::with_live_objects(self.lua(), |o| super::unit::tokens_in(&globals, o, guid))
-            .unwrap_or_else(|| guids.tokens_of(guid))
+        self.unit_tokens_of_static(guid)
+            .as_slice()
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect()
     }
 
     /// Whether `guid`'s unit-field watchers are linked, as its token flags leave them (`0x60c4a0`).

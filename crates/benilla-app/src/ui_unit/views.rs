@@ -329,6 +329,9 @@ pub(crate) struct UnitViews {
     countdowns: HashMap<u64, Option<Countdowns>>,
     /// The drain has fired the lane's start.
     started: bool,
+    /// Monotonic counter bumped whenever rewind/apply/clear alters roster, records, store
+    /// presence, or a unit's pet guid — invalidating per-tick token caches in [`crate::ui_party`].
+    token_gen: u64,
     /// The stores checked against the live ones at the end of a drain, for the tests.
     #[cfg(test)]
     pub(crate) checked: usize,
@@ -343,6 +346,9 @@ fn scratch_as_of<'a>(
     guid: u64,
     live: Option<&'a ObjectStore>,
 ) -> Option<&'a ObjectStore> {
+    if scratch.is_empty() {
+        return live;
+    }
     match scratch.get(&guid) {
         Some((_, store)) => store.as_ref(),
         None => live,
@@ -350,6 +356,12 @@ fn scratch_as_of<'a>(
 }
 
 impl UnitViews {
+    /// Generation counter for cached unit-token tables ([`crate::ui_party::live::RosterLive`]).
+    #[inline]
+    pub(crate) fn token_gen(&self) -> u64 {
+        self.token_gen
+    }
+
     /// `guid`'s store as of the drain's place: the rewound store while the drain replays it, else
     /// `live`.
     pub(crate) fn as_of<'a>(
@@ -367,6 +379,9 @@ impl UnitViews {
         guid: u64,
         live: Option<&'a Countdowns>,
     ) -> Option<&'a Countdowns> {
+        if self.countdowns.is_empty() {
+            return live;
+        }
         match self.countdowns.get(&guid) {
             Some(cells) => cells.as_ref(),
             None => live,
@@ -382,6 +397,7 @@ impl UnitViews {
             for (guid, change) in &mut entry.changes {
                 if let Change::Roster(other) = change {
                     std::mem::swap(&mut self.roster, other);
+                    self.token_gen = self.token_gen.wrapping_add(1);
                     continue;
                 }
                 if let Change::Countdowns(other) = change {
@@ -394,8 +410,16 @@ impl UnitViews {
                     if let Some(records) = self.records.as_mut() {
                         swap_record(records, *guid, other);
                     }
+                    self.token_gen = self.token_gen.wrapping_add(1);
                 } else if let Some((_, store)) = self.scratch.get_mut(guid) {
+                    let before_some = store.is_some();
+                    let before_pet = store.as_ref().and_then(|s| s.0.unit_pet_guid());
                     change.redo(store);
+                    if store.is_some() != before_some
+                        || store.as_ref().and_then(|s| s.0.unit_pet_guid()) != before_pet
+                    {
+                        self.token_gen = self.token_gen.wrapping_add(1);
+                    }
                 }
             }
         }
@@ -451,6 +475,7 @@ impl UnitViews {
         self.roster = None;
         self.countdowns.clear();
         self.started = false;
+        self.token_gen = self.token_gen.wrapping_add(1);
     }
 }
 
@@ -502,6 +527,12 @@ impl crate::ui_items::ItemObjects for AsOfObjects<'_> {
 pub(crate) struct NotHeld;
 
 impl ViewStores<'_, '_> {
+    /// Generation counter for cached unit-token tables.
+    #[inline]
+    pub(crate) fn token_gen(&self) -> u64 {
+        self.views.as_deref().map_or(0, UnitViews::token_gen)
+    }
+
     /// `entity`'s store as of the drain's place.
     pub(crate) fn get(&self, entity: Entity) -> Result<&ObjectStore, NotHeld> {
         let (store, guid) = self.live.get(entity).map_err(|_| NotHeld)?;
@@ -1077,6 +1108,7 @@ impl UnitViews {
         let rewound =
             (roster || checked_roster).then(|| undo_roster(live_roster, &mut entries, start));
         self.roster = rewound.filter(|_| roster);
+        self.token_gen = self.token_gen.wrapping_add(1);
         // Each item's countdown cells the span changed, every one: the worn and bag getters read
         // an item's by its seat as its packet left it.
         self.countdowns = cells

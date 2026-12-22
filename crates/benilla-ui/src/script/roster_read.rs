@@ -249,6 +249,27 @@ impl LiveQuery for RosterNamesQuery {
     type Answer = RosterNames;
 }
 
+/// Fast-path answer for `0x515c50` (`unit_tokens_of`) from the host's per-tick cached roster +
+/// player/pet snapshot: avoids cloning 40 raid rows and re-resolving every member's pet on every
+/// unit field event. Selection (`target`/`npc`) and `mouseover` are merged fresh by the caller.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RosterTokenMatch {
+    /// Whether the active player object is held (`me != 0`); when false, `0x515c50` yields no tokens.
+    pub active_player_present: bool,
+    pub me: bool,
+    pub me_pet: bool,
+    pub party: Option<&'static str>,
+    pub raid: Option<&'static str>,
+}
+
+/// Cached lookup of a guid against `player`, `pet`, `party[pet]1..4`, and `raid[pet]1..40`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UnitTokensOfQuery(pub u64);
+
+impl LiveQuery for UnitTokensOfQuery {
+    type Answer = RosterTokenMatch;
+}
+
 /// The roster passes' members through the lent host, `None` where none answers.
 pub(crate) fn live_roster_names(lua: &Lua) -> Option<RosterNames> {
     ask(lua, &RosterNamesQuery)

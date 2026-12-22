@@ -6,13 +6,14 @@
 //! (`GetNumPartyMembers` `0x4e86d0`, `GetRaidRosterInfo` `0x4bb560`), so a listener reads its own
 //! packet's roster.
 
-use bevy::ecs::system::SystemParam;
+use bevy::ecs::change_detection::Tick;
+use bevy::ecs::system::{SystemChangeTick, SystemParam};
 use bevy::prelude::*;
 
 use benilla_ui::script::{
-    GroupCells, GroupCellsQuery, GroupRow, GroupRows, GroupRowsQuery, MemberOrPetQuery,
-    MemberQuery, Membership, RaidMemberInfo, RaidRowQuery, RosterName, RosterNames,
-    RosterNamesQuery, RowQuery, UnitBase,
+    group_token, GroupCells, GroupCellsQuery, GroupRow, GroupRows, GroupRowsQuery,
+    MemberOrPetQuery, MemberQuery, Membership, RaidMemberInfo, RaidRowQuery, RosterName,
+    RosterNames, RosterNamesQuery, RosterTokenMatch, RowQuery, UnitBase, UnitTokensOfQuery,
 };
 
 use super::feed::{loot_read, raid_row_at, RaidSelf, RowReads};
@@ -20,6 +21,35 @@ use super::GroupState;
 use crate::names::NameCache;
 use crate::net::{Guid, GuidIndex, ObjectStore, SelfPlayer};
 use crate::ui_unit::views::ViewStores;
+
+/// Per-system-run cached snapshot of `(player, pet, party[4], raid[40])` for O(1) zero-allocation
+/// `unit_tokens_of` resolution, invalidated automatically on any ECS system run boundary,
+/// `GroupState` mutation, or `UnitViews` rewind/apply step.
+pub(crate) struct RosterTokenCache {
+    run_tick: Option<Tick>,
+    views_gen: u64,
+    group_changed: Option<Tick>,
+    me: u64,
+    me_pet: u64,
+    party: [(u64, u64); 4],
+    raid: [(u64, u64); 40],
+    raid_len: usize,
+}
+
+impl Default for RosterTokenCache {
+    fn default() -> Self {
+        Self {
+            run_tick: None,
+            views_gen: 0,
+            group_changed: None,
+            me: 0,
+            me_pet: 0,
+            party: [(0, 0); 4],
+            raid: [(0, 0); 40],
+            raid_len: 0,
+        }
+    }
+}
 
 /// What the group getters read as they run.
 #[derive(SystemParam)]
@@ -32,6 +62,8 @@ pub(crate) struct RosterLive<'w, 's> {
     tables: crate::ui_unit::NameTables<'w>,
     areas: Option<Res<'w, crate::area::AreaTableRes>>,
     here: benilla_world::world_point::AreaUnderfoot<'w>,
+    ticks: SystemChangeTick,
+    token_cache: Local<'s, RosterTokenCache>,
 }
 
 impl RosterLive<'_, '_> {
@@ -216,11 +248,108 @@ impl RosterLive<'_, '_> {
         raid.resize(40, GroupRow::default());
         Some(GroupRows { party, raid })
     }
+
+    /// Cached lookup of `guid` against `player`, `pet`, `party[pet]1..4`, and `raid[pet]1..40`.
+    fn unit_tokens_of(&mut self, guid: u64) -> Option<RosterTokenMatch> {
+        let group_ref = self.group.as_ref()?;
+        let this_run = self.ticks.this_run();
+        let views_gen = self.stores.token_gen();
+        let group_changed = group_ref.last_changed();
+        if self.token_cache.run_tick != Some(this_run)
+            || self.token_cache.views_gen != views_gen
+            || self.token_cache.group_changed != Some(group_changed)
+        {
+            let group = &**group_ref;
+            let cells = self.stores.roster(group);
+            let records = self.stores.records(&group.stats);
+            let (me, me_pet) = match self.own() {
+                Some((g, store)) => (g, store.0.unit_pet_guid().unwrap_or(0)),
+                None => (0, 0),
+            };
+            let mut party = [(0u64, 0u64); 4];
+            for (dst, m) in party.iter_mut().zip(cells.party_slots()) {
+                let p = if m.guid != 0 {
+                    super::records::pet_guid_in(
+                        records,
+                        m.guid,
+                        self.held(m.guid).map(|s| &s.0),
+                        true,
+                    )
+                    .unwrap_or(0)
+                } else {
+                    0
+                };
+                *dst = (m.guid, p);
+            }
+            let mut raid = [(0u64, 0u64); 40];
+            let mut raid_len = 0usize;
+            for member in cells.raid_rows().take(40) {
+                let p = if member != 0 {
+                    super::records::pet_guid_in(
+                        records,
+                        member,
+                        self.held(member).map(|s| &s.0),
+                        false,
+                    )
+                    .unwrap_or(0)
+                } else {
+                    0
+                };
+                raid[raid_len] = (member, p);
+                raid_len += 1;
+            }
+            let cache = &mut *self.token_cache;
+            cache.run_tick = Some(this_run);
+            cache.views_gen = views_gen;
+            cache.group_changed = Some(group_changed);
+            cache.me = me;
+            cache.me_pet = me_pet;
+            cache.party = party;
+            cache.raid = raid;
+            cache.raid_len = raid_len;
+        }
+        let cache = &*self.token_cache;
+        if guid == 0 || cache.me == 0 {
+            return Some(RosterTokenMatch {
+                active_player_present: cache.me != 0,
+                ..Default::default()
+            });
+        }
+        let party = cache.party.iter().enumerate().find_map(|(i, &(m, p))| {
+            if m == guid {
+                group_token(false, false, i)
+            } else if m != 0 && p == guid {
+                group_token(false, true, i)
+            } else {
+                None
+            }
+        });
+        let raid = cache.raid[..cache.raid_len]
+            .iter()
+            .enumerate()
+            .find_map(|(i, &(m, p))| {
+                if m == guid {
+                    group_token(true, false, i)
+                } else if m != 0 && p == guid {
+                    group_token(true, true, i)
+                } else {
+                    None
+                }
+            });
+        Some(RosterTokenMatch {
+            active_player_present: true,
+            me: cache.me == guid,
+            me_pet: cache.me_pet == guid,
+            party,
+            raid,
+        })
+    }
 }
 
 impl crate::script_calls::live::LiveFamily for RosterLive<'_, '_> {
     fn answer(&mut self, ask: &mut benilla_ui::script::live::LiveAsk<'_>) -> bool {
-        ask.answer(|_: &GroupCellsQuery| self.cells())
+        ask.answer(|q: &UnitTokensOfQuery| self.unit_tokens_of(q.0))
+            || ask.answer(|_: &GroupCellsQuery| self.cells())
             || ask.answer(|q: &RaidRowQuery| self.raid_row(q.0))
             || ask.answer(|q: &MemberQuery| self.member(q.0))
             || ask.answer(|q: &RowQuery| self.row(q.0))

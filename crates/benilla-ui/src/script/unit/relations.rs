@@ -152,7 +152,8 @@ impl super::super::UiScript {
     pub fn player_can_attack_target(&self) -> bool {
         let model = self.model_ref();
         let guids = &model.unit_guids;
-        let target = super::UnitTokenGlobals::target(&super::LiveGlobals::asked(self.lua(), guids));
+        let target = super::selection_read::live_selection(self.lua())
+            .map_or(guids.target, |s| s.target);
         with_relations(self.lua(), &model, |rel| {
             target != 0 && rel.holds(target) && rel.can_attack(guids.player, target) == Some(true)
         })
