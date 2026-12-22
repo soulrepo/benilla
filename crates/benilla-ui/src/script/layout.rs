@@ -507,6 +507,14 @@ impl LayoutScope {
         })
     }
 
+    /// The nodes whose rects `id`'s own reads, as recorded; `None` for no node.
+    fn reads_of(&self, id: u32) -> Option<&[u32]> {
+        let node = self.node_of.get(id as usize).copied().unwrap_or(u32::MAX);
+        (node != u32::MAX)
+            .then(|| self.out.get(id as usize).map(Vec::as_slice))
+            .flatten()
+    }
+
     /// Whether `id` is a node whose converged hash is `hash`: a write that leaves it there moved
     /// nothing the resolve reads.
     pub(crate) fn holds(&self, id: u32, hash: u64) -> bool {
@@ -802,6 +810,64 @@ fn node_inputs(model: &Model, id: u32) -> String {
 fn layout_prof_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("WOW_LAYOUT_PROF").as_deref() == Ok("1"))
+}
+
+/// Whether no write since the last converged resolve can move node `id`: the ledger names none of
+/// the nodes its rect reads, itself included, and none of them is pending. `false` when unsure.
+fn read_is_settled(model: &Model, id: u32) -> bool {
+    /// The most nodes a walk visits, and the longest ledger it searches.
+    const NODES: usize = 32;
+    const LEDGER: usize = 4096;
+    let Some(named) = model.layout_touched.as_ref().filter(|n| n.len() <= LEDGER) else {
+        return false;
+    };
+    let scope = &model.layout_scope;
+    if scope.last_screen != Some(model.layout_space().root())
+        || super::tooltip::any_size_owed(model)
+    {
+        return false;
+    }
+    let mut nodes = [0u32; NODES];
+    nodes[0] = id;
+    let mut len = 1;
+    let mut at = 0;
+    while at < len {
+        let id = nodes[at];
+        at += 1;
+        // The pre-pass moves a shown cursor plate without naming it first.
+        let moves = match (model.id_to_frame.get(&id), model.id_to_region.get(&id)) {
+            (Some(&h), _) => super::tooltip::follows_cursor(model, h),
+            (None, Some(rh)) => model.content_writes.contains(rh),
+            (None, None) => true,
+        };
+        let Some(reads) = scope.reads_of(id).filter(|_| !moves) else {
+            return false;
+        };
+        if model.node_pending(id)
+            || named.contains(&id)
+            || [
+                &model.layout_pending,
+                &model.layout_force,
+                &model.layout_pass,
+                &model.layout_pull,
+            ]
+            .iter()
+            .any(|l| l.contains(&id))
+        {
+            return false;
+        }
+        for &to in reads {
+            if to == SCREEN || nodes[..len].contains(&to) {
+                continue;
+            }
+            if len == NODES {
+                return false;
+            }
+            nodes[len] = to;
+            len += 1;
+        }
+    }
+    true
 }
 
 /// `WOW_LAYOUT_VERIFY=1`, on in this crate's tests: every shortcut of the resolve (a gate skip, a
@@ -1303,6 +1369,33 @@ impl UiScript {
         model.layout_verify_recheck = false;
         if let Some(why) = Self::scratch_divergence(model) {
             panic!("WOW_LAYOUT_VERIFY: {why}");
+        }
+    }
+
+    /// The layout as a getter reads node `id`'s rect: the reference resolves only a pending node
+    /// (`0x7a1a0b`), so what moved elsewhere waits for the drain when none of it reaches `id`.
+    pub(super) fn resolve_for_read(model: &mut Model, id: u32) {
+        // A quiet tree costs one epoch compare.
+        let quiet = model.layout_epoch_resolved == Some(model.layout_epoch);
+        if quiet || !read_is_settled(model, id) {
+            return Self::resolve_layout(model);
+        }
+        if layout_verify_enabled() {
+            let rect = |model: &Model| match model.id_to_frame.get(&id) {
+                Some(h) => model.frame_rects.get(h).copied(),
+                None => model
+                    .id_to_region
+                    .get(&id)
+                    .and_then(|rh| model.region_rects.get(rh).copied()),
+            };
+            let kept = rect(model);
+            Self::resolve_layout(model);
+            assert!(
+                opt_rect_bits_eq(kept, rect(model)),
+                "WOW_LAYOUT_VERIFY: a read took node {id} as settled at {kept:?}, and a resolve \
+                 moved it to {:?}",
+                rect(model)
+            );
         }
     }
 
@@ -2771,6 +2864,44 @@ fn stale_measure_key(model: &Model, rh: RegionHandle) -> Option<(u64, f32)> {
         return None;
     }
     Some((key, scale))
+}
+
+#[cfg(test)]
+mod read_tests {
+    use super::*;
+
+    /// A read waits for no solve while only strangers moved, and takes one when what the frame is
+    /// anchored to moved, however far down the chain.
+    #[test]
+    fn a_read_is_settled_until_something_its_rect_reads_moves() {
+        let mut s = UiScript::new().unwrap();
+        s.run(
+            r#"
+            local function box(name, to)
+                local f = CreateFrame("Frame", name)
+                f:SetWidth(10); f:SetHeight(10)
+                f:SetPoint("BOTTOMLEFT", to or UIParent, "BOTTOMLEFT", 5, 5)
+                return f
+            end
+            box("A"); box("B", A); box("Other")
+            C = CreateFrame("Frame", "C"); C:SetAllPoints(B)
+        "#,
+        )
+        .unwrap();
+        s.resolve();
+        let settled = |s: &UiScript, name: &str| {
+            let m = s.model_ref();
+            let id = m.frame_to_id[&m.arena.lookup(name).unwrap()];
+            read_is_settled(&m, id)
+        };
+        s.run("Other:SetWidth(30)").unwrap();
+        assert!(settled(&s, "C"), "a stranger moved");
+        assert!(!settled(&s, "Other"));
+        s.run(r#"A:SetPoint("BOTTOMLEFT", UIParent, "BOTTOMLEFT", 9, 5)"#)
+            .unwrap();
+        assert!(!settled(&s, "C"), "its anchor's anchor moved");
+        assert!((s.eval::<f64>("return C:GetLeft()").unwrap() - 14.0).abs() < 1e-3);
+    }
 }
 
 #[cfg(test)]

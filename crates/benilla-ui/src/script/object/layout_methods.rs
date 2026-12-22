@@ -240,8 +240,8 @@ pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
     Ok(())
 }
 
-/// Resolve the layout now if anything moved, as the reference answers a geometry query against
-/// current layout; a settled tree costs one epoch compare. The read frame `h`, if pending, resolves
+/// Resolve the layout now if anything `h`'s rect reads moved, as the reference answers a geometry
+/// query against current layout; a settled tree costs one epoch compare. The read frame `h`, if pending, resolves
 /// inside the read, its deferral bit left set (`0x7a1a0b` → `0x7680e0(1)`), and its `OnSizeChanged`
 /// fires here, as its `ApplyRect` (`0x76b580` → vt+0x48) runs inside the getter.
 pub(in crate::script) fn settle_frame(lua: &Lua, h: FrameHandle) {
@@ -273,7 +273,8 @@ fn settle_node(lua: &Lua, id: Option<u32>) {
             drop(model);
             crate::script::visibility::resolve_and_fire(lua, vec![id]);
         }
-        _ => crate::script::UiScript::resolve_layout(&mut model),
+        Some(id) => crate::script::UiScript::resolve_for_read(&mut model, id),
+        None => crate::script::UiScript::resolve_layout(&mut model),
     }
 }
 

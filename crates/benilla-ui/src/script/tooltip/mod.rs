@@ -644,13 +644,17 @@ pub(super) fn anchor_cursor_tooltips(model: &mut Model) {
         .filter(|h| model.frame_to_id.contains_key(h))
         .collect();
     for h in tips {
-        let cursor_mode = match model.arena.frame(h).map(|f| (&f.kind_state, f.shown)) {
-            Some((KindState::Tooltip(t), shown)) => shown && t.anchor == TooltipAnchor::Cursor,
-            _ => false,
-        };
-        if cursor_mode {
+        if follows_cursor(model, h) {
             cursor_anchor(model, h);
         }
+    }
+}
+
+/// Whether `h` is a shown `ANCHOR_CURSOR` plate, which every resolve places on the cursor.
+pub(super) fn follows_cursor(model: &Model, h: FrameHandle) -> bool {
+    match model.arena.frame(h).map(|f| (&f.kind_state, f.shown)) {
+        Some((KindState::Tooltip(t), shown)) => shown && t.anchor == TooltipAnchor::Cursor,
+        _ => false,
     }
 }
 

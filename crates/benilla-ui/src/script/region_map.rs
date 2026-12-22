@@ -458,7 +458,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
                             if model.node_pending(id) {
                                 return Ok(None);
                             }
-                            super::UiScript::resolve_layout(model);
+                            super::UiScript::resolve_for_read(model, id);
                             let val = model.frame_rects.get(&h).map_or(0.0, |r| {
                                 if is_width {
                                     units.span(r.left, r.right)
@@ -484,7 +484,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
                             if model.node_pending(id) {
                                 return Ok(None);
                             }
-                            super::UiScript::resolve_layout(model);
+                            super::UiScript::resolve_for_read(model, id);
                             let val = model.region_rects.get(&rh).map_or(0.0, |r| {
                                 if is_width {
                                     units.span(r.left, r.right)
@@ -538,7 +538,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
                             if model.node_pending(id) {
                                 return Ok(None);
                             }
-                            super::UiScript::resolve_layout(model);
+                            super::UiScript::resolve_for_read(model, id);
                             let (units, s) =
                                 (model.layout_units(), super::object::layout_scale(model, h));
                             match model.frame_rects.get(&h) {
@@ -558,7 +558,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
                             if model.node_pending(id) {
                                 return Ok(None);
                             }
-                            super::UiScript::resolve_layout(model);
+                            super::UiScript::resolve_for_read(model, id);
                             let (units, s) =
                                 (model.layout_units(), super::region::layout::owner_scale(model, rh));
                             match model.region_rects.get(&rh) {
@@ -612,7 +612,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
                             if model.node_pending(id) {
                                 return Ok(None);
                             }
-                            super::UiScript::resolve_layout(model);
+                            super::UiScript::resolve_for_read(model, id);
                             let (units, s) =
                                 (model.layout_units(), super::object::layout_scale(model, h));
                             match model.frame_rects.get(&h) {
@@ -634,7 +634,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
                             if model.node_pending(id) {
                                 return Ok(None);
                             }
-                            super::UiScript::resolve_layout(model);
+                            super::UiScript::resolve_for_read(model, id);
                             let (units, s) =
                                 (model.layout_units(), super::region::layout::owner_scale(model, rh));
                             match model.region_rects.get(&rh) {
