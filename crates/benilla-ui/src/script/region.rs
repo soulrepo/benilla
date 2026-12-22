@@ -879,13 +879,9 @@ pub(crate) fn free_regions(model: &mut Model, dying: &[RegionHandle]) {
         // The cached graph's readers of each dying id, and every node a write named since it was
         // built, are all that can anchor to one.
         Some(named) => {
-            let mut maybe = named.clone();
-            for &id in &ids {
-                maybe.extend(model.layout_scope.readers_of(id));
-            }
-            maybe.sort_unstable();
-            maybe.dedup();
-            for id in maybe {
+            // A node met twice has nothing left to release the second time.
+            let readers = ids.iter().flat_map(|&id| model.layout_scope.readers_of(id));
+            for id in named.iter().copied().chain(readers) {
                 if let Some(&rh) = model.id_to_region.get(&id) {
                     if let Some(d) = model.region_data.get_mut(&rh) {
                         if d.anchors.release_targets(&ids) {

@@ -432,7 +432,10 @@ pub(crate) fn live_parsed(
         }
         _ => None,
     };
-    let selection = live_selection(lua);
+    // Only these two bases read a global of the selection's.
+    let selection = matches!(base, UnitBase::Target | UnitBase::Npc)
+        .then(|| live_selection(lua))
+        .flatten();
     let globals = LiveGlobals {
         guids,
         row,
