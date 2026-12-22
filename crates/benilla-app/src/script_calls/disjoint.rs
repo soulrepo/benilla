@@ -425,7 +425,7 @@ impl<A: SystemParam, T: SystemParam> Pair<'_, '_, A, Option<T>> {
 }
 
 /// An optional `SystemParam` validated lazily on demand instead of before every system run:
-/// systems that take `HostedVm` but make no `CallHost` calls on a frame pay zero `validate_param`
+/// systems that take the hosted VM but make no `CallHost` calls on a frame pay zero `validate_param`
 /// cost and skip `apply`/`queue`.
 pub(crate) struct Lazy<'w, 's, T: SystemParam> {
     state: &'s mut LazyState<T::State>,
