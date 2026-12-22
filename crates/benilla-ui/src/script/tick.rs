@@ -311,6 +311,26 @@ pub(crate) fn show_chat_line_into(lua: &Lua, key: &'static str, text: String) {
         .push((key, text));
 }
 
+enum EventArgs<'a> {
+    Many(Vec<ScriptValue>),
+    OneStr(&'a str),
+}
+
+enum LuaEventArgs {
+    Many(Vec<mlua::Value>),
+    One([mlua::Value; 1]),
+}
+
+impl LuaEventArgs {
+    #[inline]
+    fn as_slice(&self) -> &[mlua::Value] {
+        match self {
+            Self::Many(v) => v.as_slice(),
+            Self::One(a) => a.as_slice(),
+        }
+    }
+}
+
 /// [`UiScript::fire_event`] for a caller holding `&Lua`: `SignalEvent` (`0x703e50`, with args
 /// `0x703f50`). An event with no listener touches nothing; otherwise `event` is set once before
 /// the walk (`0x703ea4`) and the earlier value put back after it (`0x703f04`), so a handler's
@@ -322,6 +342,19 @@ pub(crate) fn show_chat_line_into(lua: &Lua, key: &'static str, text: String) {
 /// ([`super::origin`]).
 #[track_caller]
 pub(crate) fn fire_event_into(lua: &Lua, event: &str, args: Vec<ScriptValue>) {
+    fire_event_dispatch(lua, event, EventArgs::Many(args));
+}
+
+/// Single-string-arg fast path of [`fire_event_into`]: avoids `Vec<ScriptValue>`, `String`, and
+/// `Vec<mlua::Value>` heap allocations on every unit field event in a 40-man raid while sharing
+/// the exact same dispatch path.
+#[track_caller]
+pub(crate) fn fire_event_one_str_into(lua: &Lua, event: &str, arg1: &str) {
+    fire_event_dispatch(lua, event, EventArgs::OneStr(arg1));
+}
+
+#[track_caller]
+fn fire_event_dispatch(lua: &Lua, event: &str, args: EventArgs<'_>) {
     super::origin::check(event, Some(lua));
     let model_mut = || lua.app_data_mut::<Model>().expect("model app_data set");
     let mut at = {
@@ -335,7 +368,11 @@ pub(crate) fn fire_event_into(lua: &Lua, event: &str, args: Vec<ScriptValue>) {
         return;
     }
     if super::host::holding(lua) {
-        super::calls::hold(lua, super::calls::Held::Event(event.to_string(), args));
+        let held_args = match args {
+            EventArgs::Many(v) => v,
+            EventArgs::OneStr(s) => vec![ScriptValue::Str(s.to_string())],
+        };
+        super::calls::hold(lua, super::calls::Held::Event(event.to_string(), held_args));
         return;
     }
     let globals = lua.globals();
@@ -345,19 +382,31 @@ pub(crate) fn fire_event_into(lua: &Lua, event: &str, args: Vec<ScriptValue>) {
     }
     // Convert event arguments to Lua values ONCE per event instead of per listener (cuts
     // tens of thousands of redundant Lua string allocations and GC pressure in 40-man raids).
-    let lua_args: Vec<mlua::Value> = match args
-        .into_iter()
-        .map(|a| a.into_lua(lua))
-        .collect::<mlua::Result<Vec<_>>>()
-    {
-        Ok(v) => v,
-        Err(e) => {
-            model_mut().record_lua_error(&e);
-            if let Some(saved) = saved {
-                let _ = globals.set("event", saved);
+    let lua_args: LuaEventArgs = match args {
+        EventArgs::Many(v) => match v
+            .into_iter()
+            .map(|a| a.into_lua(lua))
+            .collect::<mlua::Result<Vec<_>>>()
+        {
+            Ok(v) => LuaEventArgs::Many(v),
+            Err(e) => {
+                model_mut().record_lua_error(&e);
+                if let Some(saved) = saved {
+                    let _ = globals.set("event", saved);
+                }
+                return;
             }
-            return;
-        }
+        },
+        EventArgs::OneStr(s) => match lua.create_string(s) {
+            Ok(s) => LuaEventArgs::One([mlua::Value::String(s)]),
+            Err(e) => {
+                model_mut().record_lua_error(&e);
+                if let Some(saved) = saved {
+                    let _ = globals.set("event", saved);
+                }
+                return;
+            }
+        },
     };
     let mut hint_pos = 0usize;
     while let Some(h) = at {
@@ -381,76 +430,7 @@ pub(crate) fn fire_event_into(lua: &Lua, event: &str, args: Vec<ScriptValue>) {
         };
         let id = model.frame_id(h);
         drop(model);
-        if let Err(e) = event::fire_event_handler_values(lua, id, &lua_args) {
-            model_mut().record_lua_error(&e);
-        }
-        at = next;
-        hint_pos = next_pos;
-    }
-    if let Some(saved) = saved {
-        let _ = globals.set("event", saved);
-    }
-}
-
-/// Single-string-arg fast path of [`fire_event_into`]: avoids `Vec<ScriptValue>`, `String`, and
-/// `Vec<mlua::Value>` heap allocations on every unit field event in a 40-man raid.
-#[track_caller]
-pub(crate) fn fire_event_one_str_into(lua: &Lua, event: &str, arg1: &str) {
-    super::origin::check(event, Some(lua));
-    let model_mut = || lua.app_data_mut::<Model>().expect("model app_data set");
-    let mut at = {
-        let model = model_mut();
-        model
-            .event_to_frames
-            .get(event)
-            .and_then(|l| l.first().copied())
-    };
-    if at.is_none() {
-        return;
-    }
-    if super::host::holding(lua) {
-        super::calls::hold(
-            lua,
-            super::calls::Held::Event(event.to_string(), vec![ScriptValue::Str(arg1.to_string())]),
-        );
-        return;
-    }
-    let globals = lua.globals();
-    let saved = globals.get::<mlua::Value>("event").ok();
-    if let Ok(name) = lua.create_string(event) {
-        let _ = globals.set("event", name);
-    }
-    let arg_val = match lua.create_string(arg1) {
-        Ok(s) => mlua::Value::String(s),
-        Err(e) => {
-            model_mut().record_lua_error(&e);
-            if let Some(saved) = saved {
-                let _ = globals.set("event", saved);
-            }
-            return;
-        }
-    };
-    let lua_args = [arg_val];
-    let mut hint_pos = 0usize;
-    while let Some(h) = at {
-        let mut model = model_mut();
-        let (next, next_pos) = match model.event_to_frames.get(event) {
-            Some(l) => {
-                let pos = if l.get(hint_pos) == Some(&h) {
-                    Some(hint_pos)
-                } else {
-                    l.iter().position(|&x| x == h)
-                };
-                match pos {
-                    Some(p) => (l.get(p + 1).copied(), p + 1),
-                    None => (None, 0),
-                }
-            }
-            None => (None, 0),
-        };
-        let id = model.frame_id(h);
-        drop(model);
-        if let Err(e) = event::fire_event_handler_values(lua, id, &lua_args) {
+        if let Err(e) = event::fire_event_handler_values(lua, id, lua_args.as_slice()) {
             model_mut().record_lua_error(&e);
         }
         at = next;
