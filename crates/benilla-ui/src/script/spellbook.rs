@@ -23,7 +23,8 @@ use super::tick::verb;
 use super::{Model, ScriptCall, SoundRequest};
 
 mod by_name;
-pub use by_name::{resolve_spell_in_books, NamedSpell};
+pub(crate) use by_name::resolve_now;
+pub use by_name::{resolve_spell_in_books, BookNamed, NamedSpell};
 
 const BOOKTYPE_SPELL: &str = "spell";
 const BOOKTYPE_PET: &str = "pet";
@@ -169,6 +170,19 @@ pub struct BookNow;
 
 impl LiveQuery for BookNow {
     type Answer = SpellBookState;
+}
+
+/// The spells of the player's book in slot order, as they stand (`0xb700f0`).
+#[derive(Clone, Copy, Debug)]
+pub struct BookIds;
+
+impl LiveQuery for BookIds {
+    type Answer = Vec<u32>;
+}
+
+/// The spells of the player's book now: the host's, else the VM's copy.
+pub(super) fn player_ids(lua: &Lua, model: &Model) -> Vec<u32> {
+    ask(lua, &BookIds).unwrap_or_else(|| model.spellbook.slots.iter().map(|s| s.spell_id).collect())
 }
 
 /// The player's book now: the host's, else the VM's copy.
@@ -773,11 +787,7 @@ pub(super) fn install(lua: &Lua) -> mlua::Result<()> {
             let on_self = bool_or_default(on_self.as_ref(), false);
             let found = {
                 let model = lua.app_data_ref::<Model>().expect("model app_data");
-                by_name::resolve_named(
-                    &player_book(lua, &model),
-                    &super::pet::book_now(lua, &model),
-                    &name.as_bytes(),
-                )
+                resolve_now(lua, &model, &name.as_bytes())
             };
             if let Some(found) = found {
                 let book = if found.pet {

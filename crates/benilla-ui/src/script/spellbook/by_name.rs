@@ -1,7 +1,9 @@
 //! A spell named by its text, `Name(Rank N)`, as `CastSpellByName` (`0x4b4ab0`) and a macro's
 //! bound spell (`0x4b3bc0`) resolve it: `0x4b3950` splits the text, `0x4b3a10` searches both books.
 
-use super::{PetBookState, SpellBookState, SpellSlotView};
+use mlua::Lua;
+
+use super::{ask, LiveQuery, Model, PetBookState, SpellBookState, SpellSlotView};
 
 /// `0x4b3950`'s name buffer, `SStrCopy(buf, text, 0x400)` (`0x4b3978`): 1023 bytes and a NUL.
 const NAME_BUFFER: usize = 0x400;
@@ -33,19 +35,71 @@ pub fn resolve_spell_in_books(
 }
 
 /// [`resolve_spell_in_books`] on the bytes `lua_tostring` hands the verb (`0x4b4b0a`).
-pub(super) fn resolve_named(
-    player: &SpellBookState,
-    pet: &PetBookState,
-    text: &[u8],
-) -> Option<NamedSpell> {
-    let (name, rank) = split_name_rank(text);
-    let (index, slot, pet) = find_in_books(&player.slots, &pet.slots, name, rank)?;
+fn resolve_named(player: &SpellBookState, pet: &PetBookState, text: &[u8]) -> Option<NamedSpell> {
+    let named = BookNamed::new(text);
+    let (index, slot, pet) = find_in_books(&player.slots, &pet.slots, &named)?;
     Some(NamedSpell {
         slot: index as u32 + 1,
         spell_id: slot.spell_id,
         pet,
         passive: slot.passive,
     })
+}
+
+/// The spell `text` names in the books as they stand; the pet's is read only when the player's
+/// has no match, as `0x4b3a10` walks them.
+pub(crate) fn resolve_now(lua: &Lua, model: &Model, text: &[u8]) -> Option<NamedSpell> {
+    let named = BookNamed::new(text);
+    if named.name.is_empty() {
+        return None;
+    }
+    match ask(lua, &named) {
+        Some(Some(found)) => Some(found),
+        Some(None) => resolve_named(
+            &SpellBookState::default(),
+            &crate::script::pet::book_now(lua, model),
+            text,
+        ),
+        None => resolve_named(
+            &model.spellbook,
+            &crate::script::pet::book_now(lua, model),
+            text,
+        ),
+    }
+}
+
+/// The player's book searched for what a text names, as it stands.
+#[derive(Clone, Debug)]
+pub struct BookNamed {
+    name: Vec<u8>,
+    rank: Vec<u8>,
+}
+
+impl LiveQuery for BookNamed {
+    type Answer = Option<NamedSpell>;
+}
+
+impl BookNamed {
+    fn new(text: &[u8]) -> Self {
+        let (name, rank) = split_name_rank(text);
+        Self {
+            name: name.to_vec(),
+            rank: rank.to_vec(),
+        }
+    }
+
+    /// Whether the text names a spell of this name and rank line: both compared whole and
+    /// ignoring ASCII case (`SStrCmpI` `0x64a4c0`, at `0x4b3a6b` and `0x4b3a99`), an empty rank
+    /// matching any (`0x4b3a74`-`0x4b3a7f`), an empty name none (`0x4b3a1e`-`0x4b3a27`).
+    pub fn names(&self, name: &str, rank: Option<&str>) -> bool {
+        !self.name.is_empty()
+            && name.as_bytes().eq_ignore_ascii_case(&self.name)
+            && (self.rank.is_empty()
+                || rank
+                    .unwrap_or_default()
+                    .as_bytes()
+                    .eq_ignore_ascii_case(&self.rank))
+    }
 }
 
 /// `0x4b3950`'s split of a C string, which ends at its first NUL, into the name and the rank:
@@ -103,30 +157,21 @@ fn sgetu8(s: &[u8]) -> Option<(u32, usize)> {
 }
 
 /// `0x4b3a10`: the player's book (`0x4b3a2d`), then the pet's (`0x4b3aad`), each from its last
-/// slot down (`0x4b3a37`, `0x4b3ac0`), for the first spell whose name equals `name` and, when
-/// `rank` is not empty (`0x4b3a74`-`0x4b3a7f`), whose rank equals `rank`, both compared whole and
-/// ignoring ASCII case (`SStrCmpI` `0x64a4c0`, at `0x4b3a6b` and `0x4b3a99`). It has no passive
-/// test, and an empty name finds nothing (`0x4b3a1e`-`0x4b3a27`). The book order (`0x4b30c0`:
-/// name, then the rank's number) puts a name's highest rank last, so a bare name takes it.
+/// slot down (`0x4b3a37`, `0x4b3ac0`), for the first spell `named` names ([`BookNamed::names`]).
+/// It has no passive test. The book order (`0x4b30c0`: name, then the rank's number) puts a
+/// name's highest rank last, so a bare name takes it.
 fn find_in_books<'a>(
     player: &'a [SpellSlotView],
     pet: &'a [SpellSlotView],
-    name: &[u8],
-    rank: &[u8],
+    named: &BookNamed,
 ) -> Option<(usize, &'a SpellSlotView, bool)> {
-    if name.is_empty() {
-        return None;
-    }
-    let named = |s: &&SpellSlotView| {
-        s.name.as_bytes().eq_ignore_ascii_case(name)
-            && (rank.is_empty()
-                || s.rank
-                    .as_deref()
-                    .unwrap_or_default()
-                    .as_bytes()
-                    .eq_ignore_ascii_case(rank))
+    let last = |slots: &'a [SpellSlotView]| {
+        slots
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, s)| named.names(&s.name, s.rank.as_deref()))
     };
-    let last = |slots: &'a [SpellSlotView]| slots.iter().enumerate().rev().find(|(_, s)| named(s));
     last(player)
         .map(|(i, s)| (i, s, false))
         .or_else(|| last(pet).map(|(i, s)| (i, s, true)))

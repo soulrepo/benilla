@@ -624,6 +624,74 @@ mod tests {
         );
     }
 
+    /// The book's ids and a name's slot, asked of the host, are what its whole book answers.
+    #[test]
+    fn a_name_and_the_ids_ask_as_the_whole_book_reads() {
+        use benilla_ui::script::{resolve_spell_in_books, PetBookState, UiScript};
+
+        struct Lent<'a, 'w, 's>(&'a mut live::BookLive<'w, 's>);
+        impl benilla_ui::script::LiveReader for Lent<'_, '_, '_> {
+            fn read_live(&mut self, ask: &mut benilla_ui::script::live::LiveAsk<'_>) -> bool {
+                crate::script_calls::live::LiveFamily::answer(self.0, ask)
+            }
+        }
+        let mut map = HashMap::new();
+        for (id, name, rank, attributes) in [
+            (133, "Fireball", Some("Rank 1"), 0),
+            (143, "Fireball", Some("Rank 2"), 0),
+            (145, "Fireball", Some("Rank 10"), 0),
+            (116, "Frostbolt", Some("Rank 1"), 0),
+            (6603, "Attack", None, 0),
+            (20600, "Perception", Some("Racial"), 0x40),
+            (668, "Language: Common", None, 0x80),
+        ] {
+            map.insert(id, spell(name, rank, attributes));
+        }
+        let known: BTreeSet<u32> = map.keys().copied().chain([99999]).collect();
+        let mut app = App::new();
+        app.insert_resource(Spells {
+            catalog: SpellCatalog::from_displays(map),
+            ..Spells::empty_for_tests()
+        })
+        .insert_resource(crate::ui_action::PlayerActions {
+            spells: known,
+            ..Default::default()
+        })
+        .init_resource::<crate::net::GuidIndex>();
+        let world = app.world_mut();
+        let mut script = UiScript::new().unwrap();
+        script.keep_calls();
+        let mut state = bevy::ecs::system::SystemState::<live::BookLive>::new(world);
+        let mut book_live = state.get(world);
+        script.reading(&mut Lent(&mut book_live), |s| {
+            let book = s.spellbook();
+            assert!(book.slots.len() >= 6, "{book:?}");
+            for text in [
+                "Fireball",
+                "fireball(rank 1)",
+                "Fireball(Rank 10)",
+                "Fireball (Rank 1)",
+                "Fireball(Rank 3)",
+                "Frostbolt()",
+                "Attack",
+                "Attack(Rank 1)",
+                "Perception",
+                "Language: Common",
+                "",
+                "(Rank 1)",
+            ] {
+                s.run(&format!("CastSpellByName(\"{text}\")")).unwrap();
+                let cast = s.take_spell_casts().first().map(|c| c.0);
+                let whole = resolve_spell_in_books(&book, &PetBookState::default(), text);
+                assert_eq!(
+                    cast,
+                    whole.filter(|n| !n.passive).map(|n| n.spell_id),
+                    "{text}"
+                );
+            }
+        });
+    }
+
     /// Shown spells sort name then rank, and General takes the fixed name and icon.
     #[test]
     fn build_book_gates_hidden_spells_and_pins_general() {

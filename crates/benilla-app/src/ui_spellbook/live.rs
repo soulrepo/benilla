@@ -11,7 +11,8 @@ use bevy::prelude::*;
 
 use benilla_ui::script::live::LiveAsk;
 use benilla_ui::script::{
-    BookNow, BookSlot, BookSpell, BookTabs, SpellBookState, SpellCastUiQuery, SpellSlotView,
+    BookIds, BookNamed, BookNow, BookSlot, BookSpell, BookTabs, NamedSpell, SpellBookState,
+    SpellCastUiQuery, SpellSlotView,
 };
 
 use crate::entities::ItemDisplays;
@@ -139,6 +140,25 @@ impl crate::script_calls::live::LiveFamily for BookLive<'_, '_> {
         if ask.answer(|q: &BookSpell| {
             let held = self.order()?.slots.contains(&q.0);
             Some(held.then(|| self.slot(q.0)))
+        }) {
+            return true;
+        }
+        if ask.answer(|_: &BookIds| self.order().map(|o| o.slots.clone())) {
+            return true;
+        }
+        if ask.answer(|q: &BookNamed| {
+            self.order()?;
+            let catalog = &self.spells.as_deref()?.catalog;
+            let mut slots = self.memo.order.slots.iter().enumerate().rev();
+            Some(slots.find_map(|(i, &id)| {
+                let d = catalog.get(id)?;
+                q.names(&d.name, d.rank.as_deref()).then_some(NamedSpell {
+                    slot: i as u32 + 1,
+                    spell_id: id,
+                    pet: false,
+                    passive: d.passive,
+                })
+            }))
         }) {
             return true;
         }

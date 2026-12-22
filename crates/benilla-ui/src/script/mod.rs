@@ -475,8 +475,8 @@ pub use social::{FriendInfo, IgnoreInfo, SocialCall, SocialState, WhoInfo};
 pub use social_read::{SocialAnswer, SocialRead};
 pub use sound::{MusicRequest, SoundRequest};
 pub use spellbook::{
-    resolve_spell_in_books, BookNow, BookSlot, BookSpell, BookTabs, NamedSpell, PetBookState,
-    SpellBookState, SpellCanTargetQuery, SpellSlotView, SpellTabName, SpellTabView,
+    resolve_spell_in_books, BookIds, BookNamed, BookNow, BookSlot, BookSpell, BookTabs, NamedSpell,
+    PetBookState, SpellBookState, SpellCanTargetQuery, SpellSlotView, SpellTabName, SpellTabView,
 };
 pub use stable::{
     StableCall, StableIntent, StablePetSlot, StableQuery, StableState, StableView, NUM_STABLE_SLOTS,
