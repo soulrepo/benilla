@@ -18,6 +18,7 @@ use super::DisplayFacing;
 /// A server-dictated path (`SMSG_MONSTER_MOVE`) in raw WoW coordinates, walked at constant speed
 /// over `duration` from `start`; present only while the unit is on it.
 #[derive(Component, Debug, Clone)]
+#[component(storage = "SparseSet")]
 pub(crate) struct Spline {
     pub(crate) points: Vec<[f32; 3]>,
     pub(crate) start: Instant,
@@ -49,6 +50,7 @@ pub(crate) struct Spline {
 /// `Unit.cpp:9325`) and drops every movement packet from it until an ack carries this id, not the
 /// interrupted path's (`MovementHandler.cpp:295`). [`crate::player::server_ride`] consumes it.
 #[derive(Component, Debug, Clone, Copy)]
+#[component(storage = "SparseSet")]
 pub(crate) struct SplineStopped(pub(crate) u32);
 
 /// A remote unit's mover holds a spline (`CMovement+0xa4`), live or ended: every monster move
@@ -58,6 +60,7 @@ pub(crate) struct SplineStopped(pub(crate) u32);
 /// (`0x619de0`, `0x619dff`-`0x619e70`). It forces the next relayed move's apply (`0x618c43`), which frees it
 /// (`0x618f43` → `0x7c6310`), as a create without a path does (`0x61940c`).
 #[derive(Component, Debug, Clone, Copy)]
+#[component(storage = "SparseSet")]
 pub(crate) struct HeldSpline;
 
 impl Spline {
@@ -1711,6 +1714,7 @@ type SwimMarkQuery = (
 /// The stamp [`mark_swimming_creatures`] leaves once a unit's room claim settles; 1.12 water is
 /// static, so it holds until the unit moves or the `ColliderEpoch` bumps.
 #[derive(Component)]
+#[component(storage = "SparseSet")]
 pub(in crate::net) struct SwimEvaluated;
 
 /// The exit band (yd) below the swim boundary: the player boundary's 1/36-yd hysteresis

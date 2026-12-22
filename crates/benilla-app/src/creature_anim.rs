@@ -760,6 +760,7 @@ pub(crate) enum CastEventKind {
 /// The anim held while a cast is in flight (`SpellVisualKit` field 2): full-body when standing
 /// (`[CGUnit+0xb4]`), a looping masked overlay when moving; reaped by `spell_id`.
 #[derive(Component, Clone, Copy)]
+#[component(storage = "SparseSet")]
 pub(crate) struct CastHold {
     pub(crate) anim_id: u16,
     pub(crate) spell_id: u32,

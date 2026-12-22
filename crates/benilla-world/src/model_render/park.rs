@@ -20,10 +20,12 @@ const PARK_AFTER_FRAMES: u16 = 30;
 
 /// The mesh a parked part put down, restored verbatim on unpark.
 #[derive(Component)]
+#[component(storage = "SparseSet")]
 pub struct ParkedMesh(pub Handle<Mesh>);
 
 /// Consecutive frames this part has been hidden (its own or an ancestor's verdict).
 #[derive(Component, Default)]
+#[component(storage = "SparseSet")]
 pub struct HiddenFrames(pub u16);
 
 /// Counts hidden frames, parks the long-hidden and unparks the shown, by last `PostUpdate`'s

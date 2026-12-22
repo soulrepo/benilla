@@ -620,6 +620,7 @@ const WATER_DRY_RESAMPLE_DIST_SQ: f32 = 0.04;
 /// ~hundreds of transparent M2 batches rather than all ~15k opaque WMO/doodad/creature meshes,
 /// and skip re-querying water when `GlobalTransform::translation()` moved by less than 0.01 yd.
 #[derive(Component)]
+#[component(storage = "SparseSet")]
 pub(crate) struct WaterBlendPart {
     last_pos: Vec3,
 }

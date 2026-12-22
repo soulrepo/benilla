@@ -47,6 +47,7 @@ const EMOTE_PERMITS_FACING: u32 = benilla_formats::EMOTE_FLAG_INTERACTION;
 /// A stationary unit's display-facing state, the client's `CGUnit+0xc98` goal and
 /// `+0xc9c..+0xca8` delta ring; present only while [`drive_display_facing`] governs the unit.
 #[derive(Component)]
+#[component(storage = "SparseSet")]
 pub(crate) struct DisplayFacing {
     /// The raw facing of a unit with no mover state; one with it reads its mover's
     /// ([`RemoteMotion::orientation`]).
@@ -108,6 +109,7 @@ pub(in crate::net) fn smoothed(
 /// The signed yaw the facing pump applied this frame (positive turns left), the client's
 /// `0x607ed0` shuffle latch input; removed the frame the body stops moving.
 #[derive(Component)]
+#[component(storage = "SparseSet")]
 pub(crate) struct FacingStep(pub(crate) f32);
 
 /// Which goal-chain row won, for the `face` trace.
