@@ -44,16 +44,12 @@ pub(super) fn register(app: &mut App) {
         .net_handler(K::CastResult, on_cast_result_report)
         .net_handler(K::CastResult, on_cast_result_chain)
         .net_handler(K::SpellStart, on_spell_start)
-        .net_handler(K::SpellGo, on_spell_go)
-        // `HandleSpellGo`'s tail in its order, each after the edits the one before it queued have
-        // applied, the precast end's loot close among them: the repeat hook (`0x6e81e7`), the
-        // chest's loot target (`0x6e831b`), the deferred attack start (`0x6e8402`), then the
-        // cooldown inserts (`0x6e8425`-`0x6e8570`).
+        // `HandleSpellGo` and its ordered tails (precast end + edits, repeat hook `0x6e81e7`,
+        // chest loot target `0x6e831b`, deferred attack start `0x6e8402`, cooldown inserts
+        // `0x6e8425`-`0x6e8570`) in one handler so `SessionEvent::SpellGo` is not cloned 4× per
+        // cast and other players' raid casts skip the self/pet/loot/repeat legs entirely.
         .init_resource::<GoAttackStart>()
-        .net_handler(K::SpellGo, on_go_repeat)
-        .net_handler(K::SpellGo, on_go_loot_target)
-        .net_handler(K::SpellGo, on_go_attack_start)
-        .net_handler(K::SpellGo, on_go_cooldowns)
+        .net_handler(K::SpellGo, on_spell_go)
         .net_handler(K::SpellChainTargets, on_spell_chain_targets)
         .net_handler(K::SpellFailedOther, on_spell_failed_other)
         .net_handler(K::SpellDelayed, on_spell_delayed)
@@ -119,20 +115,15 @@ pub(crate) struct Lifecycle<'w> {
     play_seq: ResMut<'w, crate::creature_anim::PlaySeq>,
 }
 
-/// The scene a cast lands in: the streamed units, the item store, and the animation, text and
-/// loot sinks.
+/// The scene a cast lands in: the streamed units, the item store, and the animation and edit
+/// sinks.
 #[derive(SystemParam)]
 pub(crate) struct Scene<'w, 's> {
     commands: Commands<'w, 's>,
     casting: Query<'w, 's, &'static Casting>,
-    /// Our own entity, whose attack target the queued edits answer.
-    self_player: Query<'w, 's, Entity, With<SelfPlayer>>,
     stores: Query<'w, 's, &'static mut ObjectStore>,
     items: ResMut<'w, crate::items::Items>,
-    loot_latch: ResMut<'w, crate::ui_loot::LootLatch>,
     cast_events: MessageWriter<'w, CastEvent>,
-    go_targets: MessageWriter<'w, SpellGoTargets>,
-    go_lid: MessageWriter<'w, crate::go_anim::GoLidOpen>,
     /// The precast's changes, applied after this handler.
     edits: Res<'w, crate::creature_anim::UnitEdits>,
 }
@@ -492,16 +483,95 @@ fn on_spell_start(
     }
 }
 
-/// The GO's legs, and the attack its tail defers ([`GoAttackStart`]), which
-/// [`on_go_attack_start`] makes at its place.
-fn on_spell_go(
-    In(ev): In<SessionEvent>,
-    mut l: Lifecycle,
-    mut sc: Scene,
-    mut start: ResMut<GoAttackStart>,
-) {
-    let mark = crate::lanes::mark();
-    if let SessionEvent::SpellGo {
+/// Slim 12-parameter scene for the hot `SMSG_SPELL_GO` body (runs on every spell cast by all
+/// 40 raid members and bosses), avoiding the 35-parameter `Lifecycle + Scene` fetch.
+#[derive(SystemParam)]
+struct SpellGoScene<'w, 's> {
+    commands: Commands<'w, 's>,
+    index: Res<'w, GuidIndex>,
+    self_guid: Res<'w, SelfGuid>,
+    spells: Option<Res<'w, Spells>>,
+    play_seq: ResMut<'w, crate::creature_anim::PlaySeq>,
+    casting: Query<'w, 's, &'static Casting>,
+    self_player: Query<'w, 's, Entity, With<SelfPlayer>>,
+    stores: Query<'w, 's, &'static mut ObjectStore>,
+    cast_events: MessageWriter<'w, CastEvent>,
+    go_targets: MessageWriter<'w, SpellGoTargets>,
+    go_lid: MessageWriter<'w, crate::go_anim::GoLidOpen>,
+    edits: Res<'w, crate::creature_anim::UnitEdits>,
+}
+
+struct SpellGoBodyIn {
+    caster: u64,
+    spell_id: u32,
+    cast_flags: u16,
+    hits: Vec<u64>,
+    misses: Vec<benilla_protocol::messages::SpellGoMiss>,
+    target: Option<u64>,
+    go_target: Option<u64>,
+    points: GoPoints,
+    ammo_display_id: Option<u32>,
+    unit_caster: u64,
+}
+
+#[derive(Default)]
+struct SpellGoTail {
+    is_self: bool,
+    is_pet: bool,
+    has_spell_record: bool,
+    deferred: Option<u64>,
+}
+
+/// Core `SMSG_SPELL_GO` body over the slim 12-param [`SpellGoScene`].
+fn spell_go_body(In(input): In<SpellGoBodyIn>, mut sc: SpellGoScene) -> SpellGoTail {
+    let is_self = sc.self_guid.0 == Some(input.caster);
+    let is_pet = !is_self && pet_go_cooldown(input.caster, &sc.self_guid, &sc.index, &sc.stores);
+    let has_spell_record = sc
+        .spells
+        .as_deref()
+        .and_then(|s| s.catalog.get(input.spell_id))
+        .is_some();
+    let engaged = is_self
+        && sc
+            .self_player
+            .single()
+            .is_ok_and(|me| sc.edits.attacking(me));
+    let deferred = spell_go(
+        input.caster,
+        input.spell_id,
+        input.cast_flags,
+        input.hits,
+        input.misses,
+        input.target,
+        input.go_target,
+        input.points,
+        input.ammo_display_id,
+        input.unit_caster,
+        &mut sc.commands,
+        &sc.index,
+        &sc.casting,
+        &mut sc.cast_events,
+        &mut sc.go_targets,
+        &sc.self_guid,
+        &sc.stores,
+        &mut sc.go_lid,
+        sc.spells.as_deref(),
+        (&sc.edits, engaged),
+        sc.play_seq.next(),
+    );
+    SpellGoTail {
+        is_self,
+        is_pet,
+        has_spell_record,
+        deferred,
+    }
+}
+
+/// Combined `HandleSpellGo` handler: runs the slim body, applies its unit edits, then executes
+/// only the tail legs that apply to this cast in exact reference order (repeat hook → chest loot
+/// target → deferred auto-attack start → cooldown inserts / 120 s sweep).
+fn on_spell_go(In(ev): In<SessionEvent>, world: &mut World) {
+    let SessionEvent::SpellGo {
         caster,
         spell_id,
         cast_flags,
@@ -513,47 +583,74 @@ fn on_spell_go(
         source,
         dest,
         ammo_display_id,
+        item_caster,
         unit_caster,
-        ..
     } = ev
-    {
-        let points = GoPoints {
+    else {
+        return;
+    };
+    let mark = crate::lanes::mark();
+    let no_hit = hits.is_empty();
+    let input = SpellGoBodyIn {
+        caster,
+        spell_id,
+        cast_flags,
+        hits,
+        misses,
+        target,
+        go_target,
+        points: GoPoints {
             mask: target_mask,
             source,
             dest,
-        };
-        // No hit leaves the start at the packet's target, the `Deviation:` in [`spell_go`].
-        let no_hit = hits.is_empty();
-        let deferred = {
-            let engaged = sc
-                .self_player
-                .single()
-                .is_ok_and(|me| sc.edits.attacking(me));
-            spell_go(
-                caster,
-                spell_id,
-                cast_flags,
-                hits,
-                misses,
-                target,
-                go_target,
-                points,
-                ammo_display_id,
-                unit_caster,
-                &mut sc.commands,
-                &l.index,
-                &sc.casting,
-                &mut sc.cast_events,
-                &mut sc.go_targets,
-                &l.self_guid,
-                &sc.stores,
-                &mut sc.go_lid,
-                l.spells.as_deref(),
-                (&sc.edits, engaged),
-                l.play_seq.next(),
-            )
-        };
-        start.0 = deferred.map(|guid| (guid, no_hit, mark));
+        },
+        ammo_display_id,
+        unit_caster,
+    };
+    let tail = match world.run_system_cached_with(spell_go_body, input) {
+        Ok(tail) => tail,
+        Err(e) => {
+            error!("net: handler `spell_go_body` did not run: {e}");
+            return;
+        }
+    };
+    crate::creature_anim::apply_unit_edits(world);
+    if crate::ui_tradeskill::hook_runs(
+        tail.is_self.then_some(caster),
+        caster,
+        item_caster,
+        unit_caster,
+        cast_flags,
+    ) {
+        crate::ui_tradeskill::repeat_hook_at_go_spell(spell_id, world);
+    }
+    if tail.is_self && go_target.is_some() {
+        if let Err(e) =
+            world.run_system_cached_with(go_loot_target_sys, (caster, spell_id, go_target))
+        {
+            debug!("net: the GO's loot target leg did not run: {e}");
+        }
+        crate::creature_anim::apply_unit_edits(world);
+    }
+    if let Some(guid) = tail.deferred {
+        world.resource_mut::<GoAttackStart>().0 = Some((guid, no_hit, mark));
+        crate::lanes::flush(world);
+        if let Err(e) = world.run_system_cached(go_attack_start) {
+            debug!("net: the GO's attack start did not run: {e}");
+        }
+        crate::creature_anim::apply_unit_edits(world);
+    }
+    if tail.has_spell_record {
+        let sweep_due = world
+            .get_resource::<Cooldowns>()
+            .is_some_and(|c| c.sweep_due(Instant::now()));
+        if tail.is_self || tail.is_pet || sweep_due {
+            if let Err(e) =
+                world.run_system_cached_with(go_cooldowns_sys, (caster, spell_id, item_caster))
+            {
+                debug!("net: the GO's cooldown leg did not run: {e}");
+            }
+        }
     }
 }
 
@@ -562,29 +659,8 @@ fn on_spell_go(
 #[derive(Resource, Default)]
 struct GoAttackStart(Option<(u64, bool, crate::lanes::Mark)>);
 
-/// The GO's deferred auto-attack start (`0x6e8402` → `0x6131a0`), after its chest's loot target
-/// and the precast end's loot release (`0x6e7fc5`), which the legs' edits made as they returned:
-/// the player's Attack at the hit unit, whose validator (`0x612df0`, `0x6131aa`) refuses on the
-/// actor's state or the target with its line and no swing, selects the hit whatever is selected
-/// and signals in place, behind the GO's reports, then swings at the selection it re-read
-/// (`0x6130c1`) ([`crate::script_calls::ScriptCallHost::engine_attack`]). Its signals fire in
-/// place, so what the GO's earlier legs raised fires first, as each fired inside its call: the
-/// lanes flush ahead of the start ([`crate::lanes::flush`]), the precast end's `LOOT_CLOSED`
-/// (`0x6e7fc5` → `0x4c1dac`) among them.
-fn on_go_attack_start(In(ev): In<SessionEvent>, world: &mut World) {
-    if !matches!(ev, SessionEvent::SpellGo { .. }) || world.resource::<GoAttackStart>().0.is_none()
-    {
-        return;
-    }
-    crate::lanes::flush(world);
-    if let Err(e) = world.run_system_cached_with(go_attack_start, ev) {
-        debug!("net: the GO's attack start did not run: {e}");
-    }
-}
-
-/// [`on_go_attack_start`]'s start, past the flush.
+/// The GO's deferred auto-attack start (`0x6e8402` → `0x6131a0`), past the flush.
 fn go_attack_start(
-    In(ev): In<SessionEvent>,
     mut start: ResMut<GoAttackStart>,
     mut set: crate::script_calls::VmWith<
         crate::script_calls::disjoint::Pair<
@@ -593,7 +669,7 @@ fn go_attack_start(
         >,
     >,
 ) {
-    if let (SessionEvent::SpellGo { .. }, Some((guid, no_hit, mark))) = (ev, start.0.take()) {
+    if let Some((guid, no_hit, mark)) = start.0.take() {
         // The fallback starts only at a unit the validator keeps, so its pick never runs the
         // nearest-enemy cycle (`0x6130b5`) for a target the player is friendly toward.
         if no_hit && !set.own().p0().keeps(guid) {
@@ -616,63 +692,58 @@ fn go_attack_start(
     }
 }
 
-/// The go's tradeskill repeat hook ([`crate::ui_tradeskill::repeat_hook_at_go`]), between its
-/// legs and its chest's loot target.
-fn on_go_repeat(In(ev): In<SessionEvent>, world: &mut World) {
-    if let ev @ SessionEvent::SpellGo { .. } = ev {
-        crate::ui_tradeskill::repeat_hook_at_go(ev, world);
-    }
-}
-
 /// The go's chest loot target ([`arm_chest_loot_target`]), after its repeat hook and the precast
-/// end's loot close, which the legs' edits made as they returned.
-fn on_go_loot_target(In(ev): In<SessionEvent>, l: Lifecycle, mut sc: Scene) {
-    if let SessionEvent::SpellGo {
+/// end's loot close.
+fn go_loot_target_sys(
+    In((caster, spell_id, go_target)): In<(u64, u32, Option<u64>)>,
+    self_guid: Res<SelfGuid>,
+    index: Res<GuidIndex>,
+    stores: Query<&mut ObjectStore>,
+    spells: Option<Res<Spells>>,
+    mut loot_latch: ResMut<crate::ui_loot::LootLatch>,
+) {
+    arm_chest_loot_target(
         caster,
         spell_id,
         go_target,
-        ..
-    } = ev
-    {
-        arm_chest_loot_target(
-            caster,
-            spell_id,
-            go_target,
-            &l.self_guid,
-            &l.index,
-            &sc.stores,
-            l.spells.as_deref(),
-            &mut sc.loot_latch,
-        );
-    }
+        &self_guid,
+        &index,
+        &stores,
+        spells.as_deref(),
+        &mut loot_latch,
+    );
 }
 
 /// The go's cooldown inserts ([`go_cooldown_inserts`]), after its chest's loot target.
-fn on_go_cooldowns(In(ev): In<SessionEvent>, mut l: Lifecycle, mut sc: Scene) {
-    if let SessionEvent::SpellGo {
+#[allow(clippy::too_many_arguments)]
+fn go_cooldowns_sys(
+    In((caster, spell_id, item_caster)): In<(u64, u32, Option<u64>)>,
+    index: Res<GuidIndex>,
+    self_guid: Res<SelfGuid>,
+    stores: Query<&mut ObjectStore>,
+    net: Res<NetCommands>,
+    mut cooldowns: ResMut<Cooldowns>,
+    spells: Option<Res<Spells>>,
+    mut items: ResMut<crate::items::Items>,
+    mut pet_bar: ResMut<crate::ui_pet::PetBar>,
+    spell_mods: Res<crate::spell::SpellModifiers>,
+) {
+    go_cooldown_inserts(
         caster,
         spell_id,
         item_caster,
-        ..
-    } = ev
-    {
-        go_cooldown_inserts(
-            caster,
-            spell_id,
-            item_caster,
-            &l.index,
-            &l.self_guid,
-            &sc.stores,
-            &l.net,
-            (
-                &mut l.cooldowns,
-                l.spells.as_deref(),
-                &mut sc.items,
-                &mut l.pet_bar,
-                &l.spell_mods,
-            ),
-        );
-    }
+        &index,
+        &self_guid,
+        &stores,
+        &net,
+        (
+            &mut cooldowns,
+            spells.as_deref(),
+            &mut items,
+            &mut pet_bar,
+            &spell_mods,
+        ),
+    );
 }
 
 fn on_spell_chain_targets(In(ev): In<SessionEvent>, l: Lifecycle, mut sc: Scene) {
@@ -1364,7 +1435,7 @@ fn cast_result_rest(
                 spell_id,
                 kind: CastEventKind::Fail,
                 seq,
-                at: Some(crate::lanes::stamp()),
+                at: Some(crate::lanes::order_stamp()),
             });
         }
     }
@@ -1545,7 +1616,7 @@ fn spell_start(
         spell_id,
         kind: CastEventKind::Start,
         seq,
-        at: Some(crate::lanes::stamp()),
+        at: Some(crate::lanes::order_stamp()),
     });
 }
 
@@ -1701,7 +1772,7 @@ fn spell_go(
         .collect();
 
     // The GO's place among the packets, one for every leg it plays: the cast kit, the impacts.
-    let at = crate::lanes::stamp();
+    let at = crate::lanes::order_stamp();
     // The caster slot is the second guid looked up as a unit (`0x6e7f8b`, mask 8): a game object's
     // cast writes it 0, so it finds none and skips every leg that needs one.
     let unit = index
@@ -1745,8 +1816,7 @@ fn spell_go(
     // precede the CastEvent: the cast kit's chain proc consumes it the same frame. The reference
     // gates it on the attribute predicate `0x6e4870`, whose role here is untraced; this fills
     // unconditionally, harmless since consumption needs a chain proc and every fill clears.
-    let hit_guids: Vec<u64> = hits.iter().map(|&(g, _)| g).collect();
-    fill_chain_hops(unit_caster, e, &hit_guids, commands, index);
+    fill_chain_hops_resolved(unit_caster, e, &hits, commands);
     cast_events.write(CastEvent {
         entity: e,
         spell_id,
@@ -1818,7 +1888,7 @@ fn spell_failed_other(
             spell_id,
             kind: CastEventKind::Fail,
             seq,
-            at: Some(crate::lanes::stamp()),
+            at: Some(crate::lanes::order_stamp()),
         });
     }
 }
@@ -2135,6 +2205,23 @@ fn set_spell_modifier(
     mods: &mut crate::spell::SpellModifiers,
 ) {
     mods.set(flat, mask_bit, op, value);
+}
+
+/// Fast path of [`fill_chain_hops`] when `hits` has already been resolved through [`GuidIndex`].
+fn fill_chain_hops_resolved(
+    caster: u64,
+    caster_entity: Entity,
+    hits: &[(u64, Entity)],
+    commands: &mut Commands,
+) {
+    let hops: Vec<Entity> = hits
+        .iter()
+        .filter(|&&(g, _)| g != caster)
+        .map(|&(_, ent)| ent)
+        .collect();
+    commands
+        .entity(caster_entity)
+        .try_insert(crate::entities::ChainHops(hops));
 }
 
 /// The caster's chain-hop array from a wire target list, as `0x605780`: clear, then fill,

@@ -102,7 +102,11 @@ impl Wielded {
 /// it, not on sheath (`0x5fd360`); `0x6e3480` reads its reach. Its hooks mirror it into the
 /// queue, which answers it for the VM pass ([`UnitEdits::attack_target`]).
 #[derive(Component)]
-#[component(on_insert = edits::engaged_inserted, on_replace = edits::engaged_replaced)]
+#[component(
+    storage = "SparseSet",
+    on_insert = edits::engaged_inserted,
+    on_replace = edits::engaged_replaced
+)]
 pub(crate) struct Engaged(pub(crate) u64);
 
 /// The stop in flight, the reference's `[+0xc54]`, kept for the one unit that sets it: only
@@ -141,6 +145,7 @@ impl AttackStopInFlight {
 /// `SMSG_SPELL_START` (`CastHold`, `0x6e7901`), then the fire clip per GO; the reference holds
 /// HoldBow (109) from the end of the Load until the first GO.
 #[derive(Component)]
+#[component(storage = "SparseSet")]
 pub(crate) struct AutoRepeatArmed;
 
 /// The displayed nocked ammo, the reference's `[+0xd28]`/`[+0xd2c]` (`UpdateAmmoDisplay`
@@ -692,6 +697,7 @@ impl AttackSeam<'_, '_> {
 /// Mid-cast (`SMSG_SPELL_START` to GO or failure), inserted only for a nonzero cast time and
 /// removed by the same spell id (the reference's reap `0x614150(spellId, 0)` is keyed).
 #[derive(Component, Clone, Copy)]
+#[component(storage = "SparseSet")]
 pub(crate) struct Casting {
     pub(crate) spell_id: u32,
     #[allow(dead_code)]

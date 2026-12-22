@@ -1328,6 +1328,12 @@ fn select_in_place(world: &mut World, select: OwedSelect) {
 /// place ([`super::release::in_place`]), so its sends go out in the packet and its signals'
 /// listeners run there: the reference signals inside the packet (`0x49389c`, `0x493a73`).
 pub(super) fn run_owed_selects(world: &mut World, _: crate::lanes::Stamp) {
+    if world
+        .get_resource::<OwedSelects>()
+        .is_none_or(|o| o.0.is_empty())
+    {
+        return;
+    }
     let Some(mut owed) = world.get_resource_mut::<OwedSelects>() else {
         return;
     };

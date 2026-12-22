@@ -321,6 +321,12 @@ impl Cooldowns {
     /// receive time has reached the stored time (`0xcee8b8`, 0 before the first), which moves to
     /// 120 s past it (`0x6e8611`), then `0x6e1910` on each list. A record with only a global
     /// cooldown left goes, so the global cooldown it carried reads no more.
+    /// Whether the 120 s periodic expiry sweep at `SMSG_SPELL_GO` is due now.
+    #[inline]
+    pub(crate) fn sweep_due(&self, now: Instant) -> bool {
+        !self.next_sweep.is_some_and(|due| now < due)
+    }
+
     pub(crate) fn sweep_at_go(&mut self, pet: &mut Cooldowns, now: Instant) {
         if self.next_sweep.is_some_and(|due| now < due) {
             return;

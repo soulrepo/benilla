@@ -140,7 +140,7 @@ impl ViewLog {
     pub(crate) fn open(&mut self) {
         if !self.open {
             self.entries.push(Entry {
-                at: crate::lanes::stamp(),
+                at: crate::lanes::order_stamp(),
                 changes: Vec::new(),
             });
             self.open = true;

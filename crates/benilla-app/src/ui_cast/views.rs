@@ -231,6 +231,9 @@ fn packets_begin(world: &mut World) {
     let view = live_view(world);
     if let Some(mut views) = world.get_resource_mut::<CastViews>() {
         views.last = view;
+        if views.live.is_none() {
+            views.live = view;
+        }
     }
 }
 
@@ -348,5 +351,5 @@ pub(super) fn add_cast_views_lane(app: &mut App) {
                 .in_set(crate::ui_script::UiFeed)
                 .run_if(not(crate::ui_script::ingame_ui_up)),
         );
-    crate::net::handlers::add_packet_end(app, packet_end);
+    crate::net::handlers::add_cast_view_packet_end(app, packet_end);
 }

@@ -102,6 +102,17 @@ impl PartialOrd for Stamp {
 /// The one clock every lane stamps from.
 static CLOCK: AtomicU64 = AtomicU64::new(1);
 
+/// Monotonic counter incremented only by [`stamp`] (actual lane pushes), never by
+/// [`order_stamp`] (non-lane Bevy messages and passive view-log timestamps). Lets the net
+/// dispatcher skip the 35-lane [`due`] scan on any packet that pushed to no lane.
+static LANE_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// Current lane-push epoch ([`LANE_EPOCH`]).
+#[inline]
+pub(crate) fn lane_epoch() -> u64 {
+    LANE_EPOCH.load(Ordering::Relaxed)
+}
+
 thread_local! {
     /// The item firing on this thread, which what is pushed meanwhile nests under.
     static FIRING: Cell<Option<Stamp>> = const { Cell::new(None) };
@@ -113,7 +124,19 @@ thread_local! {
 /// The next stamp: a fresh one, or with an item firing, one nested under it.
 pub(crate) fn stamp() -> Stamp {
     let n = CLOCK.fetch_add(1, Ordering::Relaxed);
+    LANE_EPOCH.fetch_add(1, Ordering::Relaxed);
     TAKEN.set(TAKEN.get() + 1);
+    match FIRING.get() {
+        Some(cause) if usize::from(cause.len) < DEPTH => cause.child(n),
+        _ => Stamp::root(n),
+    }
+}
+
+/// Ordering stamp for non-lane Bevy messages (`CastEvent`, `FieldChanged`, `DisplayRebuilt`,
+/// `KitPush`, `tear_down`) and passive origin-only view logs (`ViewLog`, `packet_at`): shares the
+/// same monotonic `CLOCK` ordering as [`stamp`] without bumping [`LANE_EPOCH`].
+pub(crate) fn order_stamp() -> Stamp {
+    let n = CLOCK.fetch_add(1, Ordering::Relaxed);
     match FIRING.get() {
         Some(cause) if usize::from(cause.len) < DEPTH => cause.child(n),
         _ => Stamp::root(n),
@@ -510,6 +533,22 @@ pub(crate) fn flush(world: &mut World) -> bool {
     fire_through(world, false, None);
     span_starts(world);
     true
+}
+
+/// [`flush`] for the net dispatcher: returns `true` iff the in-game interface is up and no lane
+/// remains [`due`] after flushing (so the dispatcher can skip subsequent [`due`] scans while
+/// [`lane_epoch`] stays unchanged).
+pub(crate) fn flush_for_dispatch(world: &mut World) -> bool {
+    if !crate::ui_script::ingame_ui_up_in(world) {
+        return false;
+    }
+    if !due(world) {
+        return true;
+    }
+    FLUSHES.set(FLUSHES.get() + 1);
+    fire_through(world, false, None);
+    span_starts(world);
+    !due(world)
 }
 
 /// Run `f`, an engine step outside any call (a packet's callback, a close core, a teardown), in

@@ -185,16 +185,74 @@ pub(crate) fn measure(world: &mut World) {
 /// ([`crate::lanes::LaneApp::add_span_start`]).
 type PacketEnd = fn(&mut World, crate::lanes::Stamp);
 
+#[derive(Clone, Copy)]
+enum PacketEndEntry {
+    Always(PacketEnd),
+    CastView(PacketEnd),
+}
+
 /// Every [`PacketEnd`], in registration order.
 #[derive(Resource, Default, Clone)]
-struct PacketEnds(Vec<PacketEnd>);
+struct PacketEnds(Vec<PacketEndEntry>);
 
-/// Register a [`PacketEnd`].
+/// Register a [`PacketEnd`] that runs after every packet.
 pub(crate) fn add_packet_end(app: &mut App, end: PacketEnd) {
     app.world_mut()
         .get_resource_or_init::<PacketEnds>()
         .0
-        .push(end);
+        .push(PacketEndEntry::Always(end));
+}
+
+/// Register the [`crate::ui_cast::views`] packet end, which is skipped on verified non-cast /
+/// other-player combat packets that cannot touch `CastView` or `OwedSelects`.
+pub(crate) fn add_cast_view_packet_end(app: &mut App, end: PacketEnd) {
+    app.world_mut()
+        .get_resource_or_init::<PacketEnds>()
+        .0
+        .push(PacketEndEntry::CastView(end));
+}
+
+/// Whether `ev` can possibly alter `CastView` (`PendingCast`, `QueuedMeleeSpell`, `SpellTargeting`,
+/// `AutoRepeatActive`, self `Engaged`, self shapeshift form) or queue an `OwedSelect` that binds a
+/// targeting cursor. Returns `false` only for high-frequency packets statically proven to touch
+/// none of those states.
+fn may_change_cast_view(ev: &SessionEvent, self_guid: Option<u64>) -> bool {
+    match ev {
+        SessionEvent::UnitMove { .. }
+        | SessionEvent::MonsterMove { .. }
+        | SessionEvent::MoveTimeSkipped { .. }
+        | SessionEvent::SpellDamageLog(_)
+        | SessionEvent::PeriodicAuraLog(_)
+        | SessionEvent::SpellHealLog(_)
+        | SessionEvent::SpellEnergizeLog(_)
+        | SessionEvent::DamageShield(_)
+        | SessionEvent::SpellLogMiss(_)
+        | SessionEvent::SpellLogExecute(_)
+        | SessionEvent::PartyKillLog(_)
+        | SessionEvent::SpellInstaKillLog(_)
+        | SessionEvent::ProcResist(_)
+        | SessionEvent::SpellOrDamageImmune(_)
+        | SessionEvent::SpellDispelLog(_)
+        | SessionEvent::DispelFailed(_)
+        | SessionEvent::EnchantmentLog(_)
+        | SessionEvent::EnvironmentalDamageLog(_)
+        | SessionEvent::PlaySpellVisual { .. }
+        | SessionEvent::MountSpecial { .. }
+        | SessionEvent::SpellChainTargets { .. }
+        | SessionEvent::AuraDuration { .. }
+        | SessionEvent::PartyMemberStats { .. }
+        | SessionEvent::Pong { .. } => false,
+        SessionEvent::AttackerState(s) => {
+            self_guid.is_none_or(|me| s.attacker == me || s.victim == me)
+        }
+        SessionEvent::SpellStart { caster, target, .. } => {
+            self_guid.is_none_or(|me| *caster == me || *target == Some(me))
+        }
+        SessionEvent::SpellGo { caster, .. }
+        | SessionEvent::SpellFailedOther { caster, .. }
+        | SessionEvent::SpellDelayed { caster, .. } => self_guid.is_none_or(|me| *caster == me),
+        _ => true,
+    }
 }
 
 /// One drain's dispatch in wire order, each handler's commands applied before the next event,
@@ -211,56 +269,61 @@ pub(crate) fn dispatch(world: &mut World, events: Vec<SessionEvent>) {
     let handlers = world.remove_resource::<NetHandlers>().unwrap_or_default();
     let ends = world.remove_resource::<PacketEnds>();
     let ends_slice = ends.as_ref().map_or(&[][..], |e| e.0.as_slice());
-    let mut lanes_clean = true;
-    if !crate::lanes::flush(world) {
+    let mut lanes_clean = if !crate::lanes::flush(world) {
         crate::lanes::span_starts(world);
-        lanes_clean = crate::ui_script::ingame_ui_up_in(world);
-    }
+        crate::ui_script::ingame_ui_up_in(world) && !crate::lanes::due(world)
+    } else {
+        !crate::lanes::due(world)
+    };
+    let run_ends = |world: &mut World, at: crate::lanes::Stamp, cast_view: bool| {
+        for entry in ends_slice {
+            match *entry {
+                PacketEndEntry::Always(end) => end(world, at),
+                PacketEndEntry::CastView(end) if cast_view => end(world, at),
+                PacketEndEntry::CastView(_) => {}
+            }
+        }
+    };
     crate::lanes::at_packets(|| {
         let mut packet_at: Option<crate::lanes::Stamp> = None;
+        let mut packet_epoch = 0u64;
+        let mut packet_cast_view = false;
         for ev in events {
             let last = ends_its_packet(&ev);
-            let pure_move = last && packet_at.is_none() && is_pure_move(&ev);
-            if !ends_slice.is_empty() && packet_at.is_none() {
-                packet_at = Some(crate::lanes::stamp());
+            if packet_at.is_none() {
+                packet_epoch = crate::lanes::lane_epoch();
+                packet_cast_view = false;
+                if !ends_slice.is_empty() {
+                    packet_at = Some(crate::lanes::order_stamp());
+                }
             }
-            let mark_before = crate::lanes::mark();
+            if !packet_cast_view {
+                let self_guid = world
+                    .get_resource::<crate::net::SelfGuid>()
+                    .and_then(|g| g.0);
+                if may_change_cast_view(&ev, self_guid) {
+                    packet_cast_view = true;
+                }
+            }
             handlers.run(world, ev);
             if last {
                 if let Some(at) = packet_at.take() {
-                    for end in ends_slice {
-                        end(world, at);
-                    }
+                    run_ends(world, at, packet_cast_view);
                 }
-                if pure_move && lanes_clean && crate::lanes::mark() == mark_before {
+                if lanes_clean && crate::lanes::lane_epoch() == packet_epoch {
                     continue;
                 }
-                let flushed = crate::lanes::flush(world);
-                lanes_clean = flushed || crate::ui_script::ingame_ui_up_in(world);
+                lanes_clean = crate::lanes::flush_for_dispatch(world);
             }
         }
         if let Some(at) = packet_at.take() {
-            for end in ends_slice {
-                end(world, at);
-            }
+            run_ends(world, at, packet_cast_view);
         }
     });
     if let Some(ends) = ends {
         world.insert_resource(ends);
     }
     world.insert_resource(handlers);
-}
-
-/// Single-event pure-movement packets that never write cooldown origin logs; when no lane was
-/// stamped during their handler (`lanes::mark()` unchanged) and lanes were already clean, the
-/// 35-lane `lanes::flush` scan is a guaranteed no-op.
-fn is_pure_move(ev: &SessionEvent) -> bool {
-    matches!(
-        ev,
-        SessionEvent::UnitMove { .. }
-            | SessionEvent::MonsterMove { .. }
-            | SessionEvent::MoveTimeSkipped { .. }
-    )
 }
 
 /// Whether `ev` is the last event its packet decodes to (`benilla_protocol::decode`): an update

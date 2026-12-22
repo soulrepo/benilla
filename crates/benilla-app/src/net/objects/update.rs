@@ -27,7 +27,10 @@ use super::super::{
     write_fields, FieldChanged, Guid, NetEntity, NetHandlerApp, ObjectStore, UnitMoveModes,
     UnitSpeeds,
 };
-use super::{item_watch, object_create, object_move, CreateBlock, Landing, Scene};
+use super::{
+    item_watch, object_create, object_move, CreateBlock, CreateFieldMeta, Landing,
+    ObjectValuesScene, Scene,
+};
 use crate::field_watch::{Notified, Sent};
 use crate::query_cache::Ask;
 use crate::transport::TransportRider;
@@ -334,10 +337,11 @@ fn on_object_create(In(ev): In<SessionEvent>, mut sc: Scene) {
     // The lookup that brings a released object back (`0x46612d` → `0x464530`).
     let live = sc.index.0.get(&guid).copied();
     let kept = live.is_none().then(|| sc.released.take(guid)).flatten();
+    let meta = CreateFieldMeta::from_fields(kind, &fields);
     let moved = match (live, kept) {
         (Some(e), _) => {
             found_live(&mut sc, e);
-            object_create(&mut sc, block, &fields, Landing::Live(e));
+            object_create(&mut sc, block, meta, Landing::Live(e));
             match sc.stores.get_mut(e) {
                 Ok(mut store) => write_logged(&mut sc.view_log, guid, &mut store, fields),
                 Err(_) => {
@@ -354,7 +358,7 @@ fn on_object_create(In(ev): In<SessionEvent>, mut sc: Scene) {
                 body,
             }),
         ) => {
-            let moved = write_fields(&mut store, fields.clone());
+            let moved = write_fields(&mut store, fields);
             let (pose, modes, (xp_awarded, controlled), display, kept_anchor) = match body {
                 Body::World {
                     pose,
@@ -379,7 +383,7 @@ fn on_object_create(In(ev): In<SessionEvent>, mut sc: Scene) {
             let e = object_create(
                 &mut sc,
                 block,
-                &fields,
+                meta,
                 Landing::New {
                     store,
                     kept_pose,
@@ -405,13 +409,12 @@ fn on_object_create(In(ev): In<SessionEvent>, mut sc: Scene) {
         (None, None) => {
             allocate(&mut sc, guid, world_type(kind));
             sc.view_log.replaced(guid, None);
-            let store = fields.clone();
             let e = object_create(
                 &mut sc,
                 block,
-                &fields,
+                meta,
                 Landing::New {
-                    store,
+                    store: fields,
                     kept_pose: None,
                     kept_anchor: None,
                 },
@@ -548,18 +551,24 @@ fn log_destroy(sc: &mut Scene, guid: u64) {
 }
 
 /// A values block (`0x467160`): written into a held object, or one it brings back; a guid the
-/// manager knows neither way is skipped (`0x465bb0`).
-fn on_object_values(In(ev): In<SessionEvent>, mut sc: Scene) {
+/// manager knows neither way is skipped (`0x465bb0`). Uses the slim 11-parameter
+/// [`ObjectValuesScene`] instead of the 62-parameter [`Scene`].
+fn on_object_values(In(ev): In<SessionEvent>, mut sc: ObjectValuesScene) {
     let SessionEvent::ObjectValues { guid, fields } = ev else {
         return;
     };
     // Our corpse's `CORPSE_FIELD_FLAGS` can flip to BONES under a live guid; the reclaim latch is
     // re-asked on that edge, as the reference's `FLAGS` handler does (`0x5d6d60`).
     crate::death::net::recheck_corpse(guid, &fields, &sc.self_guid, &mut sc.death_net);
-    let sent: Vec<u16> = fields.raw_fields().map(|(index, _)| index).collect();
+    let second_pass = !guid::first_pass(guid);
+    let sent: Vec<u16> = if second_pass {
+        fields.raw_fields().map(|(index, _)| index).collect()
+    } else {
+        Vec::new()
+    };
     let moved = match sc.index.0.get(&guid).copied() {
         Some(e) => {
-            found_live(&mut sc, e);
+            found_live_in(&sc.pending, &mut sc.commands, e);
             match sc.stores.get_mut(e) {
                 Ok(mut store) => Some(write_logged(&mut sc.view_log, guid, &mut store, fields)),
                 Err(_) => None,
@@ -571,7 +580,18 @@ fn on_object_values(In(ev): In<SessionEvent>, mut sc: Scene) {
                  body,
              }| {
                 let moved = write_fields(&mut store, fields);
-                respawn(&mut sc, guid, body, store, None);
+                respawn_in(
+                    &mut sc.commands,
+                    &mut sc.index,
+                    &mut sc.view_log,
+                    &mut sc.pass,
+                    &mut sc.list,
+                    sc.selection.as_mut(),
+                    guid,
+                    body,
+                    store,
+                    None,
+                );
                 moved
             },
         ),
@@ -579,7 +599,9 @@ fn on_object_values(In(ev): In<SessionEvent>, mut sc: Scene) {
     if let Some(moved) = moved {
         sc.pass.copies.insert(guid, moved);
     }
-    notify_in_place(&mut sc, Notify::Values { guid, sent });
+    if second_pass {
+        sc.pass.blocks.push(Notify::Values { guid, sent });
+    }
 }
 
 /// A written block's place in the notify pass, which reads every block in packet order
@@ -683,15 +705,41 @@ fn on_objects_near(In(ev): In<SessionEvent>, mut sc: Scene) {
 /// A released object back in the live table off a values, movement or near-objects block: a new
 /// entity with what it kept, `store` its fields now and `pose` the block's, if any.
 fn respawn(sc: &mut Scene, guid: u64, body: Body, store: ObjectFields, pose: Option<Transform>) {
+    respawn_in(
+        &mut sc.commands,
+        &mut sc.index,
+        &mut sc.view_log,
+        &mut sc.pass,
+        &mut sc.list,
+        sc.selection.as_mut(),
+        guid,
+        body,
+        store,
+        pose,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn respawn_in(
+    commands: &mut Commands,
+    index: &mut crate::net::GuidIndex,
+    view_log: &mut crate::ui_unit::views::ViewLog,
+    pass: &mut UpdatePass,
+    list: &mut ObjectList,
+    selection: Option<&mut ResMut<crate::target::Selection>>,
+    guid: u64,
+    body: Body,
+    store: ObjectFields,
+    pose: Option<Transform>,
+) {
     match body {
         Body::Item {
             container,
             countdowns,
         } => {
-            let e =
-                crate::items::spawn_item(&mut sc.commands, &mut sc.index, guid, store, container);
-            sc.commands.entity(e).insert(countdowns);
-            sc.view_log.countdowns(guid, None);
+            let e = crate::items::spawn_item(commands, index, guid, store, container);
+            commands.entity(e).insert(countdowns);
+            view_log.countdowns(guid, None);
         }
         Body::World {
             kind,
@@ -706,7 +754,7 @@ fn respawn(sc: &mut Scene, guid: u64, body: Body, store: ObjectFields, pose: Opt
             display,
             anchor,
         } => {
-            let mut entity = sc.commands.spawn((
+            let mut entity = commands.spawn((
                 Guid(guid),
                 NetEntity {
                     kind,
@@ -716,7 +764,7 @@ fn respawn(sc: &mut Scene, guid: u64, body: Body, store: ObjectFields, pose: Opt
                 pose.unwrap_or(kept_pose),
                 Visibility::default(),
                 ObjectStore(store),
-                sc.list.link(),
+                list.link(),
             ));
             entity.vis_chain_only();
             if let Some(s) = speeds {
@@ -741,12 +789,12 @@ fn respawn(sc: &mut Scene, guid: u64, body: Body, store: ObjectFields, pose: Opt
                 entity.insert(anchor);
             }
             let e = entity.id();
-            sc.index.0.insert(guid, e);
-            crate::target::object_held(sc.selection.as_mut(), guid, e);
+            index.0.insert(guid, e);
+            crate::target::object_held(selection, guid, e);
         }
     }
-    sc.pass.reactivated.push(guid);
-    sc.view_log.replaced(guid, None);
+    pass.reactivated.push(guid);
+    view_log.replaced(guid, None);
 }
 
 /// The out-of-range list, which the protocol hands over only as a packet's first block
@@ -772,8 +820,16 @@ fn on_objects_removed(In(ev): In<SessionEvent>, mut sc: Scene, script: Option<No
 /// The lookup of a create, values, movement or near-objects block that finds the object live
 /// clears its release-pending bit (`0x464530` → `0x4645b2`).
 fn found_live(sc: &mut Scene, e: Entity) {
-    if sc.pending.contains(e) {
-        sc.commands.entity(e).remove::<ReleasePending>();
+    found_live_in(&sc.pending, &mut sc.commands, e);
+}
+
+fn found_live_in(
+    pending: &Query<(Entity, &Guid), With<ReleasePending>>,
+    commands: &mut Commands,
+    e: Entity,
+) {
+    if pending.contains(e) {
+        commands.entity(e).remove::<ReleasePending>();
     }
 }
 
@@ -879,7 +935,7 @@ fn on_object_destroyed(In(ev): In<SessionEvent>, mut sc: Scene, script: Option<N
         free_item(&mut sc, guid);
         return;
     }
-    let at = crate::lanes::stamp();
+    let at = crate::lanes::order_stamp();
     sc.commands
         .entity(e)
         .queue(move |ent: EntityWorldMut| super::tear_down(ent, at, true));
@@ -1115,7 +1171,7 @@ fn release(sc: &mut Scene, guid: u64) {
     if sc.item_objects.contains(e) {
         sc.commands.entity(e).despawn();
     } else {
-        let at = crate::lanes::stamp();
+        let at = crate::lanes::order_stamp();
         sc.commands
             .entity(e)
             .queue(move |ent: EntityWorldMut| super::tear_down(ent, at, false));
@@ -1226,8 +1282,16 @@ fn notify(sc: &mut Scene, guid: u64, block: Notified, bridged: bool) {
             .edges()
             .any(|(index, old, new)| rebuilds(index, old, new))
     {
-        let fields = fields.clone();
-        rebuild_owed = display_changed(sc, e, guid, &fields);
+        rebuild_owed = display_changed_in(
+            sc.creatures.as_deref(),
+            &mut sc.held_displays,
+            &mut sc.worn_pins,
+            &sc.names,
+            &sc.net,
+            e,
+            guid,
+            fields,
+        );
     }
     let Some(fields) = sc.stores.get(e).ok().map(|s| &s.0) else {
         return;
@@ -1349,7 +1413,7 @@ fn notify(sc: &mut Scene, guid: u64, block: Notified, bridged: bool) {
     for step in crate::field_watch::in_watch_order(&block, placed, runs) {
         match step {
             crate::field_watch::Step::Edge { index, old, new } => {
-                let at = crate::lanes::stamp();
+                let at = crate::lanes::order_stamp();
                 sc.field_changes.write(FieldChanged {
                     at,
                     entity: e,
@@ -1491,7 +1555,7 @@ fn notify(sc: &mut Scene, guid: u64, block: Notified, bridged: bool) {
     }
     // A walk that wrote neither edge still owes its rebuild, after what it wrote.
     if let Some(display_id) = rebuild_owed {
-        let at = crate::lanes::stamp();
+        let at = crate::lanes::order_stamp();
         sc.rebuilds.write(crate::entities::DisplayRebuilt {
             entity: e,
             at,
@@ -1715,8 +1779,17 @@ fn resolve_display_records(sc: &mut Scene, guid: u64, fields: &ObjectFields) {
 
 /// Slot 3's rebuild (`0x5fbe28`), after the packet's walk: announced with a stamp of its own.
 fn reactivated_rebuild(sc: &mut Scene, e: Entity, guid: u64, fields: &ObjectFields) {
-    if let Some(display_id) = display_changed(sc, e, guid, fields) {
-        let at = crate::lanes::stamp();
+    if let Some(display_id) = display_changed_in(
+        sc.creatures.as_deref(),
+        &mut sc.held_displays,
+        &mut sc.worn_pins,
+        &sc.names,
+        &sc.net,
+        e,
+        guid,
+        fields,
+    ) {
+        let at = crate::lanes::order_stamp();
         sc.rebuilds.write(crate::entities::DisplayRebuilt {
             entity: e,
             at,
@@ -1730,9 +1803,19 @@ fn reactivated_rebuild(sc: &mut Scene, e: Entity, guid: u64, fields: &ObjectFiel
 /// `0x60ae10` sees a new record set the unit resolves its records again (`0x60ac21`), and a
 /// creature asks its record (`0x60b15b`). The row it rebuilt from, which the caller announces
 /// ([`crate::entities::DisplayRebuilt`]) at the watcher's place; `None` for no rebuild.
-fn display_changed(sc: &mut Scene, e: Entity, guid: u64, fields: &ObjectFields) -> Option<u32> {
-    let creatures = sc.creatures.as_deref()?;
-    let mut held = sc.held_displays.get_mut(e).ok()?;
+#[allow(clippy::too_many_arguments)]
+fn display_changed_in(
+    creatures: Option<&crate::entities::Creatures>,
+    held_displays: &mut Query<&mut HeldDisplay>,
+    worn_pins: &mut Query<&mut crate::entities::WornPins>,
+    names: &crate::names::NameCache,
+    net: &crate::net::NetCommands,
+    e: Entity,
+    guid: u64,
+    fields: &ObjectFields,
+) -> Option<u32> {
+    let creatures = creatures?;
+    let mut held = held_displays.get_mut(e).ok()?;
     let display = unit_display(fields);
     let was = held.0?;
     if !creatures.display_records_differ(display, was) {
@@ -1741,10 +1824,10 @@ fn display_changed(sc: &mut Scene, e: Entity, guid: u64, fields: &ObjectFields) 
     let row = creatures.records_row(display);
     held.0 = row;
     // The body rebuilt (`0x60abe0`) dresses both pieces by the flag (`0x5ed802`, `0x5ed81a`).
-    if let Ok(mut pins) = sc.worn_pins.get_mut(e) {
+    if let Ok(mut pins) = worn_pins.get_mut(e) {
         pins.rebuilt();
     }
-    sc.names.ask_creature_record(guid, fields, &sc.net);
+    names.ask_creature_record(guid, fields, net);
     row
 }
 

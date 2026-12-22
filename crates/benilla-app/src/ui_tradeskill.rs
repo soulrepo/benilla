@@ -749,24 +749,7 @@ pub(crate) fn ask_item_record(items: &Items, commands: &NetCommands, entry: u32,
 /// down and casts it again inside the packet, so the recast goes out ahead of a later packet's
 /// send. The hook is a step in its place ([`crate::lanes::step`]): the recast's signals and its
 /// `UPDATE_TRADESKILL_RECAST` run their listeners inside it, ahead of the go's next leg.
-pub(crate) fn repeat_hook_at_go(ev: SessionEvent, world: &mut World) {
-    let SessionEvent::SpellGo {
-        caster,
-        spell_id,
-        cast_flags,
-        item_caster,
-        unit_caster,
-        ..
-    } = ev
-    else {
-        return;
-    };
-    let me = world
-        .get_resource::<crate::net::SelfGuid>()
-        .and_then(|g| g.0);
-    if !hook_runs(me, caster, item_caster, unit_caster, cast_flags) {
-        return;
-    }
+pub(crate) fn repeat_hook_at_go_spell(spell_id: u32, world: &mut World) {
     crate::lanes::step(world, |world| {
         if let Err(err) = world.run_system_cached_with(repeat_at_go, spell_id) {
             debug!("ui_tradeskill: the repeat hook did not run: {err}");
@@ -776,7 +759,7 @@ pub(crate) fn repeat_hook_at_go(ev: SessionEvent, world: &mut World) {
 }
 
 /// Whether a go runs the repeat hook (`0x6e81b6`-`0x6e81de`).
-fn hook_runs(
+pub(crate) fn hook_runs(
     me: Option<u64>,
     caster: u64,
     item_caster: Option<u64>,

@@ -276,19 +276,22 @@ fn on_spell_go(In(ev): In<SessionEvent>, c: Ctx, mut l: Sinks) {
     else {
         return;
     };
+    if misses.is_empty() {
+        return;
+    }
+    let spells = c.spells.as_deref();
+    let Some(display) = spells.and_then(|s| s.catalog.get(spell_id)) else {
+        return;
+    };
+    if display.speed != 0.0 {
+        return;
+    }
     let first = item_caster.unwrap_or(caster);
     let caster = if holds_unit_or_object(first, &c.index, &l.stores) {
         first
     } else {
         unit_caster
     };
-    let spells = c.spells.as_deref();
-    let Some(display) = spells.and_then(|s| s.catalog.get(spell_id)) else {
-        return;
-    };
-    if misses.is_empty() || display.speed != 0.0 {
-        return;
-    }
     let ctx = c.ctx();
     chat::spell_go_misses(
         caster,

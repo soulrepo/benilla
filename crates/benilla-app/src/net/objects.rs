@@ -191,6 +191,43 @@ pub(crate) struct Scene<'w, 's> {
     death_latches: Option<ResMut<'w, crate::death::DeathLatches>>,
 }
 
+/// Slim 11-parameter scene for `on_object_values` (and its `respawn` fallback), avoiding the
+/// 62-parameter [`Scene`] SystemParam fetch on every `UPDATE_VALUES` block in 40-man raids.
+#[derive(SystemParam)]
+pub(super) struct ObjectValuesScene<'w, 's> {
+    pub(super) commands: Commands<'w, 's>,
+    pub(super) index: ResMut<'w, GuidIndex>,
+    pub(super) self_guid: Res<'w, SelfGuid>,
+    pub(super) stores: Query<'w, 's, &'static mut ObjectStore>,
+    pub(super) pending: Query<'w, 's, (Entity, &'static Guid), With<update::ReleasePending>>,
+    pub(super) view_log: ResMut<'w, crate::ui_unit::views::ViewLog>,
+    pub(super) death_net: ResMut<'w, crate::death::DeathNet>,
+    pub(super) pass: ResMut<'w, update::UpdatePass>,
+    pub(super) released: ResMut<'w, Released>,
+    pub(super) list: ResMut<'w, update::ObjectList>,
+    pub(super) selection: Option<ResMut<'w, crate::target::Selection>>,
+}
+
+/// The three `Copy` metadata fields [`object_create`] reads off a create block's [`ObjectFields`],
+/// extracted ahead of moving the fields into the entity's store to avoid a 5 KB clone.
+#[derive(Clone, Copy)]
+pub(super) struct CreateFieldMeta {
+    pub(super) go_type: Option<i32>,
+    pub(super) go_quat: Option<[f32; 4]>,
+    pub(super) entry: Option<u32>,
+}
+
+impl CreateFieldMeta {
+    pub(super) fn from_fields(kind: EntityKind, fields: &ObjectFields) -> Self {
+        let is_go = kind == EntityKind::GameObject;
+        Self {
+            go_type: is_go.then(|| fields.gameobject_type_id()),
+            go_quat: is_go.then(|| fields.gameobject_rotation()).flatten(),
+            entry: is_go.then(|| fields.object_entry()).flatten(),
+        }
+    }
+}
+
 /// The item watchers' reads of the scene ([`crate::item_watch::Watch`]).
 fn item_watch<'a, 'w, 's>(
     index: &'a GuidIndex,
@@ -962,11 +999,11 @@ pub(super) enum Landing {
 }
 
 /// An `SMSG_UPDATE_OBJECT` create block's placement: spawns or refreshes the entity and warms the
-/// ask-once caches off the block's `fields`. Returns the entity.
+/// ask-once caches off the block's `meta`. Returns the entity.
 fn object_create(
     sc: &mut Scene,
     block: CreateBlock,
-    fields: &ObjectFields,
+    meta: CreateFieldMeta,
     landing: Landing,
 ) -> Entity {
     let CreateBlock {
@@ -991,7 +1028,7 @@ fn object_create(
     // its packet arrived (`0x5f7080` subtracts the queue node's stamp); a re-create re-anchors. The reference's per-frame tick (`0x630970`) runs types 15
     // (boats, a path-progress clock) and 11 (lifts, `time-since-create % period`,
     // `GameObject.cpp:246`).
-    let go_type = (kind == EntityKind::GameObject).then(|| fields.gameobject_type_id());
+    let go_type = meta.go_type;
     let transport_anchor = matches!(go_type, Some(11 | 15))
         .then_some(transport_progress)
         .flatten()
@@ -1000,13 +1037,11 @@ fn object_create(
             at: clock.arrived.unwrap_or_else(std::time::Instant::now),
         });
     // The placement, and on a type-11 lift the basis its keyframe offsets rotate through.
-    let go_quat = (kind == EntityKind::GameObject)
-        .then(|| fields.gameobject_rotation())
-        .flatten();
+    let go_quat = meta.go_quat;
     // A type-11 lift's seed: keyframes keyed by the entry, rotated by the quat, based at the
     // create position. One whose create carried no progress u32 has no clock and stays frozen.
     let elevator_seed = (matches!(go_type, Some(11)) && transport_anchor.is_some())
-        .then(|| fields.object_entry())
+        .then_some(meta.entry)
         .flatten()
         .map(|entry| crate::transport::ElevatorSeed {
             entry,
@@ -1049,7 +1084,7 @@ fn object_create(
         debug!(
             "gameobject spawn: entry {:?} display {display_id:?} type {go_type:?} \
              pos [{:.2}, {:.2}, {:.2}] scale {scale}",
-            fields.object_entry(),
+            meta.entry,
             position[0],
             position[1],
             position[2],
