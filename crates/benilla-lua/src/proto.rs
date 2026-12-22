@@ -354,7 +354,18 @@ pub struct Proto {
     /// `source`'s id in the heap's chunk list, for profiles and memory censuses.
     pub source_id: u32,
     /// The collection that last marked this prototype's constants (`Heap::collect`).
-    pub(crate) gc_mark: std::cell::Cell<u32>,
+    pub(crate) gc_mark: GcMark,
+}
+
+/// The number of a collection, which its marking threads race to write.
+#[derive(Debug, Default)]
+pub(crate) struct GcMark(pub(crate) std::sync::atomic::AtomicU32);
+
+impl Clone for GcMark {
+    /// A copy is marked for itself.
+    fn clone(&self) -> GcMark {
+        GcMark::default()
+    }
 }
 
 /// 5.0's `Proto` record, which `luaF_newproto` allocates (`0x6f9fea`).

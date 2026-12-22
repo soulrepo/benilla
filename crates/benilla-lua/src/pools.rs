@@ -173,9 +173,23 @@ impl Tally {
         }
     }
 
+    /// Take back a block counted before.
+    #[inline(always)]
+    pub(crate) fn uncount(&mut self, b: Block) {
+        if let Block::Pool(i) = b {
+            self.used[i as usize] -= 1;
+        }
+    }
+
     #[inline(always)]
     pub(crate) fn add_pool(&mut self, pool: usize, n: u32) {
         self.used[pool] += n;
+    }
+
+    pub(crate) fn add(&mut self, o: &Tally) {
+        for (n, m) in self.used.iter_mut().zip(o.used) {
+            *n += m;
+        }
     }
 
     /// A block of `size` bytes made at that size and never reallocated: where [`Pools::place`]

@@ -822,8 +822,7 @@ impl Vm {
             }
         });
         let mut restored = Ok(());
-        let raw_restore =
-            self.abort.is_some() || self.heap.table(self.globals).meta.is_none();
+        let raw_restore = self.abort.is_some() || self.heap.table(self.globals).meta.is_none();
         if raw_restore {
             for (i, &(k, _)) in globals.iter().enumerate() {
                 let old = self.stack[base + n + i];
@@ -1896,8 +1895,7 @@ impl Vm {
             unreachable!("a native")
         };
         let f = *f;
-        let host_ptr: Option<*const dyn Fn(&mut Vm, usize) -> Result<usize, LuaError>> =
-            host.as_ref().map(std::rc::Rc::as_ptr);
+        let host_ptr = host.as_ref().map(std::rc::Rc::as_ptr);
         let base = func_idx + 1;
         self.top = base + nargs;
         self.checkstack(self.top, LUA_MINSTACK);
@@ -3490,8 +3488,7 @@ impl Vm {
                             && r!(a) == self.builtin_ipairs
                             && !self.builtin_ipairs.is_nil()
                         {
-                            if let (V::Table(t), V::Num(n)) =
-                                (r!(a + 1).unpack(), r!(ctl).unpack())
+                            if let (V::Table(t), V::Num(n)) = (r!(a + 1).unpack(), r!(ctl).unpack())
                             {
                                 let next_n = n + 1.0;
                                 let v = self.heap.table(t).get_int(crate::api::c_int(next_n));

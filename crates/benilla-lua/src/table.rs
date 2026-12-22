@@ -86,8 +86,6 @@ pub struct Table {
     /// The size `table.setn` remembered, 5.0's `n`-less `getn` (the client's `getsizes` store,
     /// `0x6f4fc0`), negative as given.
     pub setn: Option<i32>,
-    /// The weak mode the last collection found: bit 0 keys, bit 1 values.
-    pub(crate) weak: u8,
     /// The chunk whose code made this table (`Heap::sources`), for a memory census.
     pub owner: u32,
     /// The key `next` last returned and its position: a traversal's next step starts there
@@ -218,7 +216,6 @@ impl Table {
             flags: 0,
             index_table: std::cell::Cell::new(NO_INDEX_TABLE),
             setn: None,
-            weak: 0,
             owner: 0,
             hint_key: std::cell::Cell::new(Value::Nil),
             hint_pos: std::cell::Cell::new(0),
@@ -242,7 +239,6 @@ impl Table {
             flags: 0,
             index_table: std::cell::Cell::new(NO_INDEX_TABLE),
             setn: None,
-            weak: 0,
             owner: 0,
             hint_key: std::cell::Cell::new(Value::Nil),
             hint_pos: std::cell::Cell::new(0),
@@ -665,12 +661,7 @@ impl Table {
     /// Restore a string key's value at a previously observed `slot_index` in O(1), falling back
     /// to [`Self::set_str`] only if the table rehashed or the slot's key moved.
     #[inline(always)]
-    pub fn restore_str_at(
-        &mut self,
-        slot: usize,
-        key: Value,
-        old: Value,
-    ) -> Result<(), KeyError> {
+    pub fn restore_str_at(&mut self, slot: usize, key: Value, old: Value) -> Result<(), KeyError> {
         if let Some(n) = self.node.get_mut(slot) {
             if n.key == key && !n.dead {
                 n.val = old;
