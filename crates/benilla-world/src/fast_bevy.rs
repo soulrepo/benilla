@@ -1879,3 +1879,116 @@ mod tests {
         );
     }
 }
+
+/// The vendored bevy_ecs (`third_party/bevy_ecs/BENILLA.md`).
+#[cfg(test)]
+mod vendored_ecs_tests {
+    use bevy::ecs::system::SystemState;
+    use bevy::prelude::*;
+
+    #[derive(Component)]
+    struct Unit;
+    #[derive(Component)]
+    struct A;
+    #[derive(Component)]
+    #[component(storage = "SparseSet")]
+    struct B;
+    #[derive(Component)]
+    struct C;
+
+    /// Spawn set `bits` of the markers, on a unit or not.
+    fn spawn(world: &mut World, bits: u32) {
+        let mut e = world.spawn_empty();
+        if bits & 1 != 0 {
+            e.insert(Unit);
+        }
+        if bits & 2 != 0 {
+            e.insert(A);
+        }
+        if bits & 4 != 0 {
+            e.insert(B);
+        }
+        if bits & 8 != 0 {
+            e.insert(C);
+        }
+    }
+
+    type Held = (
+        Query<'static, 'static, Entity, With<Unit>>,
+        Query<'static, 'static, Entity, (With<Unit>, Without<A>)>,
+        Query<'static, 'static, (Entity, Option<&'static A>), (With<B>, With<Unit>)>,
+        Query<'static, 'static, Entity, Or<(With<A>, With<C>)>>,
+    );
+
+    fn found(world: &World, state: &mut SystemState<Held>) -> [Vec<Entity>; 4] {
+        let (a, b, c, d) = state.get(world);
+        let sorted = |mut v: Vec<Entity>| {
+            v.sort();
+            v
+        };
+        [
+            sorted(a.iter().collect()),
+            sorted(b.iter().collect()),
+            sorted(c.iter().map(|(e, _)| e).collect()),
+            sorted(d.iter().collect()),
+        ]
+    }
+
+    /// A system's queries, brought up to date one archetype at a time, in one go, or built after
+    /// them all, match the same entities.
+    #[test]
+    fn a_querys_archetypes_do_not_depend_on_when_it_saw_them() {
+        let mut world = World::new();
+        let mut each = SystemState::<Held>::new(&mut world);
+        let mut late = SystemState::<Held>::new(&mut world);
+        // Every order of adding matters to neither: the wide sets come first and last.
+        for bits in [15, 1, 3, 8, 5, 7, 2, 9, 4, 11, 13, 6, 10, 12, 14, 0] {
+            spawn(&mut world, bits);
+            let mut fresh = SystemState::<Held>::new(&mut world);
+            assert_eq!(found(&world, &mut each), found(&world, &mut fresh));
+        }
+        let all = found(&world, &mut late);
+        assert_eq!(all, found(&world, &mut each));
+        assert_eq!(all.map(|v| v.len()), [8, 4, 4, 12]);
+    }
+
+    /// The lock resolves bevy_ecs to `third_party/bevy_ecs`, at its version, with both hunks.
+    #[test]
+    fn bevy_ecs_resolves_to_the_vendored_patch() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let read = |rel: &str| {
+            std::fs::read_to_string(root.join(rel)).unwrap_or_else(|e| panic!("read {rel}: {e}"))
+        };
+        let lock = read("Cargo.lock");
+        let entry = lock
+            .split("[[package]]")
+            .find(|p| p.trim_start().starts_with("name = \"bevy_ecs\"\n"))
+            .expect("Cargo.lock has no bevy_ecs");
+        assert!(
+            !entry.lines().any(|l| l.starts_with("source = ")),
+            "bevy_ecs resolves to a registry copy, not the path patch:{entry}"
+        );
+        let version = |manifest: &str| {
+            manifest
+                .lines()
+                .find_map(|l| l.strip_prefix("version = "))
+                .map(str::to_owned)
+        };
+        assert_eq!(
+            version(entry),
+            version(&read("third_party/bevy_ecs/Cargo.toml"))
+        );
+        for (file, hunk) in [
+            ("query/state.rs", "fresh < held.len()"),
+            (
+                "system/system_param.rs",
+                "QueryState::new_uninitialized(world)",
+            ),
+        ] {
+            assert!(
+                read(&format!("third_party/bevy_ecs/src/{file}")).contains(hunk),
+                "third_party/bevy_ecs/src/{file} lost its hunk"
+            );
+        }
+    }
+}

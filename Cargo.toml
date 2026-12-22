@@ -44,6 +44,9 @@ alsa = { path = "third_party/alsa-0.9" }
 # wgpu-hal 27.0.4, patched so a presentation stall past wgpu-core's 1 s frame timeout is waited out
 # and not turned into a lost device (`third_party/wgpu-hal/BENILLA.md`).
 wgpu-hal = { path = "third_party/wgpu-hal" }
+# bevy_ecs 0.18.1, patched so a query takes in a new archetype without walking the old ones, and a
+# system's first run does not match every query it holds (`third_party/bevy_ecs/BENILLA.md`).
+bevy_ecs = { path = "third_party/bevy_ecs" }
 
 # Dependencies at opt-level 3 in dev: at opt-level 0, avian/parry collision drops a run to <1 fps.
 [profile.dev.package."*"]

@@ -124,6 +124,6 @@ runtime. The few files under `crates/benilla-app/assets/ui/` are our own, not co
 adapters over stock files, and the settings windows and script error log benilla draws itself.
 
 World of Warcraft is a trademark of Blizzard Entertainment, Inc. Our own code is licensed under
-[MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE), at your option. The kira audio engine and the
-wgpu-hal graphics layer under `third_party/` are vendored under the same two licenses, with their
+[MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE), at your option. The kira audio engine, the
+wgpu-hal graphics layer and the bevy_ecs crate under `third_party/` are vendored under the same two licenses, with their
 authors' copyright notices beside them.

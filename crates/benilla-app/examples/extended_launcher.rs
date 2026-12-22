@@ -31,12 +31,13 @@
 //!
 //! # Cargo reads `[patch]` and `[profile]` from the root manifest only, so benilla's are repeated:
 //! # without the kira patch the mixer is not benilla's, without the alsa one the lock holds two
-//! # `alsa-sys` and does not resolve, and without the wgpu-hal one a presentation stall past a
-//! # second loses the device on Vulkan.
+//! # `alsa-sys` and does not resolve, without the wgpu-hal one a presentation stall past a
+//! # second loses the device on Vulkan, and without the bevy_ecs one a fight slows every query.
 //! [patch.crates-io]
 //! kira = { git = "https://github.com/samwhosung/benilla" }
 //! alsa = { git = "https://github.com/samwhosung/benilla" }
 //! wgpu-hal = { git = "https://github.com/samwhosung/benilla" }
+//! bevy_ecs = { git = "https://github.com/samwhosung/benilla" }
 //!
 //! [profile.dev]
 //! opt-level = 1
