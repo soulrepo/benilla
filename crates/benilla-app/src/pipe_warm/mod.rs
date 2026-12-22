@@ -663,10 +663,11 @@ fn despawn_rigs(commands: &mut Commands, rigs: &Query<(Entity, Option<&ChildOf>)
     }
 }
 
-/// Invisible HUD quads per warm frame, so the batch-mesh pipelines (POSITION + UV_0 + COLOR)
-/// compile under the cover: the premultiplied one every mode but `MOD` draws through, and
-/// `MOD`'s multiply ([`crate::ui_pass::UiQuadKey`]), whose zero-alpha texel discards. The minimap
-/// composite's `Rectangle` layout is a rig in [`menagerie`].
+/// Invisible HUD quads per warm frame, so the batch-mesh pipelines (POSITION + UV_0 + COLOR) and
+/// the quad stream's (`UiStreamPipeline`, both blends on any run) compile under the cover: the
+/// premultiplied one every mode but `MOD` draws through, and `MOD`'s multiply
+/// ([`crate::ui_pass::UiQuadKey`]), whose zero-alpha texel discards. The minimap composite's
+/// `Rectangle` layout is a rig in [`menagerie`].
 fn warm_ui_quad_lane(warm: Res<WarmPass>, mut quads: ResMut<crate::ui_pass::UiQuads>) {
     if warm.spawned_at.is_none() || warm.done {
         return;

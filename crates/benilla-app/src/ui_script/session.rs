@@ -212,6 +212,9 @@ mod tests {
         // The glue booth's stage numbers, which must outlive the VM: a scene parked under the old
         // VM keeps its number until the booth drops it, so a new VM's scenes take fresh ones.
         ("ui_script/glue_scene.rs", "top"),
+        // One packet's notify pass, its capacity kept: cleared at the top of every run.
+        ("net/objects/update.rs", "pass_scratch"),
+        ("net/objects/update.rs", "away_scratch"),
     ];
 
     use crate::test_support::{fn_parameter_lists, rust_files};

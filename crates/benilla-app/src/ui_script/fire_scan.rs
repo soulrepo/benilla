@@ -4,7 +4,7 @@
 //! The reference dispatches an event only through `SignalEvent` (`0x703e50`, an id alone) and
 //! `SignalEvent2` (`0x703f50`, an id and its arguments). Its counterpart here is a *firing
 //! function*: a `fn` or closure whose parameters hold `event: &str` and then a `ScriptValue`
-//! list. Those are found by that signature, never listed, so a wrapper written tomorrow is
+//! list, or `arg1: &str` for a list of that one string. Those are found by that signature, never listed, so a wrapper written tomorrow is
 //! scanned tomorrow; and [`every_queue_and_dispatch_sink_sits_in_a_firing_function`] fails on any
 //! other way into the host queue or the dispatch, which is what closes the set. A call of a
 //! firing function is a [`Site`]. A site whose name and list are the caller's own bare bindings
@@ -51,7 +51,7 @@ struct Def {
     start: usize,
     end: usize,
     name: String,
-    /// Set when the parameters hold `event: &str` and then a `ScriptValue` list.
+    /// Set when the parameters hold `event: &str` and then its arguments ([`firing_of`]).
     firing: Option<Firing>,
 }
 
@@ -60,6 +60,8 @@ struct Firing {
     /// The call-argument index of `event`, a `self` receiver not counted.
     at: usize,
     closure: bool,
+    /// The argument after `event` is the list's one string, not the list.
+    one_str: bool,
 }
 
 /// What a site names.
@@ -297,8 +299,9 @@ fn split_top(
 }
 
 /// `Some(Firing)` when the parameters hold a `&str` and then a `ScriptValue` list: the event's
-/// name and arguments, whatever the binding is called. A `self` receiver has no `:`, so it is
-/// left out of the argument index as a call leaves it out.
+/// name and arguments, whatever the binding is called. So is `event: &str, arg1: &str`, by those
+/// names, since two strings alone say nothing. A `self` receiver has no `:`, so it is left out of
+/// the argument index as a call leaves it out.
 fn firing_of(params: &[String], closure: bool) -> Option<Firing> {
     let ps: Vec<(String, String)> = params
         .iter()
@@ -310,11 +313,18 @@ fn firing_of(params: &[String], closure: bool) -> Option<Firing> {
         .collect();
     let list =
         |t: &str| t.contains("ScriptValue") && (t.starts_with("Vec<") || t.starts_with("&["));
+    let one_str = |(n, ty): &(String, String), (next, next_ty): &(String, String)| {
+        n == "event" && ty == "&str" && next == "arg1" && next_ty == "&str"
+    };
     let at = ps
         .iter()
         .zip(ps.iter().skip(1))
-        .position(|((_, ty), (_, next))| ty == "&str" && list(next))?;
-    Some(Firing { at, closure })
+        .position(|(p, next)| p.1 == "&str" && list(&next.1) || one_str(p, next))?;
+    Some(Firing {
+        at,
+        closure,
+        one_str: one_str(&ps[at], &ps[at + 1]),
+    })
 }
 
 fn defs_of(src: &Src) -> Vec<Def> {
@@ -885,8 +895,14 @@ fn build(sources: Vec<Src>) -> Scan {
                     path: src.path.clone(),
                     line: line_of(&src.code, at),
                     name: named,
-                    list: l.clone(),
-                    relay: bare(n, &[]) && bare(l, &[".to_vec()"]),
+                    list: if f.one_str {
+                        format!("vec![ScriptValue::Str({l})]")
+                    } else {
+                        l.clone()
+                    },
+                    // A one-string call writes its list out, so only a firing function's own
+                    // parameters make it a relay.
+                    relay: bare(n, &[]) && bare(l, &[".to_vec()"]) && (!f.one_str || in_firing(at)),
                     forward: in_firing(at),
                     pos: at,
                 });
@@ -1249,13 +1265,14 @@ fn the_firing_functions_are_found_by_their_signature() {
     for name in [
         "fire_event",
         "fire_event_into",
+        "fire_event_str",
         "queue_event",
         "raise",
         "fire_global",
     ] {
         assert!(
             s.firing.contains(name),
-            "`{name}` takes `event: &str` and a `ScriptValue` list and is not found as a firing \
+            "`{name}` takes `event: &str` and its arguments and is not found as a firing \
              function: {:?}",
             s.firing
         );
@@ -1364,6 +1381,31 @@ fn a_new_wrapper_is_found_by_its_signature() {
     assert_eq!(names_of(&s), ["B_ONE"]);
     let b = s.sites.iter().find(|x| x.path == "b.rs").unwrap();
     assert_eq!(b.kinds(), Some(vec![]));
+}
+
+/// A fire of one string is a site with that string as its list, its name read from its binding.
+#[test]
+fn a_one_string_fire_is_a_site() {
+    let s = scan_of(&[
+        ("w.rs", WRAPPERS),
+        (
+            "c.rs",
+            r#"
+            impl UiScript {
+                fn fire_event_str(&mut self, event: &str, arg1: &str) {}
+            }
+            fn named(id: u16) -> Option<&'static str> { Some("C_ONE") }
+            fn c(script: &mut UiScript, id: u16, token: &str) {
+                let Some(event) = named(id) else { return };
+                script.fire_event_str(event, token);
+            }
+            "#,
+        ),
+    ]);
+    assert_eq!(names_of(&s), ["C_ONE"]);
+    let c = s.sites.iter().find(|x| x.path == "c.rs").unwrap();
+    assert_eq!(c.kinds(), Some(vec!['s']));
+    assert!(s.unaccounted.is_empty(), "{:?}", s.unaccounted);
 }
 
 /// A name another `fn` also carries (`raise` is also "bring to front") claims only an
