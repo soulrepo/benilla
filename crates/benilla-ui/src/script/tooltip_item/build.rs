@@ -98,11 +98,16 @@ impl CacheWait {
         match *self {
             CacheWait::Template(id) => model.item_templates.contains_key(&id),
             CacheWait::Set(id) => set(id).is_some(),
-            CacheWait::MemberName { set: id, item } => set(id).is_some_and(|v| {
-                v.members
-                    .iter()
-                    .any(|(id, name)| *id == item && name.is_some())
-            }),
+            CacheWait::MemberName { set: id, item } => {
+                let named = crate::script::ItemSetMemberNamed { set: id, item };
+                crate::script::live::ask(lua, &named).unwrap_or_else(|| {
+                    set(id).is_some_and(|v| {
+                        v.members
+                            .iter()
+                            .any(|(id, name)| *id == item && name.is_some())
+                    })
+                })
+            }
             CacheWait::Name(guid) => name_of(lua, model, guid).is_some(),
             CacheWait::Petition(guid) => {
                 container_object(lua, model, guid).is_some_and(|s| s.petition.is_some())

@@ -363,6 +363,18 @@ impl super::live::LiveQuery for ItemSetQuery {
     type Answer = Option<LiveItemSet>;
 }
 
+/// The question: whether the item-name cache (`0xc0e2dc`) names `item`, a member of set `set`, as
+/// of the call: what a tooltip's wait on that name asks every tick.
+pub struct ItemSetMemberNamed {
+    pub set: u32,
+    pub item: u32,
+}
+
+impl super::live::LiveQuery for ItemSetMemberNamed {
+    /// Declined as [`ItemSetQuery`] is.
+    type Answer = bool;
+}
+
 /// Set `id`'s block now: the host's, its bonuses read from the VM's strings, a description that
 /// comes out empty dropping its line (`0x52da29`), `Some(None)` for no row; `None` with no host
 /// lent or no active player held, where the VM's copy answers, which a harness or a capture

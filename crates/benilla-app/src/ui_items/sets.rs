@@ -6,7 +6,7 @@ use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 
 use benilla_ui::script::live::LiveAsk;
-use benilla_ui::script::ItemSetQuery;
+use benilla_ui::script::{ItemSetMemberNamed, ItemSetQuery};
 
 /// What the set block reads as it runs: our store as of the drain's place, which the bonuses'
 /// `$`-tokens read. With the set table or the item-name cache absent it declines; with no active
@@ -38,6 +38,16 @@ impl crate::script_calls::live::LiveFamily for ItemSetLive<'_, '_> {
                 self.items.as_deref(),
                 me,
             ))
+        }) || ask.answer(|q: &ItemSetMemberNamed| {
+            let (sets, item_names) = (self.sets.as_deref()?, self.item_names.as_deref()?);
+            Some(
+                sets.0
+                    .set(q.set)
+                    .is_some_and(|row| row.items.contains(&q.item))
+                    && item_names
+                        .name(q.item, crate::query_cache::Ask::Read)
+                        .is_some(),
+            )
         })
     }
 }
