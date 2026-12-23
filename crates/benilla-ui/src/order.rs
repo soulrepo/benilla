@@ -400,6 +400,31 @@ pub(crate) const fn quad_batch(raw: u128) -> Option<(u64, u64)> {
     })
 }
 
+/// The first key of the run a raw key falls in: a [`quad_batch`]'s quads, and for a level's
+/// BACKGROUND also the frames' own slots between them (a `Minimap`'s). `None` for a text or a
+/// callback, which no batch's End moves.
+pub(crate) const fn quad_run(raw: u128) -> Option<u128> {
+    let (word, shift) = if raw as u64 == 0 {
+        ((raw >> 64) as u64, 64 + RANK_SHIFT)
+    } else {
+        (raw as u64, NESTED_RANK_SHIFT)
+    };
+    if (word >> (shift & 63)) & 0x3 == BatchRank::Quad as u64 {
+        Some((raw >> shift) << shift)
+    } else {
+        None
+    }
+}
+
+/// [`quad_run`], or the key itself outside one. A batch's End trades its quads' places, so this
+/// and not the key orders a list whose batches were sorted.
+pub(crate) const fn run_key(raw: u128) -> u128 {
+    match quad_run(raw) {
+        Some(run) => run,
+        None => raw,
+    }
+}
+
 // ── Traversal: the visible render list in painter order ──────────────────────────────────────
 
 /// What a [`ZKey`] entry points at.
@@ -722,6 +747,61 @@ pub(crate) fn traversal_with_scopes(arena: &WidgetArena) -> (DrawList, ScopeMap)
     (list, scopes)
 }
 
+/// A [`traversal`] entry as paint-only extraction reads it, `None` for one that never draws.
+fn paint_entry(arena: &WidgetArena, mut e: DrawEntry) -> Option<DrawEntry> {
+    use crate::widget::FrameKind;
+    match e.target {
+        ZTarget::Frame(fh) => {
+            let kind = arena.frame(fh)?.kind;
+            if !frame_can_paint(kind) {
+                return None;
+            }
+            match kind {
+                FrameKind::MessageFrame | FrameKind::ScrollingMessageFrame => {
+                    e.key = e.key.content(DrawLayer::Artwork);
+                }
+                k if k.is_model() || k == FrameKind::MovieFrame => {
+                    e.key = e.key.callback(DrawLayer::Artwork);
+                }
+                _ => {}
+            }
+            Some(e)
+        }
+        ZTarget::Region(rh) => arena
+            .region(rh)
+            .is_some_and(|r| r.kind != RegionKind::Title)
+            .then_some(e),
+    }
+}
+
+/// The [`paint_traversal_with_scopes`] entries of `frames` alone, each visible and drawn by the
+/// flat pass.
+pub(crate) fn paint_entries_of(arena: &WidgetArena, frames: &[FrameHandle]) -> Vec<DrawEntry> {
+    let mut out = Vec::new();
+    for &fh in frames {
+        let Some(frame) = arena.frame(fh) else {
+            continue;
+        };
+        debug_assert!(frame.effective_visible && !frame.scroll_member);
+        let term = FrameTerm::Flat {
+            strata: frame.strata,
+            level: frame.level,
+            insertion: frame.insertion_seq,
+        };
+        emit_frame(arena, fh, term, None, &mut out);
+    }
+    out.retain_mut(|e| match paint_entry(arena, *e) {
+        Some(painted) => {
+            *e = painted;
+            true
+        }
+        None => false,
+    });
+    // Stable, as the full list's sort is: a message frame's lines precede its first string.
+    out.sort_by_key(|e| e.key);
+    out
+}
+
 /// Cached filtered [`traversal_with_scopes`] for paint-only extraction: omits plain `Frame` shells
 /// that never emit quads and `RegionKind::Title` hit-only regions, and places `MessageFrame` /
 /// `ScrollingMessageFrame` lines and `Model` / `MovieFrame` callbacks at their actual ARTWORK
@@ -741,31 +821,10 @@ pub(crate) fn paint_traversal_with_scopes(arena: &WidgetArena) -> (DrawList, Sco
     let mut moved_any = false;
     let mut paint_vec: Vec<DrawEntry> = list
         .iter()
-        .copied()
-        .filter_map(|mut e| match e.target {
-            ZTarget::Frame(fh) => {
-                let kind = arena.frame(fh)?.kind;
-                if !frame_can_paint(kind) {
-                    return None;
-                }
-                match kind {
-                    crate::widget::FrameKind::MessageFrame
-                    | crate::widget::FrameKind::ScrollingMessageFrame => {
-                        e.key = e.key.content(DrawLayer::Artwork);
-                        moved_any = true;
-                    }
-                    k if k.is_model() || k == crate::widget::FrameKind::MovieFrame => {
-                        e.key = e.key.callback(DrawLayer::Artwork);
-                        moved_any = true;
-                    }
-                    _ => {}
-                }
-                Some(e)
-            }
-            ZTarget::Region(rh) => arena
-                .region(rh)
-                .is_some_and(|r| r.kind != RegionKind::Title)
-                .then_some(e),
+        .filter_map(|e| {
+            let painted = paint_entry(arena, *e)?;
+            moved_any |= painted.key != e.key;
+            Some(painted)
         })
         .collect();
     if moved_any {

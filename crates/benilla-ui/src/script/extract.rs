@@ -85,7 +85,45 @@ pub(crate) struct PaintCache {
     dirty_targets_scratch: FastHashSet<ZTarget>,
     dirty_msg_frames_scratch: Vec<FrameHandle>,
     msg_lines_scratch: Vec<ExtractedQuad>,
-    dirty_batches_scratch: Vec<((u64, u64), usize)>,
+    /// The [`order::quad_run`] of each batch to sort again.
+    dirty_batches_scratch: Vec<u128>,
+    relinked_scratch: Vec<FrameHandle>,
+    gone_regions_scratch: Vec<RegionHandle>,
+    part: PaintPart,
+    /// How many times the list was extracted whole.
+    #[cfg(test)]
+    whole_lists: usize,
+}
+
+/// What [`UiScript::relink_paint_entries`] extracts for the relinked frames alone, and its
+/// buffers.
+#[derive(Clone, Default)]
+struct PaintPart {
+    entries: Vec<ExtractedQuad>,
+    target_meta: FastHashMap<ZTarget, CachedTarget>,
+    message_ranges: FastHashMap<FrameHandle, CachedMessageRange>,
+    /// The list the merge drains.
+    old: Vec<ExtractedQuad>,
+    /// Each old and each new entry's index in the merged list, [`DROPPED`] for none.
+    old_at: Vec<usize>,
+    new_at: Vec<usize>,
+}
+
+const DROPPED: usize = usize::MAX;
+
+/// What [`UiScript::relink_paint_entries`] did to the list.
+#[derive(PartialEq, Eq)]
+enum Relink {
+    Unchanged,
+    Merged,
+    NeedsFull,
+}
+
+/// The run of the batch `meta`'s entry sits in, if another entry shares it, to sort again.
+fn shared_run(entries: &[ExtractedQuad], meta: CachedTarget) -> Option<u128> {
+    let run = order::quad_run(meta.zkey.raw())?;
+    let shares = |i: usize| entries.get(i).is_some_and(|e| order::run_key(e.z) == run);
+    (meta.idx.checked_sub(1).is_some_and(shares) || shares(meta.idx + 1)).then_some(run)
 }
 
 enum SingleTarget {
@@ -802,7 +840,7 @@ impl UiScript {
 
     /// Refresh [`Model::paint_cache`] incrementally when possible; returns `true` if updated in
     /// place without shifting entry indices (`paint_cache.dirty_indices` lists every modified
-    /// slot), or `false` if rebuilt in full or if a message-frame splice shifted entry indices
+    /// slot), or `false` if rebuilt in full or if a relinked frame or a message-frame splice shifted entry indices
     /// (signaling downstream consumers to re-align from the updated `paint_cache.entries`).
     fn update_paint_cache(&self) -> bool {
         let mut model = self.model_mut();
@@ -828,6 +866,11 @@ impl UiScript {
             .dirty_regions_scratch
             .append(&mut model.paint_dirty_regions);
         let model_full = std::mem::take(&mut model.paint_full_dirty);
+        cache.relinked_scratch.clear();
+        cache.gone_regions_scratch.clear();
+        model
+            .arena
+            .take_paint_relinked(&mut cache.relinked_scratch, &mut cache.gone_regions_scratch);
         if cache.last_mouseover != model.mouseover {
             // Only `Button` highlight regions read `model.mouseover`; dirty just the old and new
             // buttons' highlight regions instead of every region on the button.
@@ -862,7 +905,8 @@ impl UiScript {
             cache.dirty_regions_scratch.dedup();
         }
 
-        let can_incremental = cache.valid
+        let mut layout_shifted = false;
+        let mut can_incremental = cache.valid
             && cache.key == Some(key)
             && !arena_full
             && !region_full
@@ -872,6 +916,19 @@ impl UiScript {
                 + cache.rect_dirty_frames_scratch.len()
                 + cache.dirty_regions_scratch.len()
                 <= 1024;
+
+        // The relinked frames take their new places first, so what follows finds every entry.
+        if can_incremental
+            && !(cache.relinked_scratch.is_empty() && cache.gone_regions_scratch.is_empty())
+        {
+            drop(model);
+            match self.relink_paint_entries(&mut cache) {
+                Relink::Unchanged => {}
+                Relink::Merged => layout_shifted = true,
+                Relink::NeedsFull => can_incremental = false,
+            }
+            model = self.model_mut();
+        }
 
         if can_incremental {
             if cache.dirty_frames_scratch.is_empty()
@@ -883,7 +940,7 @@ impl UiScript {
                 if extract_verify_enabled() {
                     self.verify_paint_cache();
                 }
-                return true;
+                return !layout_shifted;
             }
             cache.dirty_targets_scratch.clear();
             cache.dirty_msg_frames_scratch.clear();
@@ -1023,7 +1080,6 @@ impl UiScript {
                     .sort_unstable_by_key(|h| h.fingerprint_bits());
                 cache.dirty_msg_frames_scratch.dedup();
             }
-            let mut layout_shifted = false;
             if !need_full && cache.dirty_targets_scratch.len() <= 1024 {
                 // Incremental `MessageFrame` / `ScrollingMessageFrame` updates: shrink/same-length
                 // updates reuse slots in place (padding shrunk slots with tombstones); growth
@@ -1114,6 +1170,8 @@ impl UiScript {
                 let default_data = RegionData::default();
                 let no_simple_html = model.simple_html.is_empty();
                 let has_movies = key.has_movies;
+                let mut late = std::mem::take(&mut cache.relinked_scratch);
+                late.clear();
                 for &target in &cache.dirty_targets_scratch {
                     if let Some(&meta) = cache.target_meta.get(&target) {
                         let was_tombstone =
@@ -1148,32 +1206,20 @@ impl UiScript {
                                 if let Some(m) = cache.target_meta.get_mut(&target) {
                                     m.batch_rank = batch_rank;
                                 }
-                                let batch = order::quad_batch(meta.zkey.raw());
                                 quad.z = cache.entries[meta.idx].z;
                                 if cache.entries[meta.idx] != quad {
                                     cache.entries[meta.idx] = quad;
                                     cache.dirty_indices.push(meta.idx);
                                 }
-                                if let Some(b) = batch {
-                                    let prev_same = meta
-                                        .idx
-                                        .checked_sub(1)
-                                        .is_some_and(|i| order::quad_batch(cache.entries[i].z) == Some(b));
-                                    let next_same = cache
-                                        .entries
-                                        .get(meta.idx + 1)
-                                        .is_some_and(|e| order::quad_batch(e.z) == Some(b));
-                                    if prev_same || next_same {
-                                        cache.dirty_batches_scratch.push((b, meta.idx));
-                                    }
-                                }
+                                cache
+                                    .dirty_batches_scratch
+                                    .extend(shared_run(&cache.entries, meta));
                             }
                             SingleTarget::Omitted => {
                                 // Keep a zero-quad `QuadContent::Frame` tombstone in place so
                                 // toggling visibility / highlight / flash / empty text back on
                                 // stays O(1) instead of forcing a full 4,000-entry rebuild.
                                 if !was_tombstone {
-                                    let batch = order::quad_batch(meta.zkey.raw());
                                     cache.entries[meta.idx] = ExtractedQuad {
                                         target,
                                         z: meta.zkey.raw(),
@@ -1184,18 +1230,9 @@ impl UiScript {
                                         clip: None,
                                     };
                                     cache.dirty_indices.push(meta.idx);
-                                    if let Some(b) = batch {
-                                        let prev_same = meta.idx.checked_sub(1).is_some_and(|i| {
-                                            order::quad_batch(cache.entries[i].z) == Some(b)
-                                        });
-                                        let next_same = cache
-                                            .entries
-                                            .get(meta.idx + 1)
-                                            .is_some_and(|e| order::quad_batch(e.z) == Some(b));
-                                        if prev_same || next_same {
-                                            cache.dirty_batches_scratch.push((b, meta.idx));
-                                        }
-                                    }
+                                    cache
+                                        .dirty_batches_scratch
+                                        .extend(shared_run(&cache.entries, meta));
                                 }
                             }
                             _ => {
@@ -1204,19 +1241,15 @@ impl UiScript {
                             }
                         }
                     } else {
-                        let visible = match target {
-                            ZTarget::Frame(fh) => {
-                                model.arena.frame(fh).is_some_and(|f| f.effective_visible)
-                            }
-                            ZTarget::Region(rh) => model
-                                .arena
-                                .region(rh)
-                                .and_then(|r| model.arena.frame(r.owner))
-                                .is_some_and(|f| f.effective_visible),
+                        let owner = match target {
+                            ZTarget::Frame(fh) => Some(fh),
+                            ZTarget::Region(rh) => model.arena.region(rh).map(|r| r.owner),
                         };
-                        if !visible {
+                        let Some(owner) = owner
+                            .filter(|&o| model.arena.frame(o).is_some_and(|f| f.effective_visible))
+                        else {
                             continue;
-                        }
+                        };
                         if !matches!(
                             eval_paint_target(
                                 &model,
@@ -1229,15 +1262,26 @@ impl UiScript {
                             ),
                             SingleTarget::Omitted
                         ) {
-                            need_full = true;
-                            break;
+                            // It drew nothing when its frame was last listed: list it again.
+                            late.push(owner);
                         }
                     }
                 }
+                cache.relinked_scratch = late;
                 if !need_full {
-                    if !cache.dirty_batches_scratch.is_empty() {
-                        resort_dirty_quad_batches(&mut cache);
+                    resort_dirty_quad_batches(&mut cache);
+                    if !cache.relinked_scratch.is_empty() {
+                        cache.gone_regions_scratch.clear();
+                        drop(model);
+                        match self.relink_paint_entries(&mut cache) {
+                            Relink::Unchanged => {}
+                            Relink::Merged => layout_shifted = true,
+                            Relink::NeedsFull => need_full = true,
+                        }
+                        model = self.model_mut();
                     }
+                }
+                if !need_full {
                     cache.dirty_indices.sort_unstable();
                     cache.dirty_indices.dedup();
                     model.paint_cache = cache;
@@ -1258,6 +1302,7 @@ impl UiScript {
         self.extract_inner_with_meta(
             &mut entries,
             true,
+            None,
             Some(&mut target_meta),
             Some(&mut message_ranges),
         );
@@ -1265,9 +1310,153 @@ impl UiScript {
         cache.target_meta = target_meta;
         cache.message_ranges = message_ranges;
         cache.valid = true;
+        #[cfg(test)]
+        {
+            cache.whole_lists += 1;
+        }
         cache.key = Some(key);
         self.model_mut().paint_cache = cache;
         false
+    }
+
+    /// List `cache.relinked_scratch`'s frames again at their present keys and drop the entries of
+    /// `cache.gone_regions_scratch`, every other entry keeping its place among the rest.
+    fn relink_paint_entries(&self, cache: &mut PaintCache) -> Relink {
+        let model = self.model_ref();
+        let frames = &mut cache.relinked_scratch;
+        frames.sort_unstable_by_key(|h| h.fingerprint_bits());
+        frames.dedup();
+        let mut full = false;
+        let mut regions = 0;
+        frames.retain(|&fh| {
+            let Some(f) = model.arena.frame(fh) else {
+                return false;
+            };
+            // A scroll subtree draws in tree order at its ScrollFrame's place, so one frame's keys
+            // read the whole tree.
+            full |= f.scroll_member || matches!(f.kind_state, crate::widget::KindState::Scroll(_));
+            regions += f.regions.len();
+            f.effective_visible
+        });
+        // Past half the list, listing it whole costs no more.
+        if full || regions > 256.max(cache.entries.len() / 2) {
+            return Relink::NeedsFull;
+        }
+
+        let part = &mut cache.part;
+        part.old_at.clear();
+        part.old_at.resize(cache.entries.len(), 0);
+        let mut dropped = false;
+        {
+            let mut drop_target = |target: ZTarget| {
+                if let Some(meta) = cache.target_meta.remove(&target) {
+                    part.old_at[meta.idx] = DROPPED;
+                    dropped = true;
+                    cache
+                        .dirty_batches_scratch
+                        .extend(order::quad_run(meta.zkey.raw()));
+                }
+            };
+            for &rh in &cache.gone_regions_scratch {
+                drop_target(ZTarget::Region(rh));
+            }
+            for &fh in frames.iter() {
+                drop_target(ZTarget::Frame(fh));
+                for &rh in model.arena.frame(fh).into_iter().flat_map(|f| &f.regions) {
+                    drop_target(ZTarget::Region(rh));
+                }
+            }
+        }
+        for fh in frames.iter() {
+            if let Some(mr) = cache.message_ranges.remove(fh) {
+                dropped |= !mr.range.is_empty();
+                part.old_at[mr.range].fill(DROPPED);
+            }
+        }
+        let list = order::paint_entries_of(&model.arena, frames);
+        drop(model);
+        self.extract_inner_with_meta(
+            &mut part.entries,
+            true,
+            Some(&list),
+            Some(&mut part.target_meta),
+            Some(&mut part.message_ranges),
+        );
+        if !dropped && part.entries.is_empty() && part.message_ranges.is_empty() {
+            return Relink::Unchanged;
+        }
+
+        // A tombstone holds a hidden region's place; under a hidden frame the show lists it anew.
+        // One of a message frame's lines is its range's, and stays.
+        let model = self.model_ref();
+        for (at, q) in part.old_at.iter_mut().zip(&cache.entries) {
+            if *at == DROPPED || !matches!(q.content, QuadContent::Frame) {
+                continue;
+            }
+            let owner = match q.target {
+                ZTarget::Frame(fh) => Some(fh),
+                ZTarget::Region(rh) => model.arena.region(rh).map(|r| r.owner),
+            };
+            let shown = owner
+                .and_then(|o| model.arena.frame(o))
+                .is_some_and(|f| f.effective_visible);
+            if !shown && cache.target_meta.remove(&q.target).is_some() {
+                *at = DROPPED;
+            }
+        }
+        drop(model);
+
+        std::mem::swap(&mut part.old, &mut cache.entries);
+        let entries = &mut cache.entries;
+        entries.clear();
+        entries.reserve(part.old.len() + part.entries.len());
+        part.new_at.clear();
+        let mut fresh = part.entries.drain(..).peekable();
+        for (at, q) in part.old_at.iter_mut().zip(part.old.drain(..)) {
+            if *at == DROPPED {
+                continue;
+            }
+            let run = order::run_key(q.z);
+            while let Some(f) = fresh.next_if(|f| order::run_key(f.z) < run) {
+                part.new_at.push(entries.len());
+                entries.push(f);
+            }
+            *at = entries.len();
+            entries.push(q);
+        }
+        for f in fresh {
+            part.new_at.push(entries.len());
+            entries.push(f);
+        }
+
+        for meta in cache.target_meta.values_mut() {
+            meta.idx = part.old_at[meta.idx];
+        }
+        for (target, mut meta) in part.target_meta.drain() {
+            meta.idx = part.new_at[meta.idx];
+            cache
+                .dirty_batches_scratch
+                .extend(order::quad_run(meta.zkey.raw()));
+            cache.target_meta.insert(target, meta);
+        }
+        let place = |mr: &mut CachedMessageRange, at: &[usize]| {
+            // One frame's lines share its key, so they stay side by side.
+            mr.range = if mr.range.is_empty() {
+                let i = entries.partition_point(|e| order::run_key(e.z) < mr.zkey.raw());
+                i..i
+            } else {
+                at[mr.range.start]..at[mr.range.end - 1] + 1
+            };
+        };
+        for mr in cache.message_ranges.values_mut() {
+            place(mr, &part.old_at);
+        }
+        for (fh, mut mr) in part.message_ranges.drain() {
+            place(&mut mr, &part.new_at);
+            cache.message_ranges.insert(fh, mr);
+        }
+        resort_dirty_quad_batches(cache);
+        Relink::Merged
     }
 
     fn verify_paint_cache(&self) {
@@ -1301,13 +1490,15 @@ impl UiScript {
     }
 
     fn extract_inner(&self, out: &mut Vec<ExtractedQuad>, paint_only: bool) {
-        self.extract_inner_with_meta(out, paint_only, None, None);
+        self.extract_inner_with_meta(out, paint_only, None, None, None);
     }
 
+    /// `part` limits the walk to these entries, all of the flat pass and in key order.
     fn extract_inner_with_meta(
         &self,
         out: &mut Vec<ExtractedQuad>,
         paint_only: bool,
+        part: Option<&[order::DrawEntry]>,
         mut target_meta: Option<&mut FastHashMap<ZTarget, CachedTarget>>,
         mut message_ranges: Option<&mut FastHashMap<FrameHandle, CachedMessageRange>>,
     ) {
@@ -1320,11 +1511,16 @@ impl UiScript {
         if let Some(mr) = message_ranges.as_deref_mut() {
             mr.clear();
         }
-        let (list, scopes) = if paint_only {
-            order::paint_traversal_with_scopes(&model.arena)
+        let (whole, scopes) = if part.is_some() {
+            (None, order::ScopeMap::default())
+        } else if paint_only {
+            let (list, scopes) = order::paint_traversal_with_scopes(&model.arena);
+            (Some(list), scopes)
         } else {
-            order::traversal_with_scopes(&model.arena)
+            let (list, scopes) = order::traversal_with_scopes(&model.arena);
+            (Some(list), scopes)
         };
+        let list = part.or(whole.as_deref()).unwrap_or_default();
         if out.capacity() == 0 {
             out.reserve(list.len() / 2);
         }
@@ -1952,80 +2148,76 @@ fn modified_rect(r: Rect, tex_coords: Option<TexCoords>) -> Rect {
     )
 }
 
-/// Locally re-sort each dirty multi-entry `quad_batch` in `cache.entries` using the exact same
-/// CRT `qsort` (`layer_batch::sort_batches`) as a full extract: restores pre-sort `zkey` order on
-/// live entries, sorts live entries by `batch_rank`, parks tombstones at the tail of the batch's
-/// contiguous slice with their original `zkey`, and updates `target_meta[*].idx` + `dirty_indices`.
+/// Re-sort each batch of `dirty_batches_scratch` in `cache.entries` as a full extract would: its
+/// live entries go back to their own keys' order, the batch's End sorts them
+/// (`layer_batch::sort_batches`), and tombstones park behind them.
 fn resort_dirty_quad_batches(cache: &mut PaintCache) {
-    cache
-        .dirty_batches_scratch
-        .sort_unstable_by_key(|&(batch, _)| batch);
-    cache
-        .dirty_batches_scratch
-        .dedup_by_key(|&mut (batch, _)| batch);
+    let mut batches = std::mem::take(&mut cache.dirty_batches_scratch);
+    batches.sort_unstable();
+    batches.dedup();
 
-    let mut live: Vec<(ExtractedQuad, u64)> = Vec::new();
-    let mut dead: Vec<ExtractedQuad> = Vec::new();
+    // (tombstone, own key, offset in the run, batch rank)
+    let mut order: Vec<(bool, u128, usize, u64)> = Vec::new();
     let mut batch_quads: Vec<layer_batch::BatchQuad> = Vec::new();
     let mut sort_scratch = layer_batch::Scratch::default();
+    let mut placed: Vec<bool> = Vec::new();
 
-    for &(batch, seed_idx) in &cache.dirty_batches_scratch {
-        if seed_idx >= cache.entries.len()
-            || order::quad_batch(cache.entries[seed_idx].z) != Some(batch)
-        {
-            continue;
+    for &run in &batches {
+        let lo = cache
+            .entries
+            .partition_point(|e| order::run_key(e.z) < run);
+        let len = cache.entries[lo..]
+            .iter()
+            .take_while(|e| order::run_key(e.z) == run)
+            .count();
+        order.clear();
+        for (at, q) in cache.entries[lo..lo + len].iter().enumerate() {
+            let meta = cache.target_meta.get(&q.target);
+            order.push((
+                matches!(q.content, QuadContent::Frame),
+                meta.map_or(q.z, |m| m.zkey.raw()),
+                at,
+                meta.and_then(|m| m.batch_rank).unwrap_or(0),
+            ));
         }
-        let mut lo = seed_idx;
-        while lo > 0 && order::quad_batch(cache.entries[lo - 1].z) == Some(batch) {
-            lo -= 1;
-        }
-        let mut hi = seed_idx + 1;
-        while hi < cache.entries.len() && order::quad_batch(cache.entries[hi].z) == Some(batch) {
-            hi += 1;
-        }
-        if hi - lo <= 1 {
-            continue;
-        }
-        live.clear();
-        dead.clear();
-        for q in &cache.entries[lo..hi] {
-            let meta = cache.target_meta.get(&q.target).copied();
-            let orig_z = meta.map_or(q.z, |m| m.zkey.raw());
-            let mut restored = q.clone();
-            restored.z = orig_z;
-            if matches!(q.content, QuadContent::Frame) {
-                dead.push(restored);
-            } else {
-                let rank = meta.and_then(|m| m.batch_rank).unwrap_or(0);
-                live.push((restored, rank));
+        order.sort_unstable();
+        let entries = &mut cache.entries[lo..lo + len];
+        // `new[k] = old[order[k].2]`, cycle by cycle.
+        placed.clear();
+        placed.resize(len, false);
+        for start in 0..len {
+            let mut k = start;
+            while !placed[k] {
+                placed[k] = true;
+                let next = order[k].2;
+                if next == start {
+                    break;
+                }
+                entries.swap(k, next);
+                k = next;
             }
         }
-        // Restore original pre-sort traversal order before running CRT `qsort`.
-        live.sort_unstable_by_key(|(q, _)| q.z);
-        let mut live_quads: Vec<ExtractedQuad> = Vec::with_capacity(live.len());
         batch_quads.clear();
-        for (i, (q, rank)) in live.drain(..).enumerate() {
-            live_quads.push(q);
-            batch_quads.push(layer_batch::BatchQuad {
-                index: i,
-                batch,
-                rank,
-            });
-        }
-        if !live_quads.is_empty() {
-            layer_batch::sort_batches(&mut live_quads, &batch_quads, &mut sort_scratch);
-        }
-        let mut out_idx = lo;
-        for q in live_quads.into_iter().chain(dead.drain(..)) {
-            if let Some(m) = cache.target_meta.get_mut(&q.target) {
-                m.idx = out_idx;
+        for (k, &(dead, z, _, rank)) in order.iter().enumerate() {
+            entries[k].z = z;
+            if let (false, Some(batch)) = (dead, order::quad_batch(z)) {
+                batch_quads.push(layer_batch::BatchQuad {
+                    index: k,
+                    batch,
+                    rank,
+                });
             }
-            cache.entries[out_idx] = q;
-            cache.dirty_indices.push(out_idx);
-            out_idx += 1;
         }
-        debug_assert_eq!(out_idx, hi);
+        layer_batch::sort_batches(entries, &batch_quads, &mut sort_scratch);
+        for (k, q) in entries.iter().enumerate() {
+            if let Some(m) = cache.target_meta.get_mut(&q.target) {
+                m.idx = lo + k;
+            }
+            cache.dirty_indices.push(lo + k);
+        }
     }
+    batches.clear();
+    cache.dirty_batches_scratch = batches;
 }
 
 #[cfg(test)]
@@ -2085,6 +2277,175 @@ mod paint_cache_wave26_tests {
         ui.run("W26T3:Show()").unwrap();
         assert!(ui.update_paint_cache());
         ui.verify_paint_cache();
+    }
+
+    /// One batch of three textures on `RlA`, and its neighbours `RlB`, `RlC` at the same level.
+    fn relink_ui() -> UiScript {
+        let mut ui = UiScript::new().unwrap();
+        ui.run(
+            r#"
+            local function box(name, n)
+                local f = CreateFrame("Frame", name)
+                f:SetWidth(50); f:SetHeight(50); f:SetPoint("CENTER", 0, 0)
+                for i = 1, n do
+                    local t = f:CreateTexture(name .. "T" .. i, "ARTWORK")
+                    t:SetAllPoints()
+                    t:SetTexture("Interface\\Icons\\Icon" .. math.mod(i, 2))
+                end
+                local s = f:CreateFontString(name .. "S", "OVERLAY")
+                s:SetFont("Fonts\\FRIZQT__.TTF", 12); s:SetPoint("CENTER", 0, 0); s:SetText(name)
+            end
+            box("RlA", 3); box("RlB", 3); box("RlC", 1)
+            "#,
+        )
+        .unwrap();
+        ui.resolve();
+        ui.with_paint_cache(|_, _| {});
+        ui
+    }
+
+    /// Runs `lua` and checks the list was patched, not listed whole, and matches a full extract.
+    fn patched(ui: &mut UiScript, lua: &str) {
+        let order = ui.model_ref().arena.paint_order_mutations();
+        ui.run(lua).unwrap();
+        ui.resolve();
+        assert_eq!(ui.model_ref().arena.paint_order_mutations(), order, "{lua}");
+        let mut cache = std::mem::take(&mut ui.model_mut().paint_cache);
+        cache.whole_lists = 0;
+        ui.model_mut().paint_cache = cache;
+        ui.update_paint_cache();
+        assert_eq!(ui.model_ref().paint_cache.whole_lists, 0, "{lua}");
+        ui.verify_paint_cache();
+        // Every index the list keeps names its own entry.
+        let model = ui.model_ref();
+        for (target, meta) in &model.paint_cache.target_meta {
+            assert_eq!(model.paint_cache.entries[meta.idx].target, *target, "{lua}");
+        }
+    }
+
+    #[test]
+    fn a_relinked_frame_moves_alone() {
+        let mut ui = relink_ui();
+        for lua in [
+            "RlA:Hide()",
+            "RlB:SetAlpha(0.5)",
+            "RlA:Show()",
+            "RlA:SetFrameLevel(7)",
+            "RlB:SetFrameStrata(\"HIGH\")",
+            "RlB:SetFrameStrata(\"MEDIUM\") RlA:SetFrameLevel(RlB:GetFrameLevel())",
+            "RlBT1:Hide()",
+            "RlBT1:Show()",
+            "RlAT2:SetDrawLayer(\"BACKGROUND\")",
+            "RlAT2:SetDrawLayer(\"ARTWORK\")",
+            "RlAT1:SetParent(RlC)",
+            "RlAT1:SetParent(nil)",
+            "RlAT1:SetParent(RlB)",
+            "local t = RlC:CreateTexture(\"RlNew\") t:SetAllPoints() t:SetTexture(1, 0, 0)",
+            "RlC:SetParent(RlA)",
+            "RlA:Hide()",
+            "RlC:SetFrameLevel(12)",
+            "RlA:Show()",
+            "RlBS:SetText(nil)",
+            "RlBS:SetText(\"back\") RlA:SetFrameLevel(3)",
+        ] {
+            patched(&mut ui, lua);
+        }
+    }
+
+    /// Random writes over a small tree with a scroll subtree, message frames and a minimap, each
+    /// step's list compared with a full extract.
+    #[test]
+    fn random_writes_match_a_full_extract() {
+        for seed in 1..=12u64 {
+            let mut ui = UiScript::new().unwrap();
+            ui.run(
+                r#"
+                F, R = {}, {}
+                local kinds = { "Frame", "Button", "StatusBar", "MessageFrame",
+                                "ScrollingMessageFrame", "Minimap", "ScrollFrame", "Frame" }
+                for i = 1, 24 do
+                    local kind = kinds[math.mod(i, 8) + 1]
+                    local f = CreateFrame(kind, "Rnd" .. i, F[math.floor(i / 3)])
+                    f:SetWidth(20 + i); f:SetHeight(20 + i); f:SetPoint("CENTER", i, i)
+                    if f.AddMessage then f:SetFont("Fonts\\FRIZQT__.TTF", 12) end
+                    F[i] = f
+                    for j = 1, 3 do
+                        local t = f:CreateTexture()
+                        t:SetAllPoints()
+                        t:SetTexture("Interface\\Icons\\Icon" .. math.mod(i + j, 4))
+                        table.insert(R, t)
+                    end
+                    local s = f:CreateFontString()
+                    s:SetFont("Fonts\\FRIZQT__.TTF", 12); s:SetPoint("CENTER", 0, 0); s:SetText("x")
+                    table.insert(R, s)
+                end
+                F[14]:SetParent(nil); F[7 * 2]:SetPoint("CENTER", 0, 0)
+                LAYERS = { "BACKGROUND", "BORDER", "ARTWORK", "OVERLAY", "HIGHLIGHT" }
+                STRATA = { "BACKGROUND", "LOW", "MEDIUM", "HIGH", "TOOLTIP" }
+                for i = 1, 24 do
+                    if F[i].SetScrollChild and F[i + 1] then pcall(F[i].SetScrollChild, F[i], F[i + 1]) end
+                end
+                function step(op, a, b)
+                    local f, r = F[math.mod(a, table.getn(F)) + 1], R[math.mod(a, table.getn(R)) + 1]
+                    local g = F[math.mod(b, table.getn(F)) + 1]
+                    if op == 0 then f:Show()
+                    elseif op == 1 then f:Hide()
+                    elseif op == 2 then f:SetFrameLevel(math.mod(b, 4))
+                    elseif op == 3 then f:SetFrameStrata(STRATA[math.mod(b, 5) + 1])
+                    elseif op == 4 then r:Show()
+                    elseif op == 5 then r:Hide()
+                    elseif op == 6 then r:SetDrawLayer(LAYERS[math.mod(b, 5) + 1])
+                    elseif op == 7 then r:SetParent(g)
+                    elseif op == 8 then
+                        if r.SetTexture then r:SetTexture("Interface\\Icons\\Icon" .. math.mod(b, 6))
+                        else r:SetText(math.mod(b, 3) > 0 and "y" .. b or nil) end
+                    elseif op == 9 then if f.AddMessage then f:AddMessage("m" .. b) else f:SetAlpha(b / 1000) end
+                    elseif op == 10 then if f.Clear then f:Clear() end
+                    elseif op == 11 then pcall(f.SetParent, f, g)
+                    elseif op == 12 then f:SetScale(1 + math.mod(b, 3) / 2)
+                    elseif op == 13 then
+                        local t = f:CreateTexture(); t:SetAllPoints(); t:SetTexture(1, 0, 0)
+                        table.insert(R, t)
+                    elseif op == 14 then r:SetParent(nil)
+                    elseif op == 15 then f:Raise()
+                    end
+                end
+                "#,
+            )
+            .unwrap();
+            ui.resolve();
+            ui.with_paint_cache(|_, _| {});
+            let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            let mut next = |n: u64| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (x >> 20) % n
+            };
+            for at in 0..400 {
+                for _ in 0..=next(3) {
+                    let (op, a, b) = (next(16), next(997), next(997));
+                    ui.run(&format!("step({op}, {a}, {b})")).unwrap();
+                }
+                ui.resolve();
+                ui.update_paint_cache();
+                let model = ui.model_ref();
+                for (target, meta) in &model.paint_cache.target_meta {
+                    assert_eq!(
+                        model.paint_cache.entries[meta.idx].target, *target,
+                        "seed {seed} step {at}"
+                    );
+                }
+                drop(model);
+                ui.verify_paint_cache();
+            }
+            let model = ui.model_ref();
+            let whole = model.paint_cache.whole_lists;
+            assert!(
+                whole < 380,
+                "seed {seed}: {whole} of 400 steps listed whole"
+            );
+        }
     }
 
     #[test]

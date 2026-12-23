@@ -388,6 +388,11 @@ pub struct WidgetArena {
     /// visibility/strata/level churn on regionless, childless plain `Frame`s (e.g. `C_Timer`
     /// driver frames) and strata/level writes on hidden frames.
     paint_order_mutations: u64,
+    /// Frames whose own entries moved in the paint order since the last paint extract
+    /// ([`Self::relink_paint`]).
+    paint_relinked_frames: Vec<FrameHandle>,
+    /// Regions that left a frame since the last paint extract: destroyed, detached or given away.
+    paint_gone_regions: Vec<RegionHandle>,
 }
 
 impl Default for WidgetArena {
@@ -442,6 +447,8 @@ impl WidgetArena {
             message_kinds: Vec::new(),
             paint_dirty_frames: Vec::new(),
             paint_full_dirty: true,
+            paint_relinked_frames: Vec::new(),
+            paint_gone_regions: Vec::new(),
             paint_order_mutations: 0,
         }
     }
@@ -506,13 +513,39 @@ impl WidgetArena {
         !f.regions.is_empty() || !f.children.is_empty() || f.kind != FrameKind::Frame
     }
 
-    /// How many times a paint-relevant draw-order property changed.
+    /// How many times the paint order changed in a way [`Self::relink_paint`] does not name.
     pub(crate) fn paint_order_mutations(&self) -> u64 {
         self.paint_order_mutations
     }
 
     pub(crate) fn bump_paint_order(&mut self) {
         self.paint_order_mutations = self.paint_order_mutations.wrapping_add(1);
+    }
+
+    /// `h`'s own entries (its slot and its regions) moved in the paint order, or some joined or
+    /// left it. Every other frame keeps its keys: a key names nothing past its own frame's link
+    /// and the region's place in that frame.
+    pub(crate) fn relink_paint(&mut self, h: FrameHandle) {
+        // A show names its frame once per region.
+        if self.paint_relinked_frames.last() != Some(&h) {
+            self.paint_relinked_frames.push(h);
+        }
+    }
+
+    /// Region `rh` left `owner`, for good or for another frame.
+    fn relink_paint_gone(&mut self, owner: FrameHandle, rh: RegionHandle) {
+        self.paint_gone_regions.push(rh);
+        self.relink_paint(owner);
+    }
+
+    /// Drain what [`Self::relink_paint`] named since the last paint extract.
+    pub(crate) fn take_paint_relinked(
+        &mut self,
+        frames: &mut Vec<FrameHandle>,
+        gone: &mut Vec<RegionHandle>,
+    ) {
+        frames.append(&mut self.paint_relinked_frames);
+        gone.append(&mut self.paint_gone_regions);
     }
 
     /// Drain frames marked dirty since the last paint extract; returns whether a full extract is
@@ -566,8 +599,9 @@ impl WidgetArena {
             return false;
         }
         r.draw_layer = layer;
+        let owner = r.owner;
         self.bump_draw_order();
-        self.bump_paint_order();
+        self.relink_paint(owner);
         true
     }
 
@@ -579,8 +613,9 @@ impl WidgetArena {
         };
         if !r.detached {
             r.detached = true;
+            let owner = r.owner;
             self.bump_draw_order();
-            self.bump_paint_order();
+            self.relink_paint_gone(owner, rh);
         }
     }
 
@@ -641,7 +676,7 @@ impl WidgetArena {
         if let Some((strata, level)) = linked {
             if paint_effect {
                 self.paint_dirty_frames.push(h);
-                self.bump_paint_order();
+                self.relink_paint(h);
             }
             self.link_bound(strata, level);
             self.bump_draw_order();
@@ -861,7 +896,7 @@ impl WidgetArena {
         }
         self.bump_draw_order();
         if visible && kind != FrameKind::Frame {
-            self.bump_paint_order();
+            self.relink_paint(handle);
         }
         // A kind whose constructor enables the mouse joins the pick here; any other joins when
         // `set_mouse_enabled` enables it.
@@ -966,7 +1001,7 @@ impl WidgetArena {
             .regions
             .push(handle);
         self.bump_draw_order();
-        self.bump_paint_order();
+        self.relink_paint(owner);
         Some(handle)
     }
 
@@ -987,7 +1022,7 @@ impl WidgetArena {
             }
             self.frame_mut(owner)?.next_decl = next;
             self.bump_draw_order();
-            self.bump_paint_order();
+            self.relink_paint(owner);
         }
         let f = self.frame_mut(owner)?;
         let d = f.next_decl;
@@ -997,9 +1032,8 @@ impl WidgetArena {
 
     /// Register `rh` in its owner's layer list again (`0x77fcb0` → `0x76a860`): it takes the
     /// list's tail and draws over the rest of its layer. When `rh` is already the tail of its
-    /// `(draw_layer, sub_level)` bucket on `owner`, its draw order cannot change so skip bumping
-    /// `draw_order_mutations` / `paint_order_mutations` (avoids full `PaintCache` rebuilds on
-    /// per-frame raid buff/debuff/icon `Show()` calls).
+    /// `(draw_layer, sub_level)` bucket on `owner`, its draw order cannot change, so nothing
+    /// is marked moved.
     pub(crate) fn restamp_region(&mut self, rh: RegionHandle) {
         let Some((owner, layer, sub_level, seq, detached)) = self
             .region(rh)
@@ -1027,7 +1061,7 @@ impl WidgetArena {
             if let Some(r) = self.region_mut(rh) {
                 r.decl_seq = d;
                 self.bump_draw_order();
-                self.bump_paint_order();
+                self.relink_paint(owner);
             }
         }
     }
@@ -1050,7 +1084,7 @@ impl WidgetArena {
         let removed = self.regions.remove(h.index, h.generation).is_some();
         if removed {
             self.bump_draw_order();
-            self.bump_paint_order();
+            self.relink_paint_gone(owner, h);
         }
         removed
     }

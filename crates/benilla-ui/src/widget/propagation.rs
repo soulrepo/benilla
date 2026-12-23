@@ -44,7 +44,7 @@ impl WidgetArena {
         f.effective_visible = true;
         if paint_effect {
             self.mark_paint_dirty(h);
-            self.bump_paint_order();
+            self.relink_paint(h);
         }
         self.bump_draw_order();
         if mouse_enabled {
@@ -166,7 +166,7 @@ impl WidgetArena {
         };
         if visible && paint_effect {
             self.mark_paint_dirty(h);
-            self.bump_paint_order();
+            self.relink_paint(h);
         }
         self.bump_draw_order();
         if visible && mouse_enabled {
@@ -206,7 +206,7 @@ impl WidgetArena {
             };
         if visible && paint_effect {
             self.mark_paint_dirty(h);
-            self.bump_paint_order();
+            self.relink_paint(h);
         }
         self.bump_draw_order();
         if visible && mouse_enabled {
@@ -399,7 +399,7 @@ impl WidgetArena {
         let new_parent = new_parent.filter(|&p| self.frame(p).is_some());
         // Relink from the current parent: an `OnHide` may have reparented it, and the reference's
         // unconditional `+0x9c` store (`0x76ab49`) lets the outer call win.
-        let old_parent = self.frame(h).unwrap().parent;
+        let (old_parent, was_member) = self.frame(h).map(|f| (f.parent, f.scroll_member)).unwrap();
         if let Some(op) = old_parent {
             if let Some(of) = self.frame_mut(op) {
                 of.children.retain(|&c| c != h);
@@ -410,7 +410,6 @@ impl WidgetArena {
             self.frame_mut(np).unwrap().children.push(h);
         }
         self.bump_draw_order();
-        self.bump_paint_order();
 
         let (pstrata, plevel) = match new_parent {
             Some(np) => {
@@ -428,6 +427,10 @@ impl WidgetArena {
         // The subtree takes the new parent's scroll membership, none for no parent; the scroll
         // child mark stays (`0x76ab8c`–`0x76abcb`: `0x76a400(parent & 0x2000, -1)`).
         let member = new_parent.is_some_and(|np| self.frame(np).is_some_and(|f| f.scroll_member));
+        // A scroll subtree draws in tree order, so a move in, out of or inside one renumbers it.
+        if was_member || member {
+            self.bump_paint_order();
+        }
         self.set_scroll_flags(h, member, None);
     }
 
@@ -464,6 +467,7 @@ impl WidgetArena {
         let Some(f) = self.frame_mut(h) else {
             return;
         };
+        let mut moved = f.scroll_member != member || root.is_some_and(|r| r != f.scroll_root);
         f.scroll_member = member;
         if let Some(root) = root {
             f.scroll_root = root;
@@ -471,12 +475,15 @@ impl WidgetArena {
         let mut stack = f.children.clone();
         while let Some(c) = stack.pop() {
             if let Some(cf) = self.frame_mut(c) {
+                moved |= cf.scroll_member != member;
                 cf.scroll_member = member;
                 stack.extend_from_slice(&cf.children);
             }
         }
         self.bump_draw_order();
-        self.bump_paint_order();
+        if moved {
+            self.bump_paint_order();
+        }
     }
 
     /// `SetParent` whole, for a caller with no handler to fire: the frames that lost visibility,
@@ -530,7 +537,7 @@ impl WidgetArena {
                 r.detached = true;
             }
             self.bump_draw_order();
-            self.bump_paint_order();
+            self.relink_paint_gone(old_owner, rh);
             return true;
         };
         if let Some(of) = self.frame_mut(old_owner) {
@@ -547,7 +554,8 @@ impl WidgetArena {
             .regions
             .push(rh);
         self.bump_draw_order();
-        self.bump_paint_order();
+        self.relink_paint_gone(old_owner, rh);
+        self.relink_paint(new_owner);
         true
     }
 
