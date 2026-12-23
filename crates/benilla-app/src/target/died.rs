@@ -49,10 +49,7 @@ const PLAYER_DIED: &str = "ERR_PLAYER_DIED_S";
 /// each leg signals fires inside it, a step in its place ([`crate::lanes::step`]), ahead of the
 /// next leg.
 pub(crate) fn died(world: &mut World, e: FieldChanged) {
-    let me = world
-        .query_filtered::<Entity, With<SelfPlayer>>()
-        .iter(world)
-        .next();
+    let me = active_player(world);
     let own = e.kind == ObjectType::Player && me == Some(e.entity);
     // Ahead of `OnDied`, the health watcher runs the dying active mover's input tick
     // (`0x60477a`-`0x60479c`), whose precondition fails on the health (`0x5144fd`), so it stops the
@@ -98,11 +95,7 @@ pub(crate) fn dead_selection_ends_precast(world: &mut World, e: FieldChanged) {
         return;
     }
     // The active player, looked up as one (`0x468550`, `0x6047be` with type mask 0x10).
-    let Some(me) = world
-        .query_filtered::<Entity, With<SelfPlayer>>()
-        .iter(world)
-        .next()
-    else {
+    let Some(me) = active_player(world) else {
         return;
     };
     let Some(edits) = world.get_resource::<crate::creature_anim::UnitEdits>() else {
@@ -114,6 +107,14 @@ pub(crate) fn dead_selection_ends_precast(world: &mut World, e: FieldChanged) {
         tail: true,
     });
     crate::creature_anim::apply_unit_edits(world);
+}
+
+/// The active player's entity, by a query the world keeps: a new one reads every archetype.
+fn active_player(world: &mut World) -> Option<Entity> {
+    fn read(me: Query<Entity, With<SelfPlayer>>) -> Option<Entity> {
+        me.iter().next()
+    }
+    world.run_system_cached(read).ok().flatten()
 }
 
 /// Run one leg of a death on `e` in place, its unit edits applied as it returns.
