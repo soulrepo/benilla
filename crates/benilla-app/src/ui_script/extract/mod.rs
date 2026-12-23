@@ -5,7 +5,7 @@
 use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
 
-use benilla_ui::script::{QuadContent, TexCoords, UiScript};
+use benilla_ui::script::{ExtractedQuad, Origin, PaintChange, QuadContent, TexCoords, UiScript};
 
 use crate::ui_pass::{UiQuad, UiQuads, UvRect};
 use crate::ui_text::UiFontAtlas;
@@ -243,10 +243,7 @@ pub(super) struct GateInputs {
     /// reallocate the extracted quad vector.
     extracted_scratch: Vec<benilla_ui::script::ExtractedQuad>,
     /// Reusable splice buffers so steady-state dirty frames avoid per-frame allocations.
-    align_source: Vec<Option<usize>>,
-    align_kept: Vec<bool>,
-    align_dropped: Vec<usize>,
-    align_changed: Vec<usize>,
+    align: Alignment,
     splice_scratch: Vec<UiQuad>,
     splice_ranges: Vec<std::ops::Range<usize>>,
     spans_scratch: Vec<u32>,
@@ -258,99 +255,127 @@ pub(super) struct GateInputs {
     portraits_synced: bool,
 }
 
-/// How this frame's entry list lines up with last frame's.
-#[cfg(test)]
+/// How this frame's entry list lines up with last frame's, in buffers kept across frames.
+#[derive(Default)]
 struct Alignment {
     /// Per new entry, the old index whose quads it reuses, or `None` to convert.
     source: Vec<Option<usize>>,
     /// Old entries nothing reuses; the splice cannot undo their side effects.
     dropped: Vec<usize>,
+    /// The entries to convert: the `None`s of `source`.
+    changed: Vec<usize>,
+    /// Whether every kept entry stayed at its old index, in a list of the old length.
+    identity: bool,
 }
 
-/// A merge over `z`, a packed [`benilla_ui::order::ZKey`] that an insertion does not shift, but in
-/// a scroll child's subtree, where a frame created or moved in renumbers those after it (a Show or
-/// Hide does not). Only fully equal pairs reuse quads, so a mis-pairing costs conversions, never
-/// correctness: `z` is not proven unique or sorted (a ScrollingMessageFrame's line sorts above its
-/// BACKGROUND layer).
-///
-/// Writes into caller-owned scratch buffers starting after `common_prefix` already-verified equal
-/// leading entries, returning whether all kept entries stayed at their original indices.
-fn align_entries_from(
-    was: &[benilla_ui::script::ExtractedQuad],
-    now: &[benilla_ui::script::ExtractedQuad],
-    common_prefix: usize,
-    source: &mut Vec<Option<usize>>,
-    kept: &mut Vec<bool>,
-    dropped: &mut Vec<usize>,
-    changed: &mut Vec<usize>,
-) -> bool {
-    source.clear();
-    source.reserve(now.len().saturating_sub(source.capacity()));
-    kept.clear();
-    kept.resize(was.len(), false);
-    dropped.clear();
-    changed.clear();
-
-    for k in 0..common_prefix {
-        source.push(Some(k));
-        kept[k] = true;
+impl Alignment {
+    /// Line `now` up with `was`, whose first `common_prefix` entries equal its own.
+    fn whole(&mut self, was: &[ExtractedQuad], now: &[ExtractedQuad], common_prefix: usize) {
+        self.begin(was, now);
+        for k in 0..common_prefix {
+            self.source.push(Some(k));
+        }
+        self.merge(was, common_prefix..was.len(), now, common_prefix..now.len());
     }
 
-    let mut identity = was.len() == now.len();
-    let (mut i, mut j) = (common_prefix, common_prefix);
-    while j < now.len() {
-        let Some(w) = was.get(i) else {
-            // Last frame's list is spent: everything left is new.
-            source.push(None);
-            changed.push(j);
-            j += 1;
-            continue;
-        };
-        match w.z.cmp(&now[j].z) {
-            std::cmp::Ordering::Equal => {
-                let same = *w == now[j];
-                if same {
-                    if i != j {
-                        identity = false;
-                    }
-                    source.push(Some(i));
-                    kept[i] = true;
-                } else {
-                    source.push(None);
-                    changed.push(j);
+    /// Line `now` up with `was` by where its entries stood in it, comparing only those that may
+    /// differ.
+    fn moved(&mut self, was: &[ExtractedQuad], now: &[ExtractedQuad], origins: &[Origin]) {
+        self.begin(was, now);
+        let (mut i, mut j) = (0, 0);
+        while j < now.len() {
+            let end = origins[j..]
+                .iter()
+                .position(|o| o.place().is_some())
+                .map_or(now.len(), |n| j + n);
+            let place = origins
+                .get(end)
+                .and_then(|o| o.place())
+                .unwrap_or(was.len());
+            self.merge(was, i..place, now, j..end);
+            if let Some(o) = origins.get(end) {
+                self.pair(was, place, now, end, !o.is_written());
+            }
+            (i, j) = (place + 1, end + 1);
+        }
+        self.dropped.extend(i..was.len());
+    }
+
+    fn begin(&mut self, was: &[ExtractedQuad], now: &[ExtractedQuad]) {
+        self.source.clear();
+        self.source.reserve(now.len());
+        self.dropped.clear();
+        self.changed.clear();
+        self.identity = was.len() == now.len();
+    }
+
+    /// `now[j]` stands where `was[i]` did.
+    fn pair(
+        &mut self,
+        was: &[ExtractedQuad],
+        i: usize,
+        now: &[ExtractedQuad],
+        j: usize,
+        equal: bool,
+    ) {
+        if equal || was[i] == now[j] {
+            self.identity &= i == j;
+            self.source.push(Some(i));
+        } else {
+            self.dropped.push(i);
+            self.convert(j);
+        }
+    }
+
+    fn convert(&mut self, j: usize) {
+        self.source.push(None);
+        self.changed.push(j);
+    }
+
+    /// A merge over `z`, a packed [`benilla_ui::order::ZKey`] that an insertion does not shift, but
+    /// in a scroll child's subtree, where a frame created or moved in renumbers those after it (a
+    /// Show or Hide does not). Only fully equal pairs reuse quads, so a mis-pairing costs
+    /// conversions, never correctness: `z` is not proven unique or sorted (a
+    /// ScrollingMessageFrame's line sorts above its BACKGROUND layer).
+    fn merge(
+        &mut self,
+        was: &[ExtractedQuad],
+        old: std::ops::Range<usize>,
+        now: &[ExtractedQuad],
+        new: std::ops::Range<usize>,
+    ) {
+        let (mut i, mut j) = (old.start, new.start);
+        while j < new.end && i < old.end {
+            match was[i].z.cmp(&now[j].z) {
+                std::cmp::Ordering::Equal => {
+                    self.pair(was, i, now, j, false);
+                    i += 1;
+                    j += 1;
                 }
-                i += 1;
-                j += 1;
-            }
-            // Gone this frame.
-            std::cmp::Ordering::Less => i += 1,
-            // New this frame.
-            std::cmp::Ordering::Greater => {
-                source.push(None);
-                changed.push(j);
-                j += 1;
+                // Gone this frame.
+                std::cmp::Ordering::Less => {
+                    self.dropped.push(i);
+                    i += 1;
+                }
+                // New this frame.
+                std::cmp::Ordering::Greater => {
+                    self.convert(j);
+                    j += 1;
+                }
             }
         }
-    }
-    for (idx, &k) in kept.iter().enumerate().skip(common_prefix) {
-        if !k {
-            dropped.push(idx);
+        self.dropped.extend(i..old.end);
+        for j in j..new.end {
+            self.convert(j);
         }
     }
-    identity
 }
 
 #[cfg(test)]
-fn align_entries(
-    was: &[benilla_ui::script::ExtractedQuad],
-    now: &[benilla_ui::script::ExtractedQuad],
-) -> Alignment {
-    let mut source = Vec::new();
-    let mut kept = Vec::new();
-    let mut dropped = Vec::new();
-    let mut changed = Vec::new();
-    align_entries_from(was, now, 0, &mut source, &mut kept, &mut dropped, &mut changed);
-    Alignment { source, dropped }
+fn align_entries(was: &[ExtractedQuad], now: &[ExtractedQuad]) -> Alignment {
+    let mut a = Alignment::default();
+    a.whole(was, now, 0);
+    a
 }
 
 /// Entry `i`'s quad range under `spans` (the [`GateInputs::spans`] encoding).
@@ -890,15 +915,15 @@ pub(super) fn paint_script(
                 checked_splice: false,
             }
         } else {
-            script.with_paint_cache(|entries, dirty| {
+            script.with_paint_cache(|entries, change| {
                 if prev.cache_synced
                     && meta_eq
                     && prev.extracted.len() == entries.len()
-                    && dirty == Some(&[])
+                    && matches!(change, PaintChange::InPlace([]))
                 {
                     return CacheStep::Settled(entries.len());
                 }
-                if let Some(dirty) = dirty {
+                if let PaintChange::InPlace(dirty) = change {
                     const SPLICE_MAX: usize = 1024;
                     if prev.cache_synced
                         && meta_eq
@@ -1021,13 +1046,22 @@ pub(super) fn paint_script(
                 // cleared), compare and splice directly against the borrowed `entries` slice so
                 // settled and lightly-dirty frames never clone all ~4,000 `ExtractedQuad`s.
                 if meta_eq {
-                    let min_len = prev.extracted.len().min(entries.len());
-                    let common_prefix = prev.extracted[..min_len]
-                        .iter()
-                        .zip(&entries[..min_len])
-                        .position(|(a, b)| a != b)
-                        .unwrap_or(min_len);
-                    if prev.extracted.len() == entries.len() && common_prefix == entries.len() {
+                    match change {
+                        PaintChange::Moved(origins) if prev.cache_synced => {
+                            prev.align.moved(&prev.extracted, entries, origins);
+                        }
+                        _ => {
+                            let common_prefix = prev
+                                .extracted
+                                .iter()
+                                .zip(entries)
+                                .take_while(|(a, b)| a == b)
+                                .count();
+                            prev.align.whole(&prev.extracted, entries, common_prefix);
+                        }
+                    }
+                    let identity = prev.align.identity;
+                    if identity && prev.align.changed.is_empty() {
                         prev.cache_synced = true;
                         return CacheStep::Settled(entries.len());
                     }
@@ -1037,29 +1071,19 @@ pub(super) fn paint_script(
                         && prev.spans.len() == prev.extracted.len()
                         && prev.spans.last().copied().unwrap_or(0) as usize == quads.quads.len()
                     {
-                        let identity = align_entries_from(
-                            &prev.extracted,
-                            entries,
-                            common_prefix,
-                            &mut prev.align_source,
-                            &mut prev.align_kept,
-                            &mut prev.align_dropped,
-                            &mut prev.align_changed,
-                        );
-                        if prev.align_changed.len() + prev.align_dropped.len() <= SPLICE_MAX
-                            && !(prev.align_changed.is_empty() && prev.align_dropped.is_empty())
-                            && prev
-                                .align_changed
+                        if prev.align.changed.len() + prev.align.dropped.len() <= SPLICE_MAX
+                            && !(prev.align.changed.is_empty() && prev.align.dropped.is_empty())
+                            && prev.align.changed
                                 .iter()
                                 .map(|&j| &entries[j])
-                                .chain(prev.align_dropped.iter().map(|&i| &prev.extracted[i]))
+                                .chain(prev.align.dropped.iter().map(|&i| &prev.extracted[i]))
                                 .all(splice_simple)
                         {
                             prev.splice_scratch.clear();
                             prev.splice_ranges.clear();
                             let mut scratch_links = Vec::new();
                             let mut scratch_slot = None;
-                            for &j in &prev.align_changed {
+                            for &j in &prev.align.changed {
                                 let at = prev.splice_scratch.len();
                                 convert_entry(
                                     &entries[j],
@@ -1082,8 +1106,7 @@ pub(super) fn paint_script(
                             }
                             if scratch_links.is_empty() && scratch_slot.is_none() {
                                 let counts_stable = identity
-                                    && prev
-                                        .align_changed
+                                    && prev.align.changed
                                         .iter()
                                         .zip(&prev.splice_ranges)
                                         .all(|(&j, r)| {
@@ -1094,7 +1117,7 @@ pub(super) fn paint_script(
                                 let mut patched_in_place = false;
                                 if counts_stable {
                                     for (&j, r) in
-                                        prev.align_changed.iter().zip(&prev.splice_ranges)
+                                        prev.align.changed.iter().zip(&prev.splice_ranges)
                                     {
                                         let (a, b) = span_bounds(&prev.spans, j);
                                         if quads.quads[a..b] != prev.splice_scratch[r.clone()] {
@@ -1122,7 +1145,7 @@ pub(super) fn paint_script(
                                         let mut src = old.drain(..);
                                         let mut cursor = 0usize;
                                         let mut ci = 0usize;
-                                        for src_idx in &prev.align_source {
+                                        for src_idx in &prev.align.source {
                                             match src_idx {
                                                 Some(i) => {
                                                     let (a, b) = span_bounds(&prev.spans, *i);
@@ -1149,7 +1172,7 @@ pub(super) fn paint_script(
                                     dirtied = true;
                                 }
                                 if identity {
-                                    for &j in &prev.align_changed {
+                                    for &j in &prev.align.changed {
                                         prev.extracted[j].clone_from(&entries[j]);
                                     }
                                 } else {
@@ -1159,7 +1182,7 @@ pub(super) fn paint_script(
                                     let mut old_ex = std::mem::take(&mut prev.extracted);
                                     let mut src = old_ex.drain(..);
                                     let mut cursor = 0usize;
-                                    for (j, src_idx) in prev.align_source.iter().enumerate() {
+                                    for (j, src_idx) in prev.align.source.iter().enumerate() {
                                         match src_idx {
                                             Some(i) => {
                                                 if *i > cursor {
@@ -1177,12 +1200,18 @@ pub(super) fn paint_script(
                                     std::mem::swap(&mut prev.extracted, &mut extracted);
                                     extracted = old_ex;
                                 }
+                                if splice_verify_enabled() && prev.extracted != entries {
+                                    eprintln!(
+                                        "[ui-splice] VERIFY FAIL: the spliced list is not the \
+                                         cache's"
+                                    );
+                                }
                                 prev.cache_synced = true;
                                 return CacheStep::Spliced {
                                     n_extracted: entries.len(),
                                     dirtied: dirtied && !patched_in_place,
-                                    n_spliced: prev.align_changed.len(),
-                                    n_dropped: prev.align_dropped.len(),
+                                    n_spliced: prev.align.changed.len(),
+                                    n_dropped: prev.align.dropped.len(),
                                 };
                             }
                         }
@@ -1414,34 +1443,26 @@ pub(super) fn paint_script(
             {
                 no_splice!("span table stale");
             }
-            let identity = align_entries_from(
-                &prev.extracted,
-                &extracted,
-                common_prefix,
-                &mut prev.align_source,
-                &mut prev.align_kept,
-                &mut prev.align_dropped,
-                &mut prev.align_changed,
-            );
+            prev.align.whole(&prev.extracted, &extracted, common_prefix);
+            let identity = prev.align.identity;
             // A window opening moves many entries, which the full conversion serves.
             const SPLICE_MAX: usize = 256;
-            if prev.align_changed.len() + prev.align_dropped.len() > SPLICE_MAX {
+            if prev.align.changed.len() + prev.align.dropped.len() > SPLICE_MAX {
                 no_splice!(
                     "{} entries changed and {} dropped, over the {SPLICE_MAX} bound",
-                    prev.align_changed.len(),
-                    prev.align_dropped.len()
+                    prev.align.changed.len(),
+                    prev.align.dropped.len()
                 );
             }
             // All-equal belongs to the gate above; reaching here means two comparisons disagree.
-            if prev.align_changed.is_empty() && prev.align_dropped.is_empty() {
+            if prev.align.changed.is_empty() && prev.align.dropped.is_empty() {
                 no_splice!("no entry differs (a comparison razor slipped)");
             }
             // Departing entries too: the splice cannot un-park a departing minimap slot.
-            if let Some(eq) = prev
-                .align_changed
+            if let Some(eq) = prev.align.changed
                 .iter()
                 .map(|&j| &extracted[j])
-                .chain(prev.align_dropped.iter().map(|&i| &prev.extracted[i]))
+                .chain(prev.align.dropped.iter().map(|&i| &prev.extracted[i]))
                 .find(|eq| !splice_simple(eq))
             {
                 no_splice!(
@@ -1456,7 +1477,7 @@ pub(super) fn paint_script(
             prev.splice_ranges.clear();
             let mut scratch_links = Vec::new();
             let mut scratch_slot = None;
-            for &j in &prev.align_changed {
+            for &j in &prev.align.changed {
                 let at = prev.splice_scratch.len();
                 convert_entry(
                     &extracted[j],
@@ -1482,8 +1503,7 @@ pub(super) fn paint_script(
             }
             // In place: nothing inserted or removed, and each changed entry keeps its quad count.
             let counts_stable = identity
-                && prev
-                    .align_changed
+                && prev.align.changed
                     .iter()
                     .zip(&prev.splice_ranges)
                     .all(|(&j, r)| {
@@ -1493,7 +1513,7 @@ pub(super) fn paint_script(
             let mut dirtied = false;
             let mut patched_in_place = false;
             if counts_stable {
-                for (&j, r) in prev.align_changed.iter().zip(&prev.splice_ranges) {
+                for (&j, r) in prev.align.changed.iter().zip(&prev.splice_ranges) {
                     let (a, b) = span_bounds(&prev.spans, j);
                     if quads.quads[a..b] != prev.splice_scratch[r.clone()] {
                         quads.quads[a..b].swap_with_slice(&mut prev.splice_scratch[r.clone()]);
@@ -1521,7 +1541,7 @@ pub(super) fn paint_script(
                     // it.
                     let mut cursor = 0usize;
                     let mut ci = 0usize;
-                    for s in &prev.align_source {
+                    for s in &prev.align.source {
                         match s {
                             Some(i) => {
                                 let (a, b) = span_bounds(&prev.spans, *i);
@@ -1552,8 +1572,8 @@ pub(super) fn paint_script(
             std::mem::swap(&mut prev.extracted, &mut extracted);
             prev.extracted_scratch = extracted;
             prev.cache_synced = ui_pick_point().is_none();
-            let n_spliced = prev.align_changed.len();
-            let n_dropped = prev.align_dropped.len();
+            let n_spliced = prev.align.changed.len();
+            let n_dropped = prev.align.dropped.len();
             if splice_verify_enabled() {
                 verify_splice(
                     prev,
@@ -2500,7 +2520,7 @@ mod clip_plumb_tests {
 /// [`benilla_ui::order::ZKey`] would test a fiction.
 #[cfg(test)]
 mod align_tests {
-    use benilla_ui::script::{ExtractedQuad, QuadContent, UiScript};
+    use benilla_ui::script::{ExtractedQuad, PaintChange, QuadContent, UiScript};
 
     use super::align_entries;
 
@@ -2605,6 +2625,67 @@ mod align_tests {
         );
         for j in at..now.len() {
             assert_eq!(a.source[j], Some(j + 1), "the tail shifts back one");
+        }
+    }
+
+    /// Lined up by where its entries stood, a list keeps no less than a full comparison does, and
+    /// only what is equal.
+    #[test]
+    fn the_caches_own_moves_line_up_as_a_full_comparison_does() {
+        let mut script = UiScript::new().unwrap();
+        script
+            .run(
+                r#"
+            for i = 1, 6 do
+              local f = CreateFrame("Frame", "F" .. i)
+              f:SetPoint("TOPLEFT", i, 0) f:SetWidth(50) f:SetHeight(50)
+              for j = 1, 4 do
+                local t = f:CreateTexture("F" .. i .. "T" .. j, "ARTWORK")
+                t:SetTexture("Art" .. math.mod(j, 2)) t:SetAllPoints()
+              end
+            end
+        "#,
+            )
+            .unwrap();
+        script.resolve();
+        let mut was = script.with_paint_cache(|now, _| now.to_vec());
+        let mut a = super::Alignment::default();
+        for lua in [
+            "F2:Hide()",
+            "F2:Show()",
+            "F2:Hide() F4:SetFrameLevel(9) F5T1:SetTexture(1, 0, 0)",
+            "F2:Show() F1T3:Hide()",
+            "F6T1:SetTexture('Late') F3:SetFrameLevel(8)",
+            "F3T1:SetDrawLayer('OVERLAY') F4T1:SetVertexColor(1, 0, 0)",
+            "F1:Hide() F6:SetFrameLevel(3)",
+        ] {
+            script.run(lua).unwrap();
+            script.resolve();
+            was = script.with_paint_cache(|now, change| {
+                let PaintChange::Moved(origins) = change else {
+                    // A hide keeps every place.
+                    return now.to_vec();
+                };
+                a.moved(&was, now, origins);
+                assert_eq!(a.source.len(), now.len(), "{lua}");
+                let kept: Vec<usize> = a.source.iter().flatten().copied().collect();
+                assert!(kept.windows(2).all(|w| w[0] < w[1]), "{lua}: {kept:?}");
+                for (j, s) in a.source.iter().enumerate() {
+                    match s {
+                        Some(i) => assert_eq!(was[*i], now[j], "{lua}: entry {j}"),
+                        None => assert!(a.changed.contains(&j), "{lua}: entry {j}"),
+                    }
+                }
+                let mut all = kept.clone();
+                all.extend(&a.dropped);
+                all.sort_unstable();
+                assert!(all.into_iter().eq(0..was.len()), "{lua}: kept or dropped");
+                assert!(
+                    a.changed.len() <= align_entries(&was, now).changed.len(),
+                    "{lua}"
+                );
+                now.to_vec()
+            });
         }
     }
 

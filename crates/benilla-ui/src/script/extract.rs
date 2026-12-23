@@ -68,6 +68,46 @@ struct CachedMessageRange {
     clip: Option<Rect>,
 }
 
+/// What [`UiScript::with_paint_cache`] did to the list since the call before it.
+#[derive(Clone, Copy, Debug)]
+pub enum PaintChange<'a> {
+    /// Every entry kept its place; these, ascending, were written.
+    InPlace(&'a [usize]),
+    /// Entries came, went or moved: where each one stood.
+    Moved(&'a [Origin]),
+    /// The list was extracted whole.
+    Whole,
+}
+
+/// Where an entry of the paint list stood in the list before it. The places a list's entries name
+/// ascend, so what a place left out stood between its neighbours'.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Origin(u32);
+
+impl Origin {
+    /// In no place of the old list.
+    pub const NEW: Origin = Origin(u32::MAX);
+    const WRITTEN: u32 = 1 << 31;
+
+    fn at(place: usize) -> Origin {
+        Origin(place as u32)
+    }
+
+    fn written(self) -> Origin {
+        Origin(self.0 | Self::WRITTEN)
+    }
+
+    /// The old place, `None` for a [`Self::NEW`] entry.
+    pub fn place(self) -> Option<usize> {
+        (self != Self::NEW).then_some((self.0 & !Self::WRITTEN) as usize)
+    }
+
+    /// Whether the entry may differ from the one that stood there.
+    pub fn is_written(self) -> bool {
+        self.0 & Self::WRITTEN != 0
+    }
+}
+
 /// Incremental paint-only extract cache kept on [`Model`] so steady or lightly-dirty frames avoid
 /// walking all ~4,000 visible UI entries and copying their strings every frame.
 #[derive(Clone, Default)]
@@ -79,6 +119,7 @@ pub(crate) struct PaintCache {
     target_meta: FastHashMap<ZTarget, CachedTarget>,
     message_ranges: FastHashMap<FrameHandle, CachedMessageRange>,
     pub(crate) dirty_indices: Vec<usize>,
+    moves: Moves,
     dirty_frames_scratch: Vec<FrameHandle>,
     rect_dirty_frames_scratch: Vec<FrameHandle>,
     dirty_regions_scratch: Vec<RegionHandle>,
@@ -104,12 +145,37 @@ struct PaintPart {
     message_ranges: FastHashMap<FrameHandle, CachedMessageRange>,
     /// The list the merge drains.
     old: Vec<ExtractedQuad>,
+    old_origins: Vec<Origin>,
     /// Each old and each new entry's index in the merged list, [`DROPPED`] for none.
     old_at: Vec<usize>,
     new_at: Vec<usize>,
 }
 
 const DROPPED: usize = usize::MAX;
+
+/// Where the entries stood before an update that changed their places.
+#[derive(Clone, Default)]
+struct Moves {
+    /// Whether this update changed any place.
+    any: bool,
+    /// One for each entry, while `any`.
+    origins: Vec<Origin>,
+}
+
+impl Moves {
+    /// The `len` entries are about to change places: `origins` stands for the list as it is now,
+    /// the entries `dirty` names written.
+    fn begin(&mut self, len: usize, dirty: &mut Vec<usize>) {
+        if !self.any {
+            self.any = true;
+            self.origins.clear();
+            self.origins.extend((0..len).map(Origin::at));
+        }
+        for i in dirty.drain(..) {
+            self.origins[i] = self.origins[i].written();
+        }
+    }
+}
 
 /// What [`UiScript::relink_paint_entries`] did to the list.
 #[derive(PartialEq, Eq)]
@@ -824,18 +890,27 @@ impl UiScript {
         self.extract_inner(out, true);
     }
 
-    /// Update the incremental paint-only cache in place and borrow its entries alongside the
-    /// sorted list of entry indices that changed since the previous call (`None` when a full
-    /// rebuild occurred). Avoids walking or copying all ~4,000 UI entries on steady or
-    /// lightly-dirty frames.
-    pub fn with_paint_cache<R>(
-        &self,
-        f: impl FnOnce(&[ExtractedQuad], Option<&[usize]>) -> R,
-    ) -> R {
-        let incremental = self.update_paint_cache();
+    /// Update the incremental paint-only cache in place and borrow its entries alongside what
+    /// changed since the previous call. Avoids walking or copying all ~4,000 UI entries on steady
+    /// or lightly-dirty frames.
+    pub fn with_paint_cache<R>(&self, f: impl FnOnce(&[ExtractedQuad], PaintChange<'_>) -> R) -> R {
+        let in_place = self.update_paint_cache();
+        if !in_place {
+            let cache = &mut self.model_mut().paint_cache;
+            if cache.moves.any {
+                cache
+                    .moves
+                    .begin(cache.entries.len(), &mut cache.dirty_indices);
+            }
+        }
         let model = self.model_ref();
-        let dirty = incremental.then_some(model.paint_cache.dirty_indices.as_slice());
-        f(&model.paint_cache.entries, dirty)
+        let cache = &model.paint_cache;
+        let change = match (in_place, cache.moves.any) {
+            (true, _) => PaintChange::InPlace(&cache.dirty_indices),
+            (false, true) => PaintChange::Moved(&cache.moves.origins),
+            (false, false) => PaintChange::Whole,
+        };
+        f(&cache.entries, change)
     }
 
     /// Refresh [`Model::paint_cache`] incrementally when possible; returns `true` if updated in
@@ -848,6 +923,7 @@ impl UiScript {
         let key = PaintStructuralKey::of(&model);
         let mut cache = std::mem::take(&mut model.paint_cache);
         cache.dirty_indices.clear();
+        cache.moves.any = false;
         cache.dirty_frames_scratch.clear();
         cache.rect_dirty_frames_scratch.clear();
         cache.dirty_regions_scratch.clear();
@@ -1142,6 +1218,17 @@ impl UiScript {
                         let insert_at = mr.range.end;
                         let mr_zkey = mr.zkey;
                         cache
+                            .moves
+                            .begin(cache.entries.len(), &mut cache.dirty_indices);
+                        // The lines there were pair with the first there are.
+                        for o in &mut cache.moves.origins[mr.range.clone()] {
+                            *o = o.written();
+                        }
+                        cache.moves.origins.splice(
+                            insert_at..insert_at,
+                            std::iter::repeat_n(Origin::NEW, delta),
+                        );
+                        cache
                             .entries
                             .splice(mr.range.clone(), cache.msg_lines_scratch.drain(..));
                         if let Some(cur) = cache.message_ranges.get_mut(&fh) {
@@ -1310,6 +1397,7 @@ impl UiScript {
         cache.target_meta = target_meta;
         cache.message_ranges = message_ranges;
         cache.valid = true;
+        cache.moves.any = false;
         #[cfg(test)]
         {
             cache.whole_lists += 1;
@@ -1406,13 +1494,21 @@ impl UiScript {
         }
         drop(model);
 
+        cache
+            .moves
+            .begin(cache.entries.len(), &mut cache.dirty_indices);
+        let part = &mut cache.part;
         std::mem::swap(&mut part.old, &mut cache.entries);
+        std::mem::swap(&mut part.old_origins, &mut cache.moves.origins);
         let entries = &mut cache.entries;
         entries.clear();
         entries.reserve(part.old.len() + part.entries.len());
+        let origins = &mut cache.moves.origins;
+        origins.clear();
         part.new_at.clear();
         let mut fresh = part.entries.drain(..).peekable();
-        for (at, q) in part.old_at.iter_mut().zip(part.old.drain(..)) {
+        let old = part.old_origins.iter().zip(part.old.drain(..));
+        for (at, (&origin, q)) in part.old_at.iter_mut().zip(old) {
             if *at == DROPPED {
                 continue;
             }
@@ -1420,13 +1516,16 @@ impl UiScript {
             while let Some(f) = fresh.next_if(|f| order::run_key(f.z) < run) {
                 part.new_at.push(entries.len());
                 entries.push(f);
+                origins.push(Origin::NEW);
             }
             *at = entries.len();
             entries.push(q);
+            origins.push(origin);
         }
         for f in fresh {
             part.new_at.push(entries.len());
             entries.push(f);
+            origins.push(Origin::NEW);
         }
 
         for meta in cache.target_meta.values_mut() {
@@ -2209,6 +2308,10 @@ fn resort_dirty_quad_batches(cache: &mut PaintCache) {
             }
         }
         layer_batch::sort_batches(entries, &batch_quads, &mut sort_scratch);
+        if cache.moves.any {
+            // Paired by key again: an entry that came or went shifts the places of the rest.
+            cache.moves.origins[lo..lo + len].fill(Origin::NEW);
+        }
         for (k, q) in entries.iter().enumerate() {
             if let Some(m) = cache.target_meta.get_mut(&q.target) {
                 m.idx = lo + k;
@@ -2352,10 +2455,38 @@ mod paint_cache_wave26_tests {
         }
     }
 
+    /// `change` tells how the list came from `was`: what it names unwritten is equal, and the
+    /// places ascend.
+    fn assert_change(was: &[ExtractedQuad], now: &[ExtractedQuad], change: PaintChange<'_>) {
+        match change {
+            PaintChange::InPlace(dirty) => {
+                assert_eq!(was.len(), now.len());
+                for (i, (a, b)) in was.iter().zip(now).enumerate() {
+                    assert!(a == b || dirty.contains(&i), "entry {i} changed unnamed");
+                }
+            }
+            PaintChange::Moved(origins) => {
+                assert_eq!(origins.len(), now.len());
+                let mut next = 0;
+                for (i, (o, q)) in origins.iter().zip(now).enumerate() {
+                    let Some(place) = o.place() else { continue };
+                    assert!(place >= next, "entry {i} stood at {place}, before {next}");
+                    next = place + 1;
+                    assert!(
+                        o.is_written() || was[place] == *q,
+                        "entry {i} from {place} changed unnamed"
+                    );
+                }
+            }
+            PaintChange::Whole => {}
+        }
+    }
+
     /// Random writes over a small tree with a scroll subtree, message frames and a minimap, each
     /// step's list compared with a full extract.
     #[test]
     fn random_writes_match_a_full_extract() {
+        let mut moves = 0;
         for seed in 1..=12u64 {
             let mut ui = UiScript::new().unwrap();
             ui.run(
@@ -2414,7 +2545,7 @@ mod paint_cache_wave26_tests {
             )
             .unwrap();
             ui.resolve();
-            ui.with_paint_cache(|_, _| {});
+            let mut was = ui.with_paint_cache(|now, _| now.to_vec());
             let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
             let mut next = |n: u64| {
                 x ^= x << 13;
@@ -2428,7 +2559,11 @@ mod paint_cache_wave26_tests {
                     ui.run(&format!("step({op}, {a}, {b})")).unwrap();
                 }
                 ui.resolve();
-                ui.update_paint_cache();
+                was = ui.with_paint_cache(|now, change| {
+                    assert_change(&was, now, change);
+                    moves += usize::from(matches!(change, PaintChange::Moved(_)));
+                    now.to_vec()
+                });
                 let model = ui.model_ref();
                 for (target, meta) in &model.paint_cache.target_meta {
                     assert_eq!(
@@ -2446,6 +2581,7 @@ mod paint_cache_wave26_tests {
                 "seed {seed}: {whole} of 400 steps listed whole"
             );
         }
+        assert!(moves > 200, "{moves} steps moved entries");
     }
 
     #[test]
