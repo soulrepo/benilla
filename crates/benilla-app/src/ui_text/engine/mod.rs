@@ -34,6 +34,7 @@ use cosmic_text::{
 };
 
 use benilla_assets::WorldAssets;
+use benilla_ui::fast_map::FastHashMap;
 
 use faces::{charmap_glyph, hhea_ascent_ratio, register_font, unicode_charmap, CLIENT_FONTS};
 pub(crate) use gpu::{FontAtlasInit, UiTextPlugin};
@@ -141,9 +142,9 @@ pub(crate) struct TextEngine {
     /// change invalidates no cell, only the measures taken under the old value.
     dpi: f32,
     /// `(face, ppem, char)` to pen metrics; never touches the GPU, so the VM's measurer fills it.
-    chars: HashMap<(usize, u16, char), CharCell>,
+    chars: FastHashMap<(usize, u16, char), CharCell>,
     /// `(face, glyph, ppem, bake)` to cell; `None` for no ink or no room, so a miss is paid once.
-    cells: HashMap<GlyphKey, Option<GlyphInfo>>,
+    cells: FastHashMap<GlyphKey, Option<GlyphInfo>>,
     sheet: Sheet,
     /// Bumped on a [reset][Sheet::reset], the only event that moves a UV, so it is what a
     /// cross-frame holder of glyph UVs ([`crate::nameplates`]) watches.
@@ -225,8 +226,8 @@ impl TextEngine {
             loose_generation: 0,
             default_face,
             dpi,
-            chars: HashMap::new(),
-            cells: HashMap::new(),
+            chars: FastHashMap::default(),
+            cells: FastHashMap::default(),
             sheet: Sheet::new(images),
             generation: 0,
             reset_pending: false,
@@ -830,8 +831,8 @@ pub(super) fn test_engine(dpi: f32) -> Option<TextEngine> {
         loose_generation: 0,
         default_face,
         dpi,
-        chars: HashMap::new(),
-        cells: HashMap::new(),
+        chars: FastHashMap::default(),
+        cells: FastHashMap::default(),
         sheet: Sheet::new(&Assets::<Image>::default()),
         generation: 0,
         reset_pending: false,

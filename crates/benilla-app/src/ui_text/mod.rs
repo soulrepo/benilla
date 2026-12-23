@@ -105,7 +105,7 @@ mod cap_tests {
 /// not position, as a move rebuilds nothing.
 #[derive(Default)]
 pub(crate) struct EllipsisMemo {
-    entries: std::collections::HashMap<RegionHandle, Remembered>,
+    entries: benilla_ui::fast_map::FastHashMap<RegionHandle, Remembered>,
 }
 
 /// Every input [`layout::ellipsize_to_fit`] reads, and its answer.

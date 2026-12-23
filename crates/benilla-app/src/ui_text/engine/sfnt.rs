@@ -7,6 +7,8 @@
 
 use std::collections::HashMap;
 
+use benilla_ui::fast_map::FastHashMap;
+
 /// FreeType's `FT_MulFix`: `a·b / 65536`, rounded half away from zero.
 fn mul_fix(a: i64, b: i64) -> i64 {
     let s = if (a < 0) != (b < 0) { -1 } else { 1 };
@@ -62,7 +64,7 @@ pub(super) struct Sfnt {
     /// The negative pairs of the first horizontal format-0 `kern` subtable, the one FreeType 2.1
     /// loads; `FT_Get_Kerning` reads it unscaled (mode 2, `0x7ce87e`), and the step keeps only a
     /// negative value (`0x5ca350`–`0x5ca358`).
-    kern: HashMap<(u16, u16), i16>,
+    kern: FastHashMap<(u16, u16), i16>,
 }
 
 fn be16(d: &[u8], at: usize) -> Option<u16> {
@@ -364,7 +366,7 @@ fn simple_points(d: &[u8], start: usize, contours: usize, out: &mut Outline26) -
 }
 
 /// The first horizontal format-0 subtable's negative pairs (coverage `0x0001`).
-fn read_kern(d: &[u8], at: usize) -> Option<HashMap<(u16, u16), i16>> {
+fn read_kern(d: &[u8], at: usize) -> Option<FastHashMap<(u16, u16), i16>> {
     let n = usize::from(be16(d, at + 2)?);
     let mut sub = at + 4;
     for _ in 0..n {
@@ -372,7 +374,7 @@ fn read_kern(d: &[u8], at: usize) -> Option<HashMap<(u16, u16), i16>> {
         let coverage = be16(d, sub + 4)?;
         if coverage == 0x0001 {
             let pairs = usize::from(be16(d, sub + 6)?);
-            let mut map = HashMap::new();
+            let mut map = FastHashMap::default();
             for j in 0..pairs {
                 let p = sub + 14 + 6 * j;
                 let v = be16s(d, p + 4)?;

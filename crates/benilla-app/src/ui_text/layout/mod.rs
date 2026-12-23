@@ -1075,3 +1075,45 @@ mod ellipsis_cost {
         }
     }
 }
+
+/// Run: `cargo test -p benilla-app --lib -- --ignored --nocapture a_name_laid_out_again`.
+#[cfg(test)]
+#[test]
+#[ignore = "bench, needs an install"]
+fn a_name_laid_out_again() {
+    let mut e = super::engine::test_engine(1.0).expect("the client faces open");
+    let font = FontSpec {
+        path: Some("Fonts\\FRIZQT__.TTF"),
+        height: Some(12.0),
+        outline: Outline::Normal,
+        monochrome: false,
+        spacing: 0.0,
+        shadow_x: 0.0,
+        alpha_gradient: None,
+        non_space_wrap: false,
+        max_lines: 0,
+    };
+    let names = ["Lucifron", "Flamewaker Protector", "Raidbotmage", "Benilla"];
+    let mut best = f64::INFINITY;
+    for _ in 0..9 {
+        let t = std::time::Instant::now();
+        for i in 0..20_000u16 {
+            let x = f32::from(i % 700);
+            std::hint::black_box(layout_text_quads(
+                &mut e,
+                names[usize::from(i % 4)],
+                Rect::new(x, 100.0, x + 140.0, 112.0),
+                [1.0; 4],
+                Justify {
+                    h: JustifyH::Center,
+                    v: JustifyV::Middle,
+                },
+                0,
+                font,
+                TextSeat::Exact,
+            ));
+        }
+        best = best.min(t.elapsed().as_secs_f64() * 1e6 / 20_000.0);
+    }
+    println!("[text] {best:.3} us a name");
+}
