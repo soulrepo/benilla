@@ -1947,8 +1947,7 @@ impl Model {
         }
         if self.arena.set_scale(h, scale, force) {
             // The effective scale cascades down the subtree, an input of each frame's node.
-            self.touch_layout_subtree(h);
-            self.touch_measure_all();
+            self.touch_scale_subtree(h);
         }
     }
 
@@ -2665,9 +2664,10 @@ impl Model {
     }
 
     /// Every frame under `root`, inclusive, for a write that moves the effective scale down a
-    /// subtree (`SetParent`, `SetScale`); anchor targets are ids fixed at `SetPoint`, so only the
-    /// scale moves. Addon pools reparent hundreds of frames a redraw, so this stays precise.
-    pub(crate) fn touch_layout_subtree(&mut self, root: FrameHandle) {
+    /// subtree (`SetParent`, `SetScale`): a layout input of each frame, and part of the measure key
+    /// of each of their strings. Anchor targets are ids fixed at `SetPoint`, so only the scale
+    /// moves. Addon pools reparent hundreds of frames a redraw, so this stays precise.
+    pub(crate) fn touch_scale_subtree(&mut self, root: FrameHandle) {
         let mut subtree = vec![root];
         let mut at = 0;
         while at < subtree.len() {
@@ -2679,6 +2679,9 @@ impl Model {
         }
         for h in subtree {
             self.touch_layout_frame(h);
+            if let (Some(list), Some(f)) = (&mut self.measure_dirty, self.arena.frame(h)) {
+                list.extend_from_slice(&f.regions);
+            }
         }
     }
 

@@ -366,8 +366,7 @@ pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
                 model.arena.reparent_finish(h, new_parent);
                 // A reparent moves the subtree's effective scale, a layout input and part of every
                 // descendant FontString's measure key.
-                model.touch_layout_subtree(h);
-                model.touch_measure_all();
+                model.touch_scale_subtree(h);
             }
             if was_visible {
                 visibility::show(lua, h);

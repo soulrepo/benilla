@@ -571,3 +571,46 @@ fn an_emptied_fontstring_drops_to_the_floor_and_a_restored_one_regains_its_box()
     );
     assert!(s.errors().is_empty(), "{:?}", s.errors());
 }
+
+/// A new scale, by `SetScale` or `SetParent`, puts the strings under that frame up for a measure,
+/// at any depth, and leaves every other string's alone.
+#[test]
+fn a_scale_change_names_the_strings_under_it() {
+    let mut s = UiScript::new().unwrap();
+    s.run(
+        r#"
+        local function str(owner, text)
+            local fs = owner:CreateFontString()
+            fs:SetFont("Fonts\\FRIZQT__.TTF", 12); fs:SetPoint("CENTER", 0, 0); fs:SetText(text)
+        end
+        Top = CreateFrame("Frame"); str(Top, "top")
+        Deep = CreateFrame("Frame", nil, CreateFrame("Frame", nil, Top)); str(Deep, "deep")
+        Other = CreateFrame("Frame"); str(Other, "other")
+    "#,
+    )
+    .unwrap();
+    let ask = |s: &mut UiScript, lua: &str| {
+        s.run(lua).unwrap();
+        s.resolve();
+        let named = s.model_ref().measure_dirty.as_ref().map(Vec::len);
+        let reqs = s.fontstrings_needing_measure();
+        let answers: Vec<_> = reqs
+            .iter()
+            .map(|r| (r.id, 10.0, 12.0, 10.0, r.key))
+            .collect();
+        s.set_measured_text(&answers);
+        assert!(s.fontstrings_needing_measure().is_empty());
+        let mut texts: Vec<String> = reqs.iter().map(|r| r.text.to_string()).collect();
+        texts.sort();
+        (named, texts)
+    };
+    assert_eq!(ask(&mut s, "").1, ["deep", "other", "top"]);
+    assert_eq!(
+        ask(&mut s, "Top:SetScale(2)"),
+        (Some(2), vec!["deep".into(), "top".into()])
+    );
+    assert_eq!(
+        ask(&mut s, "Deep:SetParent(Other)"),
+        (Some(1), vec!["deep".into()])
+    );
+}
