@@ -20,6 +20,7 @@ mod cooldown;
 mod create_frame_template;
 mod cvar_bindings;
 mod dispatch_bench;
+mod event_bench;
 mod drag_pin;
 mod drag_threshold;
 mod dying_target;

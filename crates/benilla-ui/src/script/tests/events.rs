@@ -427,6 +427,97 @@ fn a_frame_registered_mid_dispatch_is_reached_unless_the_last_registered_it() {
     );
 }
 
+/// A handler's registrations for events no frame had heard leave the running walk in its place, and
+/// a nested walk of another event leaves the outer one's arguments and order.
+#[test]
+fn a_walk_keeps_its_place_through_new_events_and_a_nested_walk() {
+    let mut s = script();
+    let log = walk_log(
+        &mut s,
+        "PLAYER_ALIVE",
+        &["NwA", "NwB", "NwC"],
+        r#"{ NwA = function()
+            NwA:RegisterAllEvents()
+            NwC:RegisterEvent("PLAYER_DEAD")
+            NwC:UnregisterEvent("PLAYER_ALIVE")
+        end }"#,
+    );
+    assert_eq!(log, vec!["NwA", "NwB"]);
+    s.run(
+        r#"
+        log = {}
+        local nested
+        NwA:SetScript("OnEvent", function()
+            table.insert(log, "A " .. event .. " " .. arg1)
+            if not nested then
+                nested = true
+                FireNested()
+            end
+        end)
+        NwB:SetScript("OnEvent", function() table.insert(log, "B " .. event .. " " .. arg1) end)
+        NwC:SetScript("OnEvent", function() table.insert(log, "C " .. event .. " " .. arg1) end)
+        "#,
+    )
+    .unwrap();
+    let fire = s
+        .lua()
+        .create_function(|lua, ()| {
+            crate::script::tick::fire_event_into(
+                lua,
+                "PLAYER_DEAD",
+                vec![crate::script::ScriptValue::Str("inner".into())],
+            );
+            Ok(())
+        })
+        .unwrap();
+    s.lua().globals().set("FireNested", fire).unwrap();
+    s.fire_event_str("PLAYER_ALIVE", "outer");
+    let mut log: Vec<String> = s.eval("return log").unwrap();
+    // `RegisterAllEvents` and the named registration share the inner event's list.
+    log[1..3].sort();
+    assert_eq!(
+        log,
+        [
+            "A PLAYER_ALIVE outer",
+            "A PLAYER_DEAD inner",
+            "C PLAYER_DEAD inner",
+            "B PLAYER_ALIVE outer"
+        ]
+    );
+    assert!(s.errors().is_empty(), "{:?}", s.errors());
+}
+
+/// `seterrorhandler` in a handler is heard by its own error and by the next listener's: the error
+/// function reads the held value at the raise (`0x703b45`).
+#[test]
+fn an_error_handler_set_mid_walk_hears_the_next_listener() {
+    let mut s = script();
+    s.run(
+        r#"
+        heard = {}
+        seterrorhandler(function() table.insert(heard, "first") end)
+        local a = CreateFrame("Frame")
+        a:RegisterEvent("PLAYER_ALIVE")
+        a:SetScript("OnEvent", function()
+            seterrorhandler(function() table.insert(heard, "second") end)
+            error("a")
+        end)
+        local b = CreateFrame("Frame")
+        b:RegisterEvent("PLAYER_ALIVE")
+        b:SetScript("OnEvent", function()
+            seterrorhandler(function() table.insert(heard, "third") end)
+        end)
+        local c = CreateFrame("Frame")
+        c:RegisterEvent("PLAYER_ALIVE")
+        c:SetScript("OnEvent", function() error("c") end)
+        "#,
+    )
+    .unwrap();
+    s.fire_event("PLAYER_ALIVE", vec![]);
+    let heard: Vec<String> = s.eval("return heard").unwrap();
+    assert_eq!(heard, ["second", "third"]);
+}
+
 /// `RegisterAllEvents` (`0x774c20`, table `0x878ec0`, argc 1, arity 0) registers the frame on every
 /// event the VM's table holds (`0x7023e0`); an event off the table reaches no frame, as events
 /// fire by id (`0x703e50`). `UnregisterAllEvents` clears it, which is how AceEvent-2.0 gets back to

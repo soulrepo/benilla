@@ -20,30 +20,44 @@ pub(super) fn fire_global(lua: &Lua, event: &str, args: &[ScriptValue]) {
     super::tick::fire_event_into(lua, event, args.to_vec());
 }
 
-/// Fire a frame's `OnEvent` with pre-converted Lua values; the walk has set `event`. Uses the
-/// zero-allocation fused VM fast path when not holding/profiling, up to [`mlua::EVENT_ARGS`].
-pub(super) fn fire_event_handler_values(
-    lua: &Lua,
-    id: u32,
-    args: &[Value],
-) -> mlua::Result<()> {
-    if args.len() <= mlua::EVENT_ARGS && !super::host::holding(lua) && !super::handler_prof::armed() {
-        let outcome = super::origin::within(super::origin::Origin::Script, || {
-            super::stdlib::with_capture(|| {
-                lua.call_frame_event(
-                    REG_SCRIPTS,
-                    super::REG_WRAPPERS,
-                    super::stdlib::REG_ERRORFUNCTION,
-                    id,
-                    args,
-                )
-            })
-        })?;
-        if outcome != mlua::UpdateCall::NoWrapper {
-            return Ok(());
-        }
+/// One event's `OnEvent` calls with its Lua values; the walk has set `event`. Each goes the fused
+/// VM path unless the walk opened under the handler profile or with more than
+/// [`mlua::EVENT_ARGS`] values.
+pub(super) struct EventCall<'a> {
+    lua: &'a Lua,
+    args: &'a [Value],
+    fused: Option<mlua::EventCall<'a>>,
+}
+
+impl<'a> EventCall<'a> {
+    pub(super) fn new(lua: &'a Lua, args: &'a [Value]) -> Self {
+        let fused = (args.len() <= mlua::EVENT_ARGS && !super::handler_prof::armed()).then(|| {
+            lua.event_call(
+                REG_SCRIPTS,
+                super::REG_WRAPPERS,
+                super::stdlib::REG_ERRORFUNCTION,
+                args,
+            )
+        });
+        Self { lua, args, fused }
     }
-    fire(lua, id, "OnEvent", args.to_vec())
+
+    /// Fire frame `id`'s `OnEvent`.
+    pub(super) fn fire(&mut self, id: u32) -> mlua::Result<()> {
+        if let Some(call) = self
+            .fused
+            .as_mut()
+            .filter(|_| !super::host::holding(self.lua))
+        {
+            let outcome = super::origin::within(super::origin::Origin::Script, || {
+                super::stdlib::with_capture(|| call.call(id))
+            })?;
+            if outcome != mlua::UpdateCall::NoWrapper {
+                return Ok(());
+            }
+        }
+        fire(self.lua, id, "OnEvent", self.args.to_vec())
+    }
 }
 
 /// Fire a frame's `OnUpdate` with `arg1 = elapsed`, using a pre-read `holding` flag so

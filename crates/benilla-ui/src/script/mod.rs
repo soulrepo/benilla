@@ -76,6 +76,7 @@ mod cvars;
 mod dressup;
 mod duel;
 pub(crate) mod event;
+mod event_lists;
 mod extract;
 mod follow;
 pub(crate) mod font;

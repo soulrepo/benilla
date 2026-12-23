@@ -445,7 +445,7 @@ pub(crate) struct Model {
     /// Event name to its frames in registration order, never a set: `SignalEvent` (`0x703e50`)
     /// dispatches in that order across frames. Re-registering keeps a frame's position, and
     /// `RegisterAllEvents` (`0x7023e0`) appends a frame to every event's list like a named one.
-    pub(crate) event_to_frames: HashMap<String, Vec<FrameHandle>>,
+    pub(crate) event_to_frames: super::event_lists::EventLists,
     pub(crate) frame_events: FastHashMap<FrameHandle, HashSet<String>>,
 
     /// The focused edit box (`0xcf4dc8`), taking all keys while visible; `None` admits `autoFocus`.
@@ -1533,7 +1533,7 @@ impl Model {
             model_facts: HashMap::new(),
             model_facts_wanted: Vec::new(),
             model_instances: 0,
-            event_to_frames: HashMap::new(),
+            event_to_frames: super::event_lists::EventLists::default(),
             frame_events: FastHashMap::default(),
             focused_editbox: None,
             alt_down: false,

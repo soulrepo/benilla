@@ -15,17 +15,10 @@ use super::{decode_id, draw_layer_from_str, frame_handle_of, publish_global};
 /// Append `h` to `event`'s listener list unless it is there (`0x7021a8` → `0x702264`): the walk
 /// (`0x703e50`) follows registration order, and a re-register keeps its place and never fires twice.
 fn register(model: &mut Model, h: FrameHandle, event: &'static str) {
-    if !model.event_to_frames.contains_key(event) {
-        model.event_to_frames.insert(event.to_string(), Vec::new());
-    }
-    let list = model
-        .event_to_frames
-        .get_mut(event)
-        .expect("list just made");
-    if list.contains(&h) {
+    let id = model.frame_id(h);
+    if !model.event_to_frames.append(event, (h, id)) {
         return;
     }
-    list.push(h);
     model
         .frame_events
         .entry(h)
@@ -62,9 +55,7 @@ pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
             let Some(event) = model.vm.event_key(&event).map(str::to_string) else {
                 return Ok(());
             };
-            if let Some(list) = model.event_to_frames.get_mut(&event) {
-                list.retain(|x| x != &h);
-            }
+            model.event_to_frames.remove(&event, h);
             if let Some(set) = model.frame_events.get_mut(&h) {
                 set.remove(&event);
             }
@@ -93,9 +84,7 @@ pub(super) fn install(lua: &Lua, m: &Table) -> mlua::Result<()> {
             let mut model = lua.app_data_mut::<Model>().expect("model");
             let events = model.frame_events.remove(&h).unwrap_or_default();
             for event in events {
-                if let Some(list) = model.event_to_frames.get_mut(&event) {
-                    list.retain(|x| x != &h);
-                }
+                model.event_to_frames.remove(&event, h);
             }
             Ok(())
         })?,

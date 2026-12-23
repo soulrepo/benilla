@@ -39,10 +39,7 @@ impl UiScript {
     /// Whether at least one frame is currently registered for `event`.
     #[inline]
     pub fn has_event_listeners(&self, event: &str) -> bool {
-        self.model_ref()
-            .event_to_frames
-            .get(event)
-            .is_some_and(|l| !l.is_empty())
+        !self.model_ref().event_to_frames.of(event).is_empty()
     }
 
     /// Zero-allocation fast path for firing a single-string-argument event (e.g. `UNIT_HEALTH`,
@@ -357,16 +354,16 @@ pub(crate) fn fire_event_one_str_into(lua: &Lua, event: &str, arg1: &str) {
 fn fire_event_dispatch(lua: &Lua, event: &str, args: EventArgs<'_>) {
     super::origin::check(event, Some(lua));
     let model_mut = || lua.app_data_mut::<Model>().expect("model app_data set");
-    let mut at = {
+    let (slot, first) = {
         let model = model_mut();
-        model
-            .event_to_frames
-            .get(event)
-            .and_then(|l| l.first().copied())
+        let Some(slot) = model.event_to_frames.slot(event) else {
+            return;
+        };
+        let Some(&first) = model.event_to_frames.at(slot).first() else {
+            return;
+        };
+        (slot, first)
     };
-    if at.is_none() {
-        return;
-    }
     if super::host::holding(lua) {
         let held_args = match args {
             EventArgs::Many(v) => v,
@@ -408,33 +405,18 @@ fn fire_event_dispatch(lua: &Lua, event: &str, args: EventArgs<'_>) {
             }
         },
     };
-    let mut hint_pos = 0usize;
-    while let Some(h) = at {
-        let mut model = model_mut();
+    let mut call = event::EventCall::new(lua, lua_args.as_slice());
+    let mut at = Some(first);
+    let mut place = 0usize;
+    while let Some((h, id)) = at {
         // The successor is read before the handler runs (`0x703ee8`). A saved next the previous
-        // handler unregistered still runs, and its zeroed link ends the walk. Check `hint_pos` in
-        // O(1) before falling back to a linear scan if a listener mutated the registration list.
-        let (next, next_pos) = match model.event_to_frames.get(event) {
-            Some(l) => {
-                let pos = if l.get(hint_pos) == Some(&h) {
-                    Some(hint_pos)
-                } else {
-                    l.iter().position(|&x| x == h)
-                };
-                match pos {
-                    Some(p) => (l.get(p + 1).copied(), p + 1),
-                    None => (None, 0),
-                }
-            }
-            None => (None, 0),
-        };
-        let id = model.frame_id(h);
-        drop(model);
-        if let Err(e) = event::fire_event_handler_values(lua, id, lua_args.as_slice()) {
+        // handler unregistered still runs, and its zeroed link ends the walk.
+        let (next, next_place) = model_mut().event_to_frames.after(slot, h, place);
+        if let Err(e) = call.fire(id) {
             model_mut().record_lua_error(&e);
         }
         at = next;
-        hint_pos = next_pos;
+        place = next_place;
     }
     if let Some(saved) = saved {
         let _ = globals.set("event", saved);

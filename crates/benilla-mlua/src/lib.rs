@@ -50,16 +50,14 @@ pub mod prelude {
 // The state
 // ─────────────────────────────────────────────────────────────────────────────────────────────
 
-/// The most `argN` values [`Lua::call_frame_event`] takes.
+/// The most `argN` values [`Lua::event_call`] takes.
 pub const EVENT_ARGS: usize = 32;
 
-/// Rooted interned keys cached per VM for [`Lua::call_frame_update`] and [`Lua::call_frame_event`]
+/// Rooted interned keys cached per VM for [`Lua::call_frame_update`] and [`Lua::event_call`]
 /// so firing `OnUpdate` / `OnEvent` handlers avoids re-interning strings on every widget every frame.
 struct UpdateKeys {
     vm_id: u64,
-    scripts_name: std::string::String,
-    wrappers_name: std::string::String,
-    error_fn_name: std::string::String,
+    names: FrameKeyNames,
     scripts_k: benilla_lua::Value,
     on_update_k: benilla_lua::Value,
     on_event_k: benilla_lua::Value,
@@ -72,6 +70,26 @@ struct UpdateKeys {
     err_fn: Option<Option<benilla_lua::Value>>,
     /// Collector roots keeping the interned strings live in `vm_id`.
     _roots: Vec<RefH>,
+}
+
+/// The registry names of the scripts table, the wrappers table and the error function.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FrameKeyNames {
+    scripts: &'static str,
+    wrappers: &'static str,
+    error_fn: &'static str,
+}
+
+/// What a frame handler's call reads, resolved from [`UpdateKeys`].
+#[derive(Clone, Copy)]
+struct FrameKeys {
+    scripts_t: Option<benilla_lua::value::TableRef>,
+    on_update_k: benilla_lua::Value,
+    on_event_k: benilla_lua::Value,
+    wrappers_t: Option<benilla_lua::value::TableRef>,
+    handler: Option<benilla_lua::Value>,
+    this_k: benilla_lua::value::StrRef,
+    arg1_k: benilla_lua::value::StrRef,
 }
 
 pub(crate) struct Inner {
@@ -98,6 +116,8 @@ pub(crate) struct Inner {
     depth: Cell<u32>,
     /// Cached rooted strings for [`Lua::call_frame_update`].
     update_keys: RefCell<Option<UpdateKeys>>,
+    /// Counts the changes to what `update_keys` resolves to.
+    update_keys_epoch: Cell<u64>,
 }
 
 const LENT: &str =
@@ -446,6 +466,7 @@ impl Lua {
             lent: Cell::new(false),
             depth: Cell::new(0),
             update_keys: RefCell::new(None),
+            update_keys_epoch: Cell::new(0),
         }));
         let host: std::rc::Weak<dyn Any> = Rc::downgrade(&lua.0) as std::rc::Weak<dyn Any>;
         // Host code the VM runs from inside (a freed closure's destructors) runs as a callback
@@ -1397,14 +1418,18 @@ impl Lua {
             .map_err(|_| Error::runtime("bad registry key"))?;
         // Invalidate cached `scripts_t`/`wrappers_t`/`err_fn` if the registry slot was replaced.
         if let Some(uk) = self.0.update_keys.borrow_mut().as_mut() {
-            if uk.scripts_name == name {
+            let names = uk.names;
+            if names.scripts == name {
                 uk.scripts_t = None;
             }
-            if uk.wrappers_name == name {
+            if names.wrappers == name {
                 uk.wrappers_t = None;
             }
-            if uk.error_fn_name == name {
+            if names.error_fn == name {
                 uk.err_fn = None;
+            }
+            if [names.scripts, names.wrappers, names.error_fn].contains(&name) {
+                self.bump_update_keys();
             }
         }
         Ok(())
@@ -1606,29 +1631,24 @@ impl Lua {
         }
     }
 
-    fn ensure_update_keys(
-        &self,
-        scripts_key: &str,
-        wrappers_key: &str,
-        error_fn_key: &str,
-    ) -> (
-        Option<benilla_lua::value::TableRef>,
-        benilla_lua::Value,
-        benilla_lua::Value,
-        Option<benilla_lua::value::TableRef>,
-        Option<benilla_lua::Value>,
-        benilla_lua::value::StrRef,
-        [benilla_lua::value::StrRef; EVENT_ARGS],
-    ) {
+    fn bump_update_keys(&self) {
+        let epoch = &self.0.update_keys_epoch;
+        epoch.set(epoch.get().wrapping_add(1));
+    }
+
+    /// The VM and the epoch what [`Self::frame_keys`] resolves is good for.
+    fn update_keys_at(&self) -> (u64, u64) {
+        (self.vm().vm_id(), self.0.update_keys_epoch.get())
+    }
+
+    fn frame_keys(&self, names: FrameKeyNames) -> FrameKeys {
         let vm_id = self.vm().vm_id();
         let mut slot = self.0.update_keys.borrow_mut();
-        let hit = slot.as_ref().is_some_and(|k| {
-            k.vm_id == vm_id
-                && k.scripts_name == scripts_key
-                && k.wrappers_name == wrappers_key
-                && k.error_fn_name == error_fn_key
-        });
+        let hit = slot
+            .as_ref()
+            .is_some_and(|k| k.vm_id == vm_id && k.names == names);
         if !hit {
+            self.bump_update_keys();
             let (sk, ok, ek_ev, wk, ek, tk, arg_k) = {
                 let vm = self.vm();
                 let mut ak = [benilla_lua::value::StrRef { id: 0, hash: 0 }; EVENT_ARGS];
@@ -1636,11 +1656,11 @@ impl Lua {
                     *dst = vm.heap.intern(format!("arg{}", i + 1).as_bytes());
                 }
                 (
-                    vm.str(scripts_key.as_bytes()),
+                    vm.str(names.scripts.as_bytes()),
                     vm.str(b"OnUpdate"),
                     vm.str(b"OnEvent"),
-                    vm.str(wrappers_key.as_bytes()),
-                    vm.str(error_fn_key.as_bytes()),
+                    vm.str(names.wrappers.as_bytes()),
+                    vm.str(names.error_fn.as_bytes()),
                     vm.heap.intern(b"this"),
                     ak,
                 )
@@ -1657,9 +1677,7 @@ impl Lua {
             }
             *slot = Some(UpdateKeys {
                 vm_id,
-                scripts_name: scripts_key.to_owned(),
-                wrappers_name: wrappers_key.to_owned(),
-                error_fn_name: error_fn_key.to_owned(),
+                names,
                 scripts_k: sk,
                 on_update_k: ok,
                 on_event_k: ek_ev,
@@ -1688,15 +1706,41 @@ impl Lua {
                 k.err_fn = Some(matches!(err_v.unpack(), V::Func(_)).then_some(err_v));
             }
         }
-        (
-            k.scripts_t,
-            k.on_update_k,
-            k.on_event_k,
-            k.wrappers_t,
-            k.err_fn.flatten(),
-            k.this_k,
-            k.arg_k,
-        )
+        FrameKeys {
+            scripts_t: k.scripts_t,
+            on_update_k: k.on_update_k,
+            on_event_k: k.on_event_k,
+            wrappers_t: k.wrappers_t,
+            handler: k.err_fn.flatten(),
+            this_k: k.this_k,
+            arg1_k: k.arg_k[0],
+        }
+    }
+
+    /// Frame `id`'s handler under `script_k` in `keys`' scripts table, and its wrapper.
+    fn frame_handler(
+        &self,
+        keys: &FrameKeys,
+        script_k: benilla_lua::Value,
+        id: u32,
+    ) -> std::result::Result<(benilla_lua::Value, benilla_lua::Value), UpdateCall> {
+        let heap = &self.vm().heap;
+        let by_id = |t: benilla_lua::value::TableRef| match i32::try_from(id) {
+            Ok(k) => heap.table(t).get_int(k),
+            Err(_) => heap.table(t).get(benilla_lua::Value::Num(f64::from(id))),
+        };
+        let func = keys
+            .scripts_t
+            .and_then(|t| by_id(t).as_table())
+            .map(|per| heap.table(per).get_str(script_k))
+            .filter(|f| matches!(f.unpack(), V::Func(_)))
+            .ok_or(UpdateCall::NoHandler)?;
+        let wrapper = keys
+            .wrappers_t
+            .map(by_id)
+            .filter(|w| matches!(w.unpack(), V::Table(_)))
+            .ok_or(UpdateCall::NoWrapper)?;
+        Ok((func, wrapper))
     }
 
     /// Zero-allocation fast path for firing a frame's `OnUpdate` handler: resolves
@@ -1704,100 +1748,59 @@ impl Lua {
     /// `registry[error_fn_key]` directly on the VM with no `RefH` roots or heap allocations.
     pub fn call_frame_update(
         &self,
-        scripts_key: &str,
-        wrappers_key: &str,
-        error_fn_key: &str,
+        scripts_key: &'static str,
+        wrappers_key: &'static str,
+        error_fn_key: &'static str,
         id: u32,
         elapsed: f64,
     ) -> Result<UpdateCall> {
-        let (scripts_t, on_update_k, _, wrappers_t, handler, this_k, arg_k) =
-            self.ensure_update_keys(scripts_key, wrappers_key, error_fn_key);
-        let vm = self.vm();
-        let Some(scripts_t) = scripts_t else {
-            return Ok(UpdateCall::NoHandler);
+        let keys = self.frame_keys(FrameKeyNames {
+            scripts: scripts_key,
+            wrappers: wrappers_key,
+            error_fn: error_fn_key,
+        });
+        let (func, wrapper) = match self.frame_handler(&keys, keys.on_update_k, id) {
+            Ok(found) => found,
+            Err(outcome) => return Ok(outcome),
         };
-        let id_i = i32::try_from(id).ok();
-        let per_v = match id_i {
-            Some(k) => vm.heap.table(scripts_t).get_int(k),
-            None => vm.heap.table(scripts_t).get(benilla_lua::Value::Num(f64::from(id))),
-        };
-        let Some(per_t) = per_v.as_table() else {
-            return Ok(UpdateCall::NoHandler);
-        };
-        let func = vm.heap.table(per_t).get_str(on_update_k);
-        if !matches!(func.unpack(), V::Func(_)) {
-            return Ok(UpdateCall::NoHandler);
-        }
-        let wrapper = match wrappers_t {
-            Some(wt) => match id_i {
-                Some(k) => vm.heap.table(wt).get_int(k),
-                None => vm.heap.table(wt).get(benilla_lua::Value::Num(f64::from(id))),
-            },
-            None => benilla_lua::Value::Nil,
-        };
-        if !matches!(wrapper.unpack(), V::Table(_)) {
-            return Ok(UpdateCall::NoWrapper);
-        }
-        let sets = [(this_k, wrapper), (arg_k[0], benilla_lua::Value::Num(elapsed))];
-        vm.call_with_globals(func, &sets, handler)
+        let sets = [
+            (keys.this_k, wrapper),
+            (keys.arg1_k, benilla_lua::Value::Num(elapsed)),
+        ];
+        self.vm()
+            .call_with_globals(func, &sets, keys.handler)
             .map(|()| UpdateCall::Called)
             .map_err(|e| self.error_from(e))
     }
 
-    /// Zero-allocation fast path for firing a frame's `OnEvent` handler with pre-converted Lua
-    /// `args` (`arg1..argN`, up to [`EVENT_ARGS`]): resolves `scripts[id]["OnEvent"]`, `wrappers[id]`,
-    /// and `error_fn` directly on the VM with no `RefH` roots, string interning, or `Vec` allocs.
-    pub fn call_frame_event(
-        &self,
-        scripts_key: &str,
-        wrappers_key: &str,
-        error_fn_key: &str,
-        id: u32,
-        args: &[Value],
-    ) -> Result<UpdateCall> {
-        debug_assert!(args.len() <= EVENT_ARGS);
-        let (scripts_t, _, on_event_k, wrappers_t, handler, this_k, arg_k) =
-            self.ensure_update_keys(scripts_key, wrappers_key, error_fn_key);
-        let mut sets = [
-            (
+    /// The calls of one event's `OnEvent` handlers with `args` as `arg1..argN`, up to
+    /// [`EVENT_ARGS`]: what the listeners share is resolved once ([`EventCall::call`]).
+    pub fn event_call<'a>(
+        &'a self,
+        scripts_key: &'static str,
+        wrappers_key: &'static str,
+        error_fn_key: &'static str,
+        args: &'a [Value],
+    ) -> EventCall<'a> {
+        assert!(args.len() <= EVENT_ARGS);
+        let names = FrameKeyNames {
+            scripts: scripts_key,
+            wrappers: wrappers_key,
+            error_fn: error_fn_key,
+        };
+        let mut call = EventCall {
+            lua: self,
+            names,
+            args,
+            at: self.update_keys_at(),
+            keys: self.frame_keys(names),
+            sets: [(
                 benilla_lua::value::StrRef { id: 0, hash: 0 },
                 benilla_lua::Value::Nil,
-            );
-            1 + EVENT_ARGS
-        ];
-        for (i, v) in args.iter().enumerate() {
-            sets[i + 1] = (arg_k[i], self.unwrap(v));
-        }
-        let vm = self.vm();
-        let Some(scripts_t) = scripts_t else {
-            return Ok(UpdateCall::NoHandler);
+            ); 1 + EVENT_ARGS],
         };
-        let id_i = i32::try_from(id).ok();
-        let per_v = match id_i {
-            Some(k) => vm.heap.table(scripts_t).get_int(k),
-            None => vm.heap.table(scripts_t).get(benilla_lua::Value::Num(f64::from(id))),
-        };
-        let Some(per_t) = per_v.as_table() else {
-            return Ok(UpdateCall::NoHandler);
-        };
-        let func = vm.heap.table(per_t).get_str(on_event_k);
-        if !matches!(func.unpack(), V::Func(_)) {
-            return Ok(UpdateCall::NoHandler);
-        }
-        let wrapper = match wrappers_t {
-            Some(wt) => match id_i {
-                Some(k) => vm.heap.table(wt).get_int(k),
-                None => vm.heap.table(wt).get(benilla_lua::Value::Num(f64::from(id))),
-            },
-            None => benilla_lua::Value::Nil,
-        };
-        if !matches!(wrapper.unpack(), V::Table(_)) {
-            return Ok(UpdateCall::NoWrapper);
-        }
-        sets[0] = (this_k, wrapper);
-        vm.call_with_globals(func, &sets[..1 + args.len()], handler)
-            .map(|()| UpdateCall::Called)
-            .map_err(|e| self.error_from(e))
+        call.fill();
+        call
     }
 
     /// A Lua error value as an `Error`: its text, as mlua reports a runtime error. A callback's
@@ -1810,6 +1813,49 @@ impl Lua {
             message: self.vm().display(e),
             value: Some(ErrorValue::new(self.0.family, self.wrap(e))),
         }
+    }
+}
+
+/// One event's `OnEvent` calls ([`Lua::event_call`]). `args` holds the handles that keep the
+/// values in `sets` live.
+pub struct EventCall<'a> {
+    lua: &'a Lua,
+    names: FrameKeyNames,
+    args: &'a [Value],
+    /// The [`Lua::update_keys_at`] that `keys` and `sets` were resolved at.
+    at: (u64, u64),
+    keys: FrameKeys,
+    /// `this`, then `arg1..argN`.
+    sets: [(benilla_lua::value::StrRef, benilla_lua::Value); 1 + EVENT_ARGS],
+}
+
+impl EventCall<'_> {
+    fn fill(&mut self) {
+        self.at = self.lua.update_keys_at();
+        let slot = self.lua.0.update_keys.borrow();
+        let arg_k = &slot.as_ref().expect("resolved above").arg_k;
+        self.sets[0].0 = self.keys.this_k;
+        for ((set, &k), v) in self.sets[1..].iter_mut().zip(arg_k).zip(self.args) {
+            *set = (k, self.lua.unwrap(v));
+        }
+    }
+
+    /// Call frame `id`'s `OnEvent` with `this` and the event's `argN` set for the call.
+    pub fn call(&mut self, id: u32) -> Result<UpdateCall> {
+        if self.at != self.lua.update_keys_at() {
+            self.keys = self.lua.frame_keys(self.names);
+            self.fill();
+        }
+        let (func, wrapper) = match self.lua.frame_handler(&self.keys, self.keys.on_event_k, id) {
+            Ok(found) => found,
+            Err(outcome) => return Ok(outcome),
+        };
+        self.sets[0].1 = wrapper;
+        self.lua
+            .vm()
+            .call_with_globals(func, &self.sets[..=self.args.len()], self.keys.handler)
+            .map(|()| UpdateCall::Called)
+            .map_err(|e| self.lua.error_from(e))
     }
 }
 
