@@ -28,7 +28,6 @@ struct PaintStructuralKey {
     simple_html_empty: bool,
     european_numbers: bool,
     screen_bits: [u32; 4],
-    nameplates_paint_gen: u64,
 }
 
 impl PaintStructuralKey {
@@ -46,7 +45,6 @@ impl PaintStructuralKey {
                 model.screen.top.to_bits(),
                 model.screen.right.to_bits(),
             ],
-            nameplates_paint_gen: model.nameplates.paint_gen,
         }
     }
 }
@@ -947,6 +945,15 @@ impl UiScript {
         model
             .arena
             .take_paint_relinked(&mut cache.relinked_scratch, &mut cache.gone_regions_scratch);
+        // A plate whose batch wait began or ended leaves or joins the list, with all under it.
+        let mut next = cache.relinked_scratch.len();
+        model.nameplates.take_repaint(&mut cache.relinked_scratch);
+        while let Some(&fh) = cache.relinked_scratch.get(next) {
+            if let Some(f) = model.arena.frame(fh) {
+                cache.relinked_scratch.extend_from_slice(&f.children);
+            }
+            next += 1;
+        }
         if cache.last_mouseover != model.mouseover {
             // Only `Button` highlight regions read `model.mouseover`; dirty just the old and new
             // buttons' highlight regions instead of every region on the button.

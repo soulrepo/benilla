@@ -232,17 +232,20 @@ pub(crate) struct NamePlates {
     /// Bit `0x4` of `[0xc4da34]` (`0x605550`): the next sync refreshes the level and skull of each
     /// plate it keeps (`0x60875f` → `0x7cbb40`), then the latch clears (`0x48362e`).
     levels_due: bool,
-    /// Bumped whenever `pending_paint` membership changes, invalidating [`super::extract::PaintCache`].
-    pub(super) paint_gen: u64,
+    /// The plates that joined or left `pending_paint` since [`Self::take_repaint`], to list again
+    /// with everything under them.
+    repaint: Vec<FrameHandle>,
 }
 
 impl NamePlates {
     /// The next UI update precedes the next batch build (`0x764340`, `0x764347`).
     pub(super) fn begin_update(&mut self) {
-        if !self.pending_paint.is_empty() {
-            self.pending_paint.clear();
-            self.paint_gen = self.paint_gen.wrapping_add(1);
-        }
+        self.repaint.extend(self.pending_paint.drain());
+    }
+
+    /// Move the plates whose batch wait began or ended since the last call into `out`.
+    pub(super) fn take_repaint(&mut self, out: &mut Vec<FrameHandle>) {
+        out.append(&mut self.repaint);
     }
 
     /// Whether `frame` is a plate, whose leave publishes the empty mouseover (`0x7cb8b0`).
@@ -963,7 +966,7 @@ fn sync(
                 if !model.nameplates.retired_in_batch.contains(&frame)
                     && model.nameplates.pending_paint.insert(frame)
                 {
-                    model.nameplates.paint_gen = model.nameplates.paint_gen.wrapping_add(1);
+                    model.nameplates.repaint.push(frame);
                 }
                 Plate::bind(
                     model,
@@ -1383,7 +1386,7 @@ impl Plate {
         }
         let frame = model.nameplates.plates[i].frame;
         if model.nameplates.pending_paint.remove(&frame) {
-            model.nameplates.paint_gen = model.nameplates.paint_gen.wrapping_add(1);
+            model.nameplates.repaint.push(frame);
         } else {
             model.nameplates.retired_in_batch.insert(frame);
         }

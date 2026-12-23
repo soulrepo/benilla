@@ -1183,6 +1183,82 @@ fn a_slot_retired_and_retaken_in_one_sync_draws_at_once() {
     assert!(s.take_errors().is_empty());
 }
 
+/// Plates that come, wait for their batch, join it and go leave the paint list as a full extract
+/// lists it, and only they are listed again.
+#[test]
+fn plates_join_and_leave_the_paint_list_alone() {
+    let mut s = vm();
+    s.run(
+        r#"
+        local ui = CreateFrame("Frame")
+        ui:SetPoint("CENTER", 0, 0) ui:SetWidth(10) ui:SetHeight(10)
+        for i = 1, 40 do
+            local t = ui:CreateTexture() t:SetAllPoints() t:SetTexture("Art" .. i)
+        end
+        CreateFrame("Frame"):SetScript("OnUpdate", function()
+            for _, plate in ipairs({ WorldFrame:GetChildren() }) do
+                if not plate.skin then
+                    plate.skin = CreateFrame("Frame", nil, plate)
+                    plate.skin:SetAllPoints()
+                    plate.skin.art = plate.skin:CreateTexture()
+                    plate.skin.art:SetAllPoints() plate.skin.art:SetTexture("Skin")
+                    plate.skin.deep = CreateFrame("Frame", nil, plate.skin)
+                    plate.skin.deep:SetAllPoints()
+                    plate.skin.deep:CreateTexture():SetTexture("Deep")
+                end
+            end
+        end)
+        "#,
+    )
+    .unwrap();
+    s.tick(0.0);
+    s.resolve();
+    s.with_paint_cache(|_, _| {});
+    let names = ["Wolf", "Bear", "Cat", "Hawk", "Boar"];
+    let mut x = 0x9e37_79b9_7f4a_7c15u64;
+    let mut whole = 0;
+    let mut moved = 0;
+    for step in 0..400 {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        let up: Vec<PlateState> = names
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| x >> (20 + i) & 1 == 1)
+            .map(|(_, name)| plate(name, 30.0, 40.0))
+            .collect();
+        if x >> 30 & 3 != 0 {
+            s.tick(0.01);
+        }
+        drive(&mut s, &up);
+        if x >> 32 & 7 == 0 {
+            // The parent moves while its plate may wait.
+            s.run(
+                "local a, b = WorldFrame:GetChildren() \
+                 if b and a.skin and b.skin then a.skin.deep:SetParent(b.skin) end",
+            )
+            .unwrap();
+            s.resolve();
+        }
+        let mut full = Vec::new();
+        s.extract_paint_into(&mut full);
+        s.with_paint_cache(|now, change| {
+            use crate::script::{PaintChange, QuadContent};
+            whole += usize::from(matches!(change, PaintChange::Whole));
+            moved += usize::from(matches!(change, PaintChange::Moved(_)));
+            let drawn: Vec<_> = now
+                .iter()
+                .filter(|q| !matches!(q.content, QuadContent::Frame))
+                .collect();
+            assert!(drawn.iter().copied().eq(&full), "step {step}");
+        });
+    }
+    assert!(s.take_errors().is_empty());
+    assert!(moved > 200, "{moved} steps moved entries");
+    assert_eq!(whole, 0, "a plate listed the whole interface again");
+}
+
 /// The name's and level's `GetFont` for the plate at child `n`, as `nil` or the path.
 fn plate_fonts(s: &mut UiScript, n: usize) -> (Option<String>, Option<String>) {
     let read = |s: &mut UiScript, region: &str| {
