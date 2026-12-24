@@ -142,6 +142,38 @@ struct Context<'scope, 'env, 'sys> {
     error_handler: ErrorHandler,
 }
 
+/// BENILLA: every pair `(i, j)`, `j < i`, whose accesses conflict. A schedule of a thousand
+/// systems has half a million pairs, so a large one is shared out over a few threads.
+fn conflicting_pairs(accesses: &[&crate::query::FilteredAccessSet]) -> Vec<(usize, usize)> {
+    let rows = |first: usize, step: usize| {
+        let mut found = Vec::new();
+        for i in (first..accesses.len()).step_by(step) {
+            for j in 0..i {
+                if !accesses[j].is_compatible(accesses[i]) {
+                    found.push((i, j));
+                }
+            }
+        }
+        found
+    };
+    let threads = if accesses.len() < 128 {
+        1
+    } else {
+        std::thread::available_parallelism().map_or(1, |n| n.get() / 2).clamp(1, 6)
+    };
+    std::thread::scope(|scope| {
+        let rows = &rows;
+        let others: Vec<_> = (1..threads)
+            .map(|first| scope.spawn(move || rows(first, threads)))
+            .collect();
+        let mut found = rows(0, threads);
+        for other in others {
+            found.extend(other.join().expect("a pair test does not panic"));
+        }
+        found
+    })
+}
+
 impl Default for MultiThreadedExecutor {
     fn default() -> Self {
         Self::new()
@@ -186,20 +218,17 @@ impl SystemExecutor for MultiThreadedExecutor {
         {
             #[cfg(feature = "trace")]
             let _span = info_span!("calculate conflicting systems").entered();
+            // BENILLA: the pairs are tested on several threads.
+            let accesses: Vec<_> = schedule.systems.iter().map(|s| &s.access).collect();
+            for (index1, index2) in conflicting_pairs(&accesses) {
+                state.system_task_metadata[index1]
+                    .conflicting_systems
+                    .insert(index2);
+                state.system_task_metadata[index2]
+                    .conflicting_systems
+                    .insert(index1);
+            }
             for index1 in 0..sys_count {
-                let system1 = &schedule.systems[index1];
-                for index2 in 0..index1 {
-                    let system2 = &schedule.systems[index2];
-                    if !system2.access.is_compatible(&system1.access) {
-                        state.system_task_metadata[index1]
-                            .conflicting_systems
-                            .insert(index2);
-                        state.system_task_metadata[index2]
-                            .conflicting_systems
-                            .insert(index1);
-                    }
-                }
-
                 for index2 in 0..sys_count {
                     let system2 = &schedule.systems[index2];
                     if schedule.system_conditions[index1]

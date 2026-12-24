@@ -13,7 +13,7 @@ An archetype is one set of components, and Bevy never frees one. A unit gains an
 components on its own (a path, a cast, a fade, its parts as they load), so a fight makes new sets
 all the time: a 40-man raid makes about 20 a second and holds over 3000 after a minute. Every
 query keeps a list of the archetypes it matches, and two things about that list cost more as the
-world's archetypes grow:
+world's archetypes grow; a third is paid once, at launch:
 
 - **Taking in one new archetype walks all the old ones.** `QueryState::update_archetypes` goes
   through every archetype that holds the query's rarest required component and skips those it has
@@ -23,6 +23,9 @@ world's archetypes grow:
   and the first `get_param` brings it up to date again. A net handler that lends the script call
   host holds hundreds of queries and uses few, and is built when the first packet of its kind
   comes: 5 to 46 ms, in the frame that handles the packet.
+
+- **The first run of a schedule tests every pair of its systems, twice.** Update has about a
+  thousand systems: 0.55 s before the login screen shows.
 
 ## The patch
 
@@ -34,6 +37,12 @@ world's archetypes grow:
   (`get_param`, and the validation of `Single` and `Populated`) goes through
   `query_unchecked_with_ticks`, which updates it first. A state made with `World::query` or
   `QueryState::new` is matched when made, as upstream.
+
+- **`src/schedule/schedule.rs`, `build_schedule`:** the list of ambiguous system pairs is made only
+  when `ambiguity_detection` asks for it. Upstream always makes it, and with the default `Ignore`
+  nothing reads it: 0.35 s of the first frame here.
+- **`src/schedule/executor/multi_threaded.rs`, `init`:** which systems may not run together is
+  worked out on several threads (`conflicting_pairs`), the same pairs tested the same way.
 
 ## How to check
 

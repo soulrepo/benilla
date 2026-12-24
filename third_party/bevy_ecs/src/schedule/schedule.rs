@@ -1195,15 +1195,20 @@ impl ScheduleGraph {
         // This means that if a system set is allowed to have ambiguous ordering
         // with another set, all systems in the first set are allowed to have
         // ambiguous ordering with all systems in the second set.
-        let flat_ambiguous_with = self.set_systems.flatten_undirected(&self.ambiguous_with);
+        // BENILLA: only when they are to be reported; nothing else reads the list.
+        self.conflicting_systems = if self.settings.ambiguity_detection == LogLevel::Ignore {
+            ConflictingSystems::default()
+        } else {
+            let flat_ambiguous_with = self.set_systems.flatten_undirected(&self.ambiguous_with);
 
-        // Find all system ordering ambiguities, ignoring those that are accepted.
-        self.conflicting_systems = self.systems.get_conflicting_systems(
-            &flat_dependency_analysis,
-            &flat_ambiguous_with,
-            &self.ambiguous_with_all,
-            ignored_ambiguities,
-        );
+            // Find all system ordering ambiguities, ignoring those that are accepted.
+            self.systems.get_conflicting_systems(
+                &flat_dependency_analysis,
+                &flat_ambiguous_with,
+                &self.ambiguous_with_all,
+                ignored_ambiguities,
+            )
+        };
         // If there are any ambiguities, log warnings or return errors as configured.
         if self.settings.ambiguity_detection != LogLevel::Ignore
             && let Err(e) = self.conflicting_systems.check_if_not_empty()

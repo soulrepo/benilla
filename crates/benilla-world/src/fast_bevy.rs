@@ -1952,7 +1952,7 @@ mod vendored_ecs_tests {
         assert_eq!(all.map(|v| v.len()), [8, 4, 4, 12]);
     }
 
-    /// The lock resolves bevy_ecs to `third_party/bevy_ecs`, at its version, with both hunks.
+    /// The lock resolves bevy_ecs to `third_party/bevy_ecs`, at its version, with every hunk.
     #[test]
     fn bevy_ecs_resolves_to_the_vendored_patch() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -1983,6 +1983,14 @@ mod vendored_ecs_tests {
             (
                 "system/system_param.rs",
                 "QueryState::new_uninitialized(world)",
+            ),
+            (
+                "schedule/schedule.rs",
+                "ambiguity_detection == LogLevel::Ignore",
+            ),
+            (
+                "schedule/executor/multi_threaded.rs",
+                "conflicting_pairs(&accesses)",
             ),
         ] {
             assert!(
