@@ -18,6 +18,15 @@ impl LiveQuery for QuestSlots {
     type Answer = [QuestSlotView; QUEST_LOG_SLOTS];
 }
 
+/// One of [`QuestSlots`]' twenty, which a getter of one row reads (`0x4dfa41`, `0x4e01df`); declined
+/// while no player is held.
+#[derive(Clone, Copy, Debug)]
+pub struct QuestSlot(pub u8);
+
+impl LiveQuery for QuestSlot {
+    type Answer = QuestSlotView;
+}
+
 /// How many of an item the player holds, as a quest objective counts them: bags, bank and keyring
 /// (`0x622130` with mask 8).
 #[derive(Clone, Copy, Debug)]
@@ -136,7 +145,8 @@ pub(super) fn slots(lua: &Lua, model: &Model) -> [QuestSlotView; QUEST_LOG_SLOTS
 
 /// Slot `slot` now (`None` past the twenty).
 pub(super) fn slot(lua: &Lua, model: &Model, slot: u8) -> Option<QuestSlotView> {
-    slots(lua, model).get(usize::from(slot)).copied()
+    let copy = model.quest_store.slots.get(usize::from(slot))?;
+    Some(ask(lua, &QuestSlot(slot)).unwrap_or(*copy))
 }
 
 /// The held count of `item_id` now. The copy is test-only: every production entry that runs Lua
@@ -206,6 +216,7 @@ mod tests {
                 return true;
             }
             ask.answer(|_: &QuestSlots| self.slots)
+                || ask.answer(|q: &QuestSlot| Some(self.slots.as_ref()?[usize::from(q.0)]))
                 || ask.answer(|q: &QuestHeld| Some(self.held.get(&q.0).copied().unwrap_or(0)))
                 || ask.answer(|q: &QuestStanding| {
                     Some(self.standings.get(&q.0).copied().unwrap_or(0))

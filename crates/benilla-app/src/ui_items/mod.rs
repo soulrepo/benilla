@@ -268,18 +268,27 @@ fn walk_inventory<T>(
 ) -> Option<T> {
     // The walker passes an item to its callback only when it is whole (`0x6224f4`-`0x622513`):
     // an unwrapped item with durability 0 of a nonzero maximum is broken and skipped, and so is
-    // one with flags bit `0x10`. Skipped, a container is not entered either (`0x622576`). The
-    // reference also skips a released object (`0x6224e1`, `0x614ea0`); a released item is no
-    // object here, so the lookups below already find none. An item whose object is not held is
-    // still visited, for the callers that judge it themselves.
-    let whole = |guid: u64| objects.object(guid).is_none_or(item_is_whole);
-    let mut visit = |bag: u8, slot: u8, guid: u64| {
-        if whole(guid) {
+    // one with flags bit `0x10`. The reference also skips a released object (`0x6224e1`,
+    // `0x614ea0`); a released item is no object here, so the lookups already find none. An item
+    // whose object is not held is still visited, for the callers that judge it themselves.
+    walk_held(store, objects, scope, |bag, slot, guid| {
+        if objects.object(guid).is_none_or(item_is_whole) {
             raw(bag, slot, guid)
         } else {
             None
         }
-    };
+    })
+}
+
+/// [`walk_inventory`] with each item's own gate ([`item_is_whole`]) left to `visit`; a container
+/// that fails it is still not entered (`0x622576`).
+fn walk_held<T>(
+    store: &ObjectFields,
+    objects: &(impl ItemObjects + ?Sized),
+    scope: InventoryScope,
+    mut visit: impl FnMut(u8, u8, u64) -> Option<T>,
+) -> Option<T> {
+    let whole = |guid: u64| objects.object(guid).is_none_or(item_is_whole);
     // A container's contents, addressed by its player-array slot as the wire bag byte.
     let contents =
         |bag_slot: u8, bag_guid: u64, visit: &mut dyn FnMut(u8, u8, u64) -> Option<T>| {
@@ -393,9 +402,9 @@ fn sum_of(
     weight: impl Fn(&ObjectFields) -> u32,
 ) -> u32 {
     let mut total = 0u32;
-    walk_inventory::<()>(store, objects, scope, |_, _, guid| {
+    walk_held::<()>(store, objects, scope, |_, _, guid| {
         if let Some(fields) = objects.object(guid) {
-            if fields.object_entry() == Some(entry) {
+            if fields.object_entry() == Some(entry) && item_is_whole(fields) {
                 total = total.wrapping_add(weight(fields));
             }
         }

@@ -751,16 +751,19 @@ fn record_view(t: &QuestTemplate, tables: &RecordTables) -> QuestRecordView {
 
 /// The descriptor's twenty slots, as the engine reads them.
 pub(crate) fn slot_views(store: &ObjectFields) -> [QuestSlotView; QUEST_LOG_SLOTS] {
-    std::array::from_fn(|slot| {
-        store
-            .player_quest_log(slot as u8)
-            .map_or_else(QuestSlotView::default, |s| QuestSlotView {
-                quest_id: s.quest_id,
-                counters: s.counters,
-                state: s.state,
-                timer: s.timer,
-            })
-    })
+    std::array::from_fn(|slot| slot_view(store, slot as u8))
+}
+
+/// Slot `slot` of [`slot_views`], empty where the store holds none.
+pub(crate) fn slot_view(store: &ObjectFields, slot: u8) -> QuestSlotView {
+    store
+        .player_quest_log(slot)
+        .map_or_else(QuestSlotView::default, |s| QuestSlotView {
+            quest_id: s.quest_id,
+            counters: s.counters,
+            state: s.state,
+            timer: s.timer,
+        })
 }
 
 /// What a landing's record is built through: the static tables.

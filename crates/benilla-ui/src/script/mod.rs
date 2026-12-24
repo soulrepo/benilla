@@ -448,7 +448,7 @@ pub use quest::{
 };
 pub use quest_live::{
     QuestClock, QuestClockRead, QuestCoinage, QuestCreatureName, QuestHeld, QuestObjectName,
-    QuestPlayer, QuestSlots, QuestStanding, QuestText,
+    QuestPlayer, QuestSlot, QuestSlots, QuestStanding, QuestText,
 };
 pub use quest_log::{
     QuestBlip, QuestLogCarry, QuestObjectiveView, QuestRecordView, QuestSlotView, QUEST_LOG_SLOTS,

@@ -13,7 +13,7 @@ use bevy::prelude::*;
 use benilla_ui::script::live::LiveAsk;
 use benilla_ui::script::{
     QuestClock, QuestClockRead, QuestCoinage, QuestCreatureName, QuestHeld, QuestObjectName,
-    QuestPlayer, QuestSlots, QuestStanding, QuestText, SelfRead,
+    QuestPlayer, QuestSlot, QuestSlots, QuestStanding, QuestText, SelfRead,
 };
 
 use crate::net::{Reputations, ServerWallClock};
@@ -93,6 +93,7 @@ impl QuestLogLive<'_, '_> {
 impl crate::script_calls::live::LiveFamily for QuestLogLive<'_, '_> {
     fn answer(&mut self, ask: &mut LiveAsk<'_>) -> bool {
         ask.answer(|_: &QuestSlots| self.player().map(|s| super::slot_views(&s.0)))
+            || ask.answer(|q: &QuestSlot| self.player().map(|s| super::slot_view(&s.0, q.0)))
             || ask.answer(|q: &QuestHeld| {
                 let store = self.player()?;
                 let items = self.stores.item_objects(&self.objects);
