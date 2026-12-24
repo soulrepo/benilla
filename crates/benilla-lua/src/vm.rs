@@ -658,6 +658,16 @@ impl Vm {
     /// Compile a chunk into a function over the globals.
     pub fn load(&mut self, src: &[u8], chunkname: &[u8]) -> Result<Value, crate::SyntaxError> {
         let proto = crate::compile::compile(src, chunkname, &mut self.heap)?;
+        self.load_proto(proto)
+    }
+
+    /// [`Vm::load`] of a chunk compiled ahead.
+    pub fn load_detached(&mut self, chunk: crate::Detached) -> Result<Value, crate::SyntaxError> {
+        let proto = chunk.attach(&mut self.heap);
+        self.load_proto(proto)
+    }
+
+    fn load_proto(&mut self, proto: Rc<crate::proto::Proto>) -> Result<Value, crate::SyntaxError> {
         self.heap.charge_proto(&proto);
         // A constant the compiler could not make: 5.1's `LUA_ERRMEM`.
         if self.heap.oom {

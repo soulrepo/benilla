@@ -16,6 +16,7 @@
 mod action;
 mod action_bar_toggles;
 mod addon_message;
+pub mod ahead;
 mod auction;
 mod auction_live;
 mod aura;
@@ -1250,6 +1251,14 @@ impl UiScript {
         host::unheld(&self.lua, || {
             execute_buffer(&self.lua, crate::source::chunk(chunk), name, |_| {})
         })
+    }
+
+    /// The chunks compiled ahead for the load at hand; `None` once it is done.
+    pub fn set_ahead(&self, ahead: Option<ahead::Ahead>) {
+        match ahead {
+            Some(ahead) => drop(self.lua.set_app_data(ahead)),
+            None => drop(self.lua.remove_app_data::<ahead::Ahead>()),
+        }
     }
 
     /// Load and evaluate a Lua chunk, returning its result: for tests and one-shot queries.

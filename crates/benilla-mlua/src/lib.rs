@@ -3023,6 +3023,19 @@ impl AsChunk for Cow<'_, [u8]> {
     }
 }
 
+/// `lua_load` takes a chunk's name as a C string: it ends at its first NUL.
+fn chunk_name(name: &[u8]) -> &[u8] {
+    name.split(|&b| b == 0).next().unwrap_or_default()
+}
+
+pub use benilla_lua::Detached;
+
+/// Compile a chunk on any thread, for [`Chunk::into_function_from`]. `None` when it does not
+/// compile.
+pub fn compile_ahead(source: &[u8], name: &[u8]) -> Option<Detached> {
+    Detached::compile(source, chunk_name(name))
+}
+
 pub struct Chunk<'a> {
     lua: &'a Lua,
     source: Vec<u8>,
@@ -3054,10 +3067,15 @@ impl<'a> Chunk<'a> {
     }
 
     fn compile(&self, src: &[u8]) -> Result<Function> {
-        // `lua_load` takes the name as a C string: it ends at its first NUL.
-        let name = self.name.split(|&b| b == 0).next().unwrap_or_default();
+        self.function(self.lua.vm().load(src, chunk_name(&self.name)))
+    }
+
+    fn function(
+        &self,
+        loaded: std::result::Result<benilla_lua::Value, benilla_lua::SyntaxError>,
+    ) -> Result<Function> {
         let lua = self.lua;
-        let f = lua.vm().load(src, name).map_err(|e| Error::SyntaxError {
+        let f = loaded.map_err(|e| Error::SyntaxError {
             message: e.to_string(),
             incomplete_input: e.0.ends_with(b"near `<eof>'"),
             raw: e.0,
@@ -3071,6 +3089,11 @@ impl<'a> Chunk<'a> {
 
     pub fn into_function(self) -> Result<Function> {
         self.compile(&self.source)
+    }
+
+    /// [`Chunk::into_function`], given what [`compile_ahead`] made of this source and name.
+    pub fn into_function_from(self, compiled: Detached) -> Result<Function> {
+        self.function(self.lua.vm().load_detached(compiled))
     }
 
     pub fn exec(self) -> Result<()> {

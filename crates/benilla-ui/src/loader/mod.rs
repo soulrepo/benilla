@@ -223,7 +223,7 @@ pub(super) fn model_kind_tag(tag: &str) -> bool {
 impl Loader<'_> {
     /// A provider path as a status line names it: under [`Loader::status_root`], `\`-separated.
     fn status_path(&self, path: &str) -> String {
-        status::install_path(&format!("{}{path}", self.status_root))
+        install_path_under(self.status_root, path)
     }
 
     /// Mark the loader's `CreateFrame` call, the builder's creation half (`Model::xml_creating`).
@@ -236,6 +236,57 @@ impl Loader<'_> {
         self.model().framexml_debug.get() > 0
     }
 }
+
+/// [`Loader::status_path`] under `status_root`.
+fn install_path_under(status_root: &str, path: &str) -> String {
+    status::install_path(&format!("{status_root}{path}"))
+}
+
+/// The chunk name a file a document names runs under ([`Loader::run`]).
+fn file_chunk_name(status_root: &str, path: &str) -> String {
+    format!("@{}", install_path_under(status_root, path))
+}
+
+/// The script files loading `doc` at `path` ([`load_in`]) runs, in order, each as its chunk's name
+/// and its bytes off `files`, for [`crate::script::ahead`]. An `<Include>` cycle ends after
+/// [`INCLUDES_DEEP`] documents.
+pub fn document_scripts(
+    doc: &ParsedDocument,
+    path: &str,
+    files: &dyn Fn(&str) -> Option<Vec<u8>>,
+    each: &mut dyn FnMut(&str, &[u8]),
+) {
+    fn walk(
+        doc: &ParsedDocument,
+        path: &str,
+        files: &dyn Fn(&str) -> Option<Vec<u8>>,
+        each: &mut dyn FnMut(&str, &[u8]),
+        deep: usize,
+    ) {
+        for item in &doc.items {
+            let (named, script) = match item {
+                TopLevel::Script(ScriptRef::File(p)) => (p, true),
+                TopLevel::Include(p) => (p, false),
+                _ => continue,
+            };
+            let joined = join_ref(dir_of(path), named);
+            let Some(bytes) = files(&joined) else {
+                continue;
+            };
+            if script || status::runs_as_lua(&joined) {
+                each(&file_chunk_name("", &joined), crate::source::chunk(&bytes));
+            } else if deep > 0 {
+                if let Ok(sub) = framexml::parse(&crate::source::decode(&bytes)) {
+                    walk(&sub, &joined, files, each, deep - 1);
+                }
+            }
+        }
+    }
+    walk(doc, path, files, each, INCLUDES_DEEP);
+}
+
+/// The nesting of `<Include>`s [`document_scripts`] follows.
+const INCLUDES_DEEP: usize = 16;
 
 /// The directory part of a provider path, `""` for a bare name.
 fn dir_of(path: &str) -> &str {
@@ -334,7 +385,7 @@ impl Loader<'_> {
         // The reference's file chunk name, `"@%s"` (`0x8716e0`, `0x704bc0`; a file name to
         // `luaO_chunkid 0x6f5c40`), with `\` separators as in `crate::script::addon_chunk_name`,
         // over the install path: an addon's files sit under `Interface\AddOns\`.
-        let name = format!("@{}", self.status_path(path));
+        let name = file_chunk_name(self.status_root, path);
         crate::script::execute_buffer_reported(self.lua, chunk, name, |_| {}).map_err(
             |(e, line)| {
                 let line = String::from_utf8_lossy(&line).into_owned();

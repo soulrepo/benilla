@@ -350,11 +350,17 @@ pub(crate) fn execute_buffer_reported(
     name: impl AsRef<[u8]>,
     prepare: impl FnOnce(&mlua::Function),
 ) -> Result<(), (mlua::Error, Vec<u8>)> {
-    let compiled = lua
+    let ahead = lua
+        .app_data_ref::<super::ahead::Ahead>()
+        .and_then(|a| a.take(name.as_ref(), src));
+    let chunk = lua
         .load(src)
         .set_name(name)
-        .set_mode(mlua::ChunkMode::Text)
-        .into_function();
+        .set_mode(mlua::ChunkMode::Text);
+    let compiled = match ahead {
+        Some(made) => chunk.into_function_from(made),
+        None => chunk.into_function(),
+    };
     match compiled {
         Ok(f) => {
             prepare(&f);

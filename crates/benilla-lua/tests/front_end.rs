@@ -314,3 +314,48 @@ fn every_chunk_compiles_as_the_c_build_compiled_it() {
         &differ[..differ.len().min(20)]
     );
 }
+
+/// Compiled ahead and attached, every chunk is the one compiled in place: each prototype down to
+/// its string ids, the bytes counted and the strings interned, over two VMs that take them all.
+#[test]
+fn every_chunk_attached_is_the_chunk_compiled_in_place() {
+    use benilla_lua::{heap::FuncObj, value::V, Detached, Value, Vm};
+    fn text(vm: &Vm, f: Value) -> u64 {
+        let V::Func(r) = f.unpack() else {
+            panic!("not a function")
+        };
+        let FuncObj::Lua(l) = vm.heap.func(r) else {
+            panic!("a native")
+        };
+        fnv64(format!("{:?}", l.proto()).as_bytes())
+    }
+    let mut chunks = Vec::new();
+    let corpus = corpus_chunks(&mut chunks);
+    if !chain_chunks(&mut chunks) && !corpus {
+        benilla_formats::skipped("no addon corpus and no WoW install", &[]);
+        return;
+    }
+    let (mut a, mut b) = (benilla_lua::new_state(), benilla_lua::new_state());
+    let (mut same, mut rejected) = (0, 0);
+    for c in &chunks {
+        let name = format!("@{}", c.name);
+        let here = a.load(&c.bytes, name.as_bytes());
+        match Detached::compile(&c.bytes, name.as_bytes()) {
+            Some(d) => {
+                let there = b.load_detached(d).unwrap();
+                assert_eq!(text(&a, here.unwrap()), text(&b, there), "{name}");
+                same += 1;
+            }
+            None => {
+                assert_eq!(
+                    here.unwrap_err().0,
+                    b.load(&c.bytes, name.as_bytes()).unwrap_err().0
+                );
+                rejected += 1;
+            }
+        }
+        assert_eq!(a.heap.bytes(), b.heap.bytes(), "{name}");
+        assert_eq!(a.heap.counts(), b.heap.counts(), "{name}");
+    }
+    println!("{same} chunks the same, {rejected} rejected");
+}

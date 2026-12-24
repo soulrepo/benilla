@@ -846,6 +846,12 @@ impl Heap {
         self.strs.get(s.id).bytes()
     }
 
+    /// Every string of a heap that has collected nothing, by id: the order they were interned in.
+    pub(crate) fn strings_ever(&self) -> impl Iterator<Item = &[u8]> {
+        debug_assert_eq!(self.collections, 0);
+        (0..self.strs.used).map(|id| self.strs.get(id).bytes())
+    }
+
     // ── tables ───────────────────────────────────────────────────────────────────────────────
 
     /// The id of chunk name `name`, made on first sight, in a freed slot if there is one.

@@ -5,6 +5,7 @@
 pub mod api;
 mod cfmt;
 mod compile;
+mod detached;
 pub mod heap;
 mod ld12;
 mod lex;
@@ -23,6 +24,7 @@ pub mod value;
 pub mod vm;
 
 pub use compile::compile;
+pub use detached::Detached;
 pub use lex::SyntaxError;
 pub use lib_base::{object_text, tostring_value};
 pub use lib_math::{bit_library, math_pow};

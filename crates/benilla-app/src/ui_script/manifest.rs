@@ -302,6 +302,7 @@ pub(super) fn load_ingame_ui_with(
     // Bounded, addons included: a chunk that never returns fails as a load error instead of
     // freezing the loading screen. The caller disarms the budget once the edge is done.
     script.set_instruction_budget(super::addons::LOAD_INSTRUCTION_BUDGET);
+    script.set_ahead(Some(super::addons::compile_ahead(identity, roster, layer)));
     let mut failures = load_core(script);
     if layer {
         failures.extend(load_layer(script));
@@ -314,6 +315,7 @@ pub(super) fn load_ingame_ui_with(
         roster,
         version_check,
     ));
+    script.set_ahead(None);
     failures
 }
 

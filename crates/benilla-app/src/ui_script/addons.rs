@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 
 use bevy::prelude::*;
 
+use benilla_ui::script::ahead::{Ahead, Plan};
 use benilla_ui::script::UiScript;
 use benilla_ui::status::{self, Status};
 use benilla_ui::toc::Toc;
@@ -110,6 +111,27 @@ impl Addon {
         match &self.source {
             Source::Builtin => benilla_ui::script::addon_chunk_name(&self.name, file),
             Source::Dir(_) | Source::Chain => format!("@{}", path.replace('/', "\\")),
+        }
+    }
+
+    /// List the script files [`Addon::load`] will run to `plan`.
+    fn plan(&self, plan: &Plan) {
+        let mut add = |name: &str, chunk: &[u8]| plan.file(name, chunk);
+        for file in &self.toc.files {
+            if plan.is_over() {
+                return;
+            }
+            let path = benilla_ui::loader::join_ref(&self.prefix(), file);
+            let Some(bytes) = self.read(&path) else {
+                continue;
+            };
+            if is_lua(file) {
+                let chunk = benilla_ui::source::chunk(&bytes);
+                add(&self.chunk_name(file, &path), chunk);
+            } else if let Ok(doc) = benilla_ui::framexml::parse(&benilla_ui::source::decode(&bytes))
+            {
+                benilla_ui::loader::document_scripts(&doc, &path, &|req| self.read(req), &mut add);
+            }
         }
     }
 
@@ -684,8 +706,7 @@ pub(super) fn save_enable_state(script: &UiScript, identity: Option<&(String, St
 /// Deviation: that file is renamed to `<Name>.lua.bak`, where the reference deletes it, because
 /// that way an addon update that drops its toc line costs the player nothing they cannot get back.
 pub(super) fn save_addon_variables(script: &mut UiScript, identity: Option<&(String, String)>) {
-    let account = crate::local_state::addon_saved_account_dir();
-    let character = identity.and_then(|(r, c)| crate::local_state::addon_saved_character_dir(r, c));
+    let [account, character] = saved_dirs(identity);
     let mut written = 0;
     for (name, account_names, character_names) in script.addon_saved_variable_sets() {
         for (dir, names) in [(&account, &account_names), (&character, &character_names)] {
@@ -746,6 +767,58 @@ const SAVED_HEADER: &str = "\
 -- Written at logout/exit from the live globals; executed as a Lua chunk at addon load.
 ";
 
+/// Start compiling what [`super::manifest::load_ingame_ui`] is about to run: the core's files, the
+/// layer's when it loads, then those of each addon the walk will load.
+pub(super) fn compile_ahead(
+    identity: Option<&(String, String)>,
+    roster: &[String],
+    layer: bool,
+) -> Ahead {
+    let (identity, roster) = (identity.cloned(), roster.to_vec());
+    Ahead::start(move |plan| {
+        if let Some(core) = super::reference_ui::core() {
+            core.plan(plan);
+        }
+        if layer {
+            Addon::layer().plan(plan);
+        }
+        let store = enable_store(identity.as_ref(), &roster);
+        let character = identity.as_ref().map(|(_, c)| c.as_str());
+        let saved = saved_dirs(identity.as_ref());
+        for addon in discover() {
+            let enabled = store.enabled_for(&addon.name, addon.toc.default_state(), character);
+            if enabled && !addon.toc.load_on_demand() {
+                addon.plan(plan);
+                let file = format!("{}.lua", addon.name);
+                let chunk = benilla_ui::script::addon_chunk_name(&addon.name, &file);
+                for dir in saved.iter().flatten() {
+                    if let Ok(bytes) = std::fs::read(dir.join(&file)) {
+                        plan.file(&chunk, benilla_ui::source::chunk(&bytes));
+                    }
+                }
+            }
+        }
+    })
+}
+
+/// The folders of the addons' saved variables: the account's, then the character's.
+fn saved_dirs(identity: Option<&(String, String)>) -> [Option<PathBuf>; 2] {
+    [
+        crate::local_state::addon_saved_account_dir(),
+        identity.and_then(|(r, c)| crate::local_state::addon_saved_character_dir(r, c)),
+    ]
+}
+
+/// The enable bits a load reads, off the character's files.
+fn enable_store(identity: Option<&(String, String)>, roster: &[String]) -> EnableStore {
+    load_store(
+        identity
+            .map(|(realm, _)| realm.as_str())
+            .unwrap_or_default(),
+        &store_nodes(identity, roster),
+    )
+}
+
 /// Load every discovered third-party addon at world entry (`UI_Init 0x48fbf0` → `0x51f600`),
 /// returning every load error tagged by addon. `&mut` because each `ADDON_LOADED` fires
 /// ([`UiScript::fire_event`]) before the next addon's files run, as in the reference.
@@ -762,22 +835,13 @@ pub(super) fn load_third_party(
     script.set_addon_chain_reader(Box::new(super::reference_ui::read));
     // Each enable bit through the reference's query: the character's explicit row, else what the
     // realm's other characters agree on, else the manifest's `## DefaultState`.
-    let store = load_store(
-        identity
-            .map(|(realm, _)| realm.as_str())
-            .unwrap_or_default(),
-        &store_nodes(identity, roster),
-    );
+    let store = enable_store(identity, roster);
     let character = identity.map(|(_, c)| c.as_str());
     for (info, addon) in infos.iter_mut().zip(addons.iter()) {
         info.enabled = store.enabled_for(&info.name, addon.toc.default_state(), character);
     }
-    script.register_addons(
-        infos,
-        root(),
-        crate::local_state::addon_saved_account_dir(),
-        identity.and_then(|(r, c)| crate::local_state::addon_saved_character_dir(r, c)),
-    );
+    let [account, of_character] = saved_dirs(identity);
+    script.register_addons(infos, root(), account, of_character);
     // The verbs write through the character's own hash, so logout saves only what they changed.
     script.set_addon_enable_hash(
         character
