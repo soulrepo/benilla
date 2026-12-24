@@ -276,18 +276,30 @@ pub struct UserObj {
 /// of the right type, never freed or outside memory, and an access costs one `and` and no branch.
 #[derive(Clone)]
 struct Arena<T> {
+    /// At least `mask + 1` slots: more while a doubling is being made ready ([`Arena::ready`]).
     items: Vec<T>,
     /// Each slot's `FREE`, `LIVE` or `MARKED`.
     state: Vec<u8>,
     free: Vec<u32>,
     /// Slots ever handed out: the rest of `items` is padding.
     used: u32,
-    /// `items.len() - 1`.
+    /// One less than the slots handles reach, a power of two; `state` covers the same ones.
     mask: usize,
 }
 
 /// An arena's first size, and the least a sweep shrinks it to.
 const ARENA_FIRST: usize = 64;
+
+/// From this many slots on, an arena's doubling is spread over the allocations before it: done at
+/// once, a million tables took 23 ms to copy, with as many empty slots to fill.
+const ARENA_SPREAD: usize = 1 << 14;
+
+/// The slots such an arena has address room for, so its doublings copy nothing: twice what a full
+/// set of addons fills. The system gives a page of it memory only once a slot there is made ready.
+const ARENA_ROOM: usize = 1 << 21;
+
+/// A doubling is made ready over the last eighth of the slots, this many for each one taken.
+const ARENA_STEP: usize = 8;
 
 /// A slot with no live object.
 const FREE: u8 = 0;
@@ -355,11 +367,12 @@ impl<T: Dead> Arena<T> {
         let i = match self.free.pop() {
             Some(i) => i,
             None => {
-                if self.used as usize == self.items.len() {
-                    let n = self.items.len() * 2;
-                    self.items.resize_with(n, T::dead);
-                    self.state.resize(n, FREE);
-                    self.mask = n - 1;
+                let slots = self.mask + 1;
+                if self.used as usize == slots {
+                    self.double();
+                } else if self.used as usize >= slots - slots / ARENA_STEP && slots >= ARENA_SPREAD
+                {
+                    self.ready(2 * slots, ARENA_STEP);
                 }
                 self.used += 1;
                 self.used - 1
@@ -370,6 +383,40 @@ impl<T: Dead> Arena<T> {
         self.items[i as usize] = v;
         self.state[i as usize] = LIVE;
         i
+    }
+
+    /// Twice the slots, those not made ready yet filled now.
+    #[cold]
+    fn double(&mut self) {
+        let slots = 2 * (self.mask + 1);
+        self.ready(slots, slots);
+        self.state.resize(slots, FREE);
+        self.mask = slots - 1;
+    }
+
+    /// Fill up to `step` slots past those there are, `slots` in all at most.
+    fn ready(&mut self, slots: usize, step: usize) {
+        let len = self.items.len();
+        if len >= slots {
+            return;
+        }
+        if self.items.capacity() < slots {
+            self.make_room(slots);
+        }
+        self.items
+            .resize_with(slots.min(len.saturating_add(step)), T::dead);
+    }
+
+    /// Move the slots to where `slots` fit: with address room for [`ARENA_ROOM`] once a doubling
+    /// is spread, if the system has it.
+    #[cold]
+    fn make_room(&mut self, slots: usize) {
+        let mut items = Vec::new();
+        if slots <= ARENA_SPREAD || items.try_reserve_exact(slots.max(ARENA_ROOM)).is_err() {
+            items.reserve_exact(slots);
+        }
+        items.append(&mut self.items);
+        self.items = items;
     }
 
     /// Whether handle `i` names a live object.
@@ -383,7 +430,7 @@ impl<T: Dead> Arena<T> {
     fn get(&self, i: u32) -> &T {
         debug_assert!(self.is_live(i), "a live handle");
         let i = i as usize & self.mask;
-        // SAFETY: `items.len()` is a power of two and `mask` one less, so `i` is below it.
+        // SAFETY: `items` has at least `mask + 1` slots, so `i` is below its length.
         unsafe { self.items.get_unchecked(i) }
     }
 
@@ -1421,13 +1468,14 @@ fn dead_function(vm: &mut crate::vm::Vm, _: usize) -> Result<usize, crate::vm::L
 /// Halve an arena while a quarter or less is in use, so a spike's arena does not stay that size.
 fn shrink_arena<T: Dead>(a: &mut Arena<T>) {
     let top = a.used as usize;
-    let mut len = a.items.len();
+    let slots = a.mask + 1;
+    let mut len = slots;
     while len > ARENA_FIRST && top <= len / 4 {
         len /= 2;
     }
-    if len < a.items.len() {
+    if len < slots {
         a.items.truncate(len);
-        a.items.shrink_to_fit();
+        a.make_room(len);
         a.state.truncate(len);
         a.state.shrink_to_fit();
         a.mask = len - 1;
@@ -1700,6 +1748,31 @@ mod tests {
         assert_eq!(live_after, 10 * (0x11 + 3) + (0x11 + 17) + 4 * 64);
         assert_eq!(h.bytes(), live_after);
         assert!(live > live_after);
+    }
+
+    /// A large arena's doublings move no slot, and find the new slots ready.
+    #[test]
+    fn a_large_arena_doubles_in_place_with_its_slots_ready() {
+        let mut a = Arena::<UpvalObj>::new();
+        let mut take = |upto: usize| {
+            while (a.used as usize) < upto {
+                a.alloc(UpvalObj::Open(a.used));
+            }
+            (a.items.as_ptr(), a.items.len(), a.mask + 1, a.state.len())
+        };
+        let (_, _, slots, _) = take(ARENA_SPREAD);
+        assert_eq!(slots, ARENA_SPREAD);
+        let (at, ..) = take(2 * ARENA_SPREAD + 1);
+        for doubling in 2..6 {
+            let slots = ARENA_SPREAD << doubling;
+            let begins = take(slots - slots / ARENA_STEP);
+            assert_eq!(begins, (at, slots, slots, slots), "nothing is made early");
+            assert_eq!(take(slots), (at, 2 * slots, slots, slots), "all is ready");
+            assert_eq!(take(slots + 1), (at, 2 * slots, 2 * slots, 2 * slots));
+        }
+        for i in 0..a.used {
+            assert!(matches!(a.get(i), UpvalObj::Open(v) if *v == i), "slot {i}");
+        }
     }
 
     /// A spike of garbage leaves no high-water mark: the arena shrinks back, and what is made
