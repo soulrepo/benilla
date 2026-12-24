@@ -399,6 +399,124 @@ fn random_structural_writes_resolve_as_a_scratch_solve_would() {
     }
 }
 
+/// Every node's rect and what its resolve owes, by layout id, and the size events queued.
+#[allow(clippy::type_complexity)]
+fn layout_state(s: &mut UiScript) -> (Vec<(u32, Option<[u32; 4]>, bool, u8)>, usize, usize) {
+    let model = s.model_ref();
+    let bits = |r: &crate::layout::Rect| r.to_array().map(f32::to_bits);
+    let frames = model
+        .frame_to_id
+        .iter()
+        .map(|(h, &id)| (id, model.frame_rects.get(h).map(bits)));
+    let regions = model
+        .region_to_id
+        .iter()
+        .map(|(rh, &id)| (id, model.region_rects.get(rh).map(bits)));
+    let mut nodes: Vec<_> = frames
+        .chain(regions)
+        .map(|(id, rect)| (id, rect, model.node_deferred(id), model.hold_flags(id)))
+        .collect();
+    nodes.sort_unstable();
+    (
+        nodes,
+        model.region_kept_rects.len(),
+        model.pending_size_changed.len(),
+    )
+}
+
+/// The in-place move of one frame leaves to the bit what an invalidate and a resolve leave, over
+/// random trees with hidden, scaled, clamped, scrolled and unresolvable nodes.
+#[test]
+fn a_frame_moved_in_place_leaves_what_a_resolve_leaves() {
+    use crate::layout::{Anchor, Anchors};
+    let mut in_place = 0;
+    for seed in [
+        0x9e37_79b9_7f4a_7c15u64,
+        0xdead_beef_cafe_f00d,
+        0x0bad_c0de_1234_5678,
+        0x5555_aaaa_1234_9876,
+    ] {
+        let mut pair = [script(), script()];
+        for s in &mut pair {
+            s.set_screen_size(800.0, 600.0);
+            s.set_text_measurer(Box::new(Block));
+            s.run(SETUP).expect("setup");
+            s.run("raised = 0").expect("counter");
+            s.resolve();
+        }
+        let mut rng = Rng(seed);
+        for n in 0..200 {
+            let write = match step(&mut rng) {
+                Write::Lua(chunk) if n % 2 == 0 => chunk,
+                _ => format!(
+                    "local o = N[math.mod({}, table.getn(N)) + 1]
+                     if o ~= root then if {} then o:Hide() else o:Show() end end",
+                    rng.next() % 1000,
+                    rng.coin(3)
+                ),
+            };
+            for s in &mut pair {
+                s.run(&format!("pcall(function() {write} end)"))
+                    .expect("write");
+                s.resolve();
+            }
+            for m in 0..6 {
+                let pick = rng.next() as usize;
+                let (dx, dy) = (rng.off() as f32 * 0.37, rng.off() as f32 * 0.21);
+                let mut fast = false;
+                for (k, s) in pair.iter_mut().enumerate() {
+                    let mut model = s.model_mut();
+                    let mut frames: Vec<_> = model
+                        .frame_to_id
+                        .iter()
+                        .filter(|&(h, &id)| {
+                            !model.node_deferred(id)
+                                && model
+                                    .layout_inputs
+                                    .get(h)
+                                    .is_some_and(|i| i.anchors.len() == 1)
+                        })
+                        .map(|(&h, &id)| (id, h))
+                        .collect();
+                    frames.sort_unstable_by_key(|f| f.0);
+                    let (_, h) = frames[pick % frames.len()];
+                    let input = model.layout_inputs.get_mut(&h).expect("filtered");
+                    let a = *input.anchors.iter().next().expect("filtered");
+                    input.anchors = Anchors::from([Anchor::new(
+                        a.point,
+                        a.relative_to,
+                        a.relative_point,
+                        dx,
+                        dy,
+                    )]);
+                    if k == 0 {
+                        fast = super::super::layout::try_fast_move_anchored_frame(&mut model, h);
+                        in_place += usize::from(fast);
+                    }
+                    if k == 1 || !fast {
+                        model.invalidate_frame(h, true);
+                    }
+                    drop(model);
+                    if k == 1 || !fast || m == 5 {
+                        s.resolve();
+                    }
+                }
+                let [a, b] = &mut pair;
+                let (a, b) = (layout_state(a), layout_state(b));
+                assert!(
+                    a == b,
+                    "seed {seed:#x} write {n} move {m} (in place: {fast}): {:?}\nafter {write}",
+                    a.0.iter().zip(&b.0).find(|(a, b)| a != b)
+                );
+            }
+        }
+    }
+    assert!(
+        in_place > 1000,
+        "only {in_place} of 4800 moves were in place"
+    );
+}
+
 /// A frame two ScrollFrames claim holds the last one's re-anchor (`0x787100`), one real point,
 /// through the cached graph: no derivation.
 #[test]

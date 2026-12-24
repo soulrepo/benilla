@@ -361,6 +361,7 @@ pub(crate) struct Model {
     pub(crate) layout_verify_recheck: bool,
     /// Per-node input hashes and dirty-closure scratch: which nodes a let-through resolve solves.
     pub(crate) layout_scope: super::layout::LayoutScope,
+    pub(crate) layout_move: super::layout::FastMove,
     /// The epoch the last converged resolve closed on; `None` sends the next one past tier 1.
     pub(crate) layout_epoch_resolved: Option<u64>,
     /// Resolves the gate let through, counted at its decision, so verify mode reads the same.
@@ -1499,6 +1500,7 @@ impl Model {
             layout_verify_recheck: false,
             layout_derives: 0,
             layout_scope: super::layout::LayoutScope::default(),
+            layout_move: super::layout::FastMove::default(),
             layout_last_scope: (0, 0),
             layout_epoch_resolved: None,
             layout_solves: 0,

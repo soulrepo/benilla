@@ -544,6 +544,13 @@ impl LayoutScope {
         }
     }
 
+    /// Whether node `id` is a region.
+    fn is_region(&self, id: u32) -> bool {
+        self.node_of
+            .get(id as usize)
+            .is_some_and(|&n| n != u32::MAX && n & REGION_TAG != 0)
+    }
+
     /// The nodes this graph records reading `id`'s rect. It describes the model while the ledger
     /// is armed (`Model::layout_touched` is `Some`), but for the nodes named since.
     pub(crate) fn readers_of(&self, id: u32) -> impl Iterator<Item = u32> + '_ {
@@ -1072,323 +1079,377 @@ fn rect_move_affects_hover(
     contains(old) || contains(new)
 }
 
-/// Bit-exact fast path for re-anchoring a single frame (typically a world nameplate updated every
-/// frame in 40-man raids) when the layout graph is already converged and the anchor target edge
-/// did not change. Solves `root` and its `<= 32`-node dependent subtree in topological order using
-/// the exact [`layout::resolve_rect`] and [`layout::resolve_rect_edges_reads_sized`] kernels,
-/// committing atomically only if every node resolves without size change, clamping, deferral, or
-/// cycles; returns `false` (leaving `model` untouched) to fall back to full `invalidate_frame`.
+/// A node of a [`FastMove`]: its row in the graph's roster, its rect before and after, and whether
+/// that is a new one ([`layout::LayoutSolver::changed`]).
+#[derive(Clone, Copy)]
+struct Moving {
+    id: u32,
+    node: u32,
+    /// The nodes of the set it reads and that are not solved yet.
+    waits_for: u32,
+    old: Option<Rect>,
+    new: Option<Rect>,
+    changed: bool,
+}
+
+/// [`try_fast_move_anchored_frame`]'s buffers, kept across moves.
+#[derive(Clone, Default)]
+pub(crate) struct FastMove {
+    /// The moved frame, then what may read its new rect.
+    nodes: Vec<Moving>,
+    /// Per id, its index in `nodes`, true only where that entry names the id.
+    at: Vec<u32>,
+    /// Indices into `nodes`, targets first.
+    order: Vec<u32>,
+}
+
+/// Re-anchor `root`, typically a nameplate that moves each frame, in place, where a resolve of the
+/// converged layout would do no more than store new rects for it and what reads it: to the bit
+/// what [`UiScript::resolve_layout`] gives. `false`, with the model untouched, leaves it to that:
+/// where a node would change size, lose or gain its rect, clamp, scroll, turn pending under its
+/// deferral or be pulled out of it.
 pub(super) fn try_fast_move_anchored_frame(model: &mut Model, root: FrameHandle) -> bool {
-    const MAX_SUB: usize = 32;
+    let mut mv = std::mem::take(&mut model.layout_move);
+    let solved = mv.collect(model, root) && mv.sort(&model.layout_scope) && mv.solve(model);
+    if solved {
+        mv.commit(model, root);
+    }
+    model.layout_move = mv;
+    solved
+}
 
-    let space = model.layout_space();
-    if model.layout_epoch_resolved != Some(model.layout_epoch)
-        || !model.layout_touched.as_ref().is_some_and(|n| n.is_empty())
-        || !model.layout_pending.is_empty()
-        || !model.layout_force.is_empty()
-        || !model.content_writes.is_empty()
-        || !model.layout_pass.is_empty()
-        || !model.layout_pull.is_empty()
-        || model.layout_screen != Some(space.root())
-        || model.layout_chain.is_some()
-    {
-        return false;
-    }
-    let Some(&root_id) = model.frame_to_id.get(&root) else {
-        return false;
-    };
-    let Some(&root_node) = model.layout_scope.node_of.get(root_id as usize) else {
-        return false;
-    };
-    if root_node == u32::MAX || root_node & REGION_TAG != 0 {
-        return false;
-    }
-    let Some(root_frame) = model.arena.frame(root) else {
-        return false;
-    };
-    if matches!(root_frame.kind_state, crate::widget::KindState::Scroll(_)) {
-        return false;
-    }
-    if node_deferred(&model.arena, &model.id_to_frame, &model.id_to_region, root_id)
-        || hold_get(&model.layout_hold, root_id) != 0
-    {
-        return false;
-    }
-    let Some(root_input) = model.layout_inputs.get(&root) else {
-        return false;
-    };
-    if root_input.clamp || root_input.anchors.len() != 1 {
-        return false;
-    }
-    let Some(target_id) = root_input.anchors.iter().next().map(|a| a.relative_to) else {
-        return false;
-    };
-    if model
-        .layout_scope
-        .out
-        .get(root_id as usize)
-        .map(Vec::as_slice)
-        != Some(&[target_id][..])
-    {
-        return false;
-    }
-    if !model.frame_rects.contains_key(&root) {
-        return false;
+impl FastMove {
+    /// `id`'s index in `nodes`, if it is of the set.
+    #[inline]
+    fn index(&self, id: u32) -> Option<usize> {
+        let i = *self.at.get(id as usize)? as usize;
+        (self.nodes.get(i)?.id == id).then_some(i)
     }
 
-    // Collect the dependent subtree via stack BFS (`<= MAX_SUB` nodes).
-    let mut sub_ids = [0u32; MAX_SUB];
-    sub_ids[0] = root_id;
-    let mut sub_len = 1usize;
-    let mut bfs = 0usize;
-    while bfs < sub_len {
-        let cur = sub_ids[bfs];
-        bfs += 1;
-        for dep in model.layout_scope.readers_of(cur) {
-            if dep == root_id {
-                return false;
-            }
-            if sub_ids[..sub_len].contains(&dep) {
-                continue;
-            }
-            if sub_len >= MAX_SUB {
-                return false;
-            }
-            let Some(&node) = model.layout_scope.node_of.get(dep as usize) else {
-                return false;
-            };
-            if node == u32::MAX
-                || node_deferred(&model.arena, &model.id_to_frame, &model.id_to_region, dep)
-                || hold_get(&model.layout_hold, dep) != 0
-            {
-                return false;
-            }
-            if node & REGION_TAG == 0 {
-                let (fh, _) = model.layout_scope.plan[node as usize];
-                let Some(f) = model.arena.frame(fh) else {
-                    return false;
-                };
-                if matches!(f.kind_state, crate::widget::KindState::Scroll(_)) {
+    fn push(&mut self, id: u32, node: u32, old: Option<Rect>) {
+        if self.at.len() <= id as usize {
+            self.at.resize(id as usize + 1, 0);
+        }
+        #[allow(clippy::cast_possible_truncation)]
+        {
+            self.at[id as usize] = self.nodes.len() as u32;
+        }
+        self.nodes.push(Moving {
+            id,
+            node,
+            waits_for: 0,
+            old,
+            new: None,
+            changed: false,
+        });
+    }
+
+    /// `root` and what its move may reach, or `false` where the model is not converged or a node
+    /// is not one a move only re-seats.
+    fn collect(&mut self, model: &Model, root: FrameHandle) -> bool {
+        self.nodes.clear();
+        if model.layout_epoch_resolved != Some(model.layout_epoch)
+            || !model.layout_touched.as_ref().is_some_and(|n| n.is_empty())
+            || !model.layout_pending.is_empty()
+            || !model.layout_force.is_empty()
+            || !model.content_writes.is_empty()
+            || !model.layout_pass.is_empty()
+            || !model.layout_pull.is_empty()
+            || model.layout_screen != Some(model.layout_space().root())
+            || model.layout_chain.is_some()
+        {
+            return false;
+        }
+        let scope = &model.layout_scope;
+        let Some(&root_id) = model.frame_to_id.get(&root) else {
+            return false;
+        };
+        let Some(input) = model.layout_inputs.get(&root) else {
+            return false;
+        };
+        let mut anchors = input.anchors.iter();
+        let (Some(anchor), None) = (anchors.next(), anchors.next()) else {
+            return false;
+        };
+        // Its edges stand, as only its offsets moved.
+        if scope.reads_of(root_id) != Some(&[anchor.relative_to][..])
+            || model.node_deferred(root_id)
+            || model.layout_unsettled.contains(&root_id)
+            || !self.take(model, root_id)
+        {
+            return false;
+        }
+        let mut next = 0;
+        while let Some(&Moving { id, .. }) = self.nodes.get(next) {
+            next += 1;
+            for reader in scope.readers_of(id) {
+                if self.index(reader).is_some() {
+                    continue;
+                }
+                if model.node_deferred(reader) {
+                    // Pending already, an invalidate goes no further (`0x76814b`): it keeps its
+                    // rect, so nothing is reached through it.
+                    if hold_get(&model.layout_hold, reader) & HOLD_HELD != 0 {
+                        continue;
+                    }
                     return false;
                 }
-                let Some(inp) = model.layout_inputs.get(&fh) else {
+                if !self.take(model, reader) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Add node `id`, undeferred, unless a move does more to it than re-seat it.
+    fn take(&mut self, model: &Model, id: u32) -> bool {
+        if hold_get(&model.layout_hold, id) != 0 {
+            return false;
+        }
+        let node = model
+            .layout_scope
+            .node_of
+            .get(id as usize)
+            .copied()
+            .unwrap_or(u32::MAX);
+        if node == u32::MAX {
+            return false;
+        }
+        let old = if node & REGION_TAG == 0 {
+            let (h, _) = model.layout_scope.plan[node as usize];
+            let scrolls = model
+                .arena
+                .frame(h)
+                .is_none_or(|f| matches!(f.kind_state, crate::widget::KindState::Scroll(_)));
+            if scrolls || model.layout_inputs.get(&h).is_none_or(|i| i.clamp) {
+                return false;
+            }
+            model.frame_rects.get(&h).copied()
+        } else {
+            let row = model.layout_scope.regions[(node & !REGION_TAG) as usize];
+            if !model.region_data.contains_key(&row.rh) {
+                return false;
+            }
+            model.region_rects.get(&row.rh).copied()
+        };
+        self.push(id, node, old);
+        true
+    }
+
+    /// Order the set, targets first; `false` on a cycle.
+    fn sort(&mut self, scope: &LayoutScope) -> bool {
+        self.order.clear();
+        for i in 0..self.nodes.len() {
+            let reads = scope.reads_of(self.nodes[i].id).unwrap_or(&[]);
+            let waits = reads.iter().filter(|&&t| self.index(t).is_some()).count();
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                self.nodes[i].waits_for = waits as u32;
+                if waits == 0 {
+                    self.order.push(i as u32);
+                }
+            }
+        }
+        let mut next = 0;
+        while let Some(&i) = self.order.get(next) {
+            next += 1;
+            // One entry per recorded read, so a target read twice counts down twice.
+            for reader in scope.readers_of(self.nodes[i as usize].id) {
+                if let Some(r) = self.index(reader) {
+                    self.nodes[r].waits_for -= 1;
+                    if self.nodes[r].waits_for == 0 {
+                        #[allow(clippy::cast_possible_truncation)]
+                        self.order.push(r as u32);
+                    }
+                }
+            }
+        }
+        self.order.len() == self.nodes.len()
+    }
+
+    /// Each node's new rect, by the rules of the full solve ([`layout::LayoutSolver`]).
+    fn solve(&mut self, model: &Model) -> bool {
+        let space = model.layout_space();
+        let units = space.units();
+        let screen = space.root();
+        let mut scratch = LayoutInput::default();
+        for k in 0..self.order.len() {
+            let i = self.order[k] as usize;
+            let Moving { node, old, .. } = self.nodes[i];
+            let rect_at = |id: u32| match self.index(id) {
+                Some(t) => self.nodes[t].new,
+                None => match model.id_to_frame.get(&id) {
+                    Some(h) => model.frame_rects.get(h).copied(),
+                    None => model
+                        .id_to_region
+                        .get(&id)
+                        .and_then(|rh| model.region_rects.get(rh).copied()),
+                },
+            };
+            // What no anchor target's new rect reaches keeps its state, whatever its inputs give.
+            let reached = |anchors: &layout::Anchors| {
+                i == 0
+                    || anchors.iter().any(|a| {
+                        self.index(a.relative_to)
+                            .is_some_and(|t| self.nodes[t].changed)
+                    })
+            };
+            // A read of a deferred target pulls it.
+            let pulls = |anchors: &layout::Anchors, reads: u16| {
+                anchors.read_targets(reads).any(|t| model.node_deferred(t))
+            };
+            let raw = if node & REGION_TAG == 0 {
+                let (h, _) = model.layout_scope.plan[node as usize];
+                let Some(input) = model.layout_inputs.get(&h) else {
                     return false;
                 };
-                if inp.clamp || !model.frame_rects.contains_key(&fh) {
+                if !reached(&input.anchors) {
+                    self.nodes[i].new = old;
+                    continue;
+                }
+                let (outcome, reads) =
+                    layout::resolve_rect_reads(&input.stored(&space), |t| match t {
+                        SCREEN => Some(screen),
+                        _ => rect_at(t),
+                    });
+                if pulls(&input.anchors, reads) {
                     return false;
+                }
+                match outcome {
+                    layout::ResolveOutcome::Resolved(r) => Some(r),
+                    layout::ResolveOutcome::Unresolvable => None,
                 }
             } else {
                 let row = model.layout_scope.regions[(node & !REGION_TAG) as usize];
-                if !model.region_data.contains_key(&row.rh)
-                    || model.region_kept_rects.contains_key(&row.rh)
-                {
+                let Some(data) = model.region_data.get(&row.rh) else {
+                    return false;
+                };
+                if !reached(&data.anchors) {
+                    self.nodes[i].new = old;
+                    continue;
+                }
+                let size = region_size(
+                    data,
+                    row.is_fontstring,
+                    units,
+                    model.texture_size_probe.as_ref(),
+                );
+                scratch.anchors = data.anchors.stored(units);
+                scratch.scale = model
+                    .arena
+                    .frame(row.owner)
+                    .map_or(1.0, |f| f.effective_scale);
+                let (edges, reads) = layout::resolve_rect_edges_reads_sized(&scratch, size, |t| {
+                    // The screen root is a frame's external only.
+                    (t != SCREEN).then(|| rect_at(t)).flatten()
+                });
+                if pulls(&data.anchors, reads) {
                     return false;
                 }
-            }
-            sub_ids[sub_len] = dep;
-            sub_len += 1;
-        }
-    }
-
-    // Topological sort (Kahn's algorithm) on the induced subgraph.
-    let mut indeg = [0u8; MAX_SUB];
-    for i in 1..sub_len {
-        let id = sub_ids[i] as usize;
-        if let Some(outs) = model.layout_scope.out.get(id) {
-            let mut count = 0u8;
-            for (k, &t) in outs.iter().enumerate() {
-                // Deduplicate multi-anchors pointing to the same target inside `sub_ids`.
-                if !outs[..k].contains(&t) && sub_ids[..sub_len].contains(&t) {
-                    count += 1;
-                }
-            }
-            indeg[i] = count;
-        }
-    }
-    let mut order = [0usize; MAX_SUB];
-    let mut order_len = 0usize;
-    let mut q_head = 0usize;
-    for (i, &deg) in indeg[..sub_len].iter().enumerate() {
-        if deg == 0 {
-            order[order_len] = i;
-            order_len += 1;
-        }
-    }
-    while q_head < order_len {
-        let u_idx = order[q_head];
-        q_head += 1;
-        let u_id = sub_ids[u_idx];
-        for dep in model.layout_scope.readers_of(u_id) {
-            if let Some(v_idx) = sub_ids[..sub_len].iter().position(|&x| x == dep) {
-                if indeg[v_idx] > 0 {
-                    indeg[v_idx] -= 1;
-                    if indeg[v_idx] == 0 {
-                        order[order_len] = v_idx;
-                        order_len += 1;
+                match edges {
+                    [Some(bottom), Some(left), Some(top), Some(right)] => {
+                        Some(Rect::new(bottom, left, top, right))
                     }
+                    _ => None,
                 }
+            };
+            let new = match (old, raw) {
+                (None, None) => None,
+                (Some(old), Some(raw)) => {
+                    let rect = if layout::keeps_rect(old, raw, layout::RESOLVE_EPS) {
+                        old
+                    } else {
+                        raw
+                    };
+                    if node & REGION_TAG == 0 && layout::size_changed(old, rect, layout::SIZE_EPS) {
+                        return false;
+                    }
+                    Some(rect)
+                }
+                _ => return false,
+            };
+            self.nodes[i].new = new;
+            self.nodes[i].changed = new.is_some() && old != new;
+        }
+        true
+    }
+
+    /// Store the new rects and tell what the full resolve tells: the root's hash, the paint, the
+    /// strata's levels and the hover.
+    fn commit(&self, model: &mut Model, root: FrameHandle) {
+        let space = model.layout_space();
+        if let (Some(input), Some(root)) = (model.layout_inputs.get(&root), self.nodes.first()) {
+            model.layout_scope.last[root.id as usize] = frame_node_hash(input);
+        }
+        model.layout_fingerprint = None;
+        let mut moved_strata = 0u16;
+        for &Moving { node, old, new, .. } in &self.nodes {
+            let Some(rect) = new.filter(|_| !opt_rect_bits_eq(old, new)) else {
+                continue;
+            };
+            if node & REGION_TAG != 0 {
+                let rh = model.layout_scope.regions[(node & !REGION_TAG) as usize].rh;
+                model.region_rects.insert(rh, rect);
+                model.paint_dirty_regions.push(rh);
+                continue;
             }
-        }
-    }
-    if order_len != sub_len {
-        return false;
-    }
-
-    // Pure transactional solve in topological order before mutating `model`.
-    let units = space.units();
-    let resolve_eps = layout::RESOLVE_EPS;
-    let size_eps = layout::SIZE_EPS;
-    let mut new_rects = [Rect::new(0.0, 0.0, 0.0, 0.0); MAX_SUB];
-    let mut computed = [false; MAX_SUB];
-    let mut scratch = LayoutInput::default();
-    let screen_root = space.root();
-
-    let lookup_rect = |id: u32,
-                       is_frame: bool,
-                       sub_ids: &[u32],
-                       new_rects: &[Rect],
-                       computed: &[bool]|
-     -> Option<Rect> {
-        if id == SCREEN {
-            return is_frame.then_some(screen_root);
-        }
-        if let Some(pos) = sub_ids.iter().position(|&x| x == id) {
-            return computed[pos].then_some(new_rects[pos]);
-        }
-        if let Some(fh) = model.id_to_frame.get(&id) {
-            return model.frame_rects.get(fh).copied();
-        }
-        model
-            .id_to_region
-            .get(&id)
-            .and_then(|rh| model.region_rects.get(rh).copied())
-    };
-
-    for &sub_idx in &order[..order_len] {
-        let id = sub_ids[sub_idx];
-        let node = model.layout_scope.node_of[id as usize];
-        if node & REGION_TAG == 0 {
-            let (fh, _) = model.layout_scope.plan[node as usize];
-            let Some(inp) = model.layout_inputs.get(&fh) else {
-                return false;
+            let (h, _) = model.layout_scope.plan[node as usize];
+            model.frame_rects.insert(h, rect);
+            model.rects_stored.note(h);
+            model.paint_dirty_frames.push(h);
+            let Some(f) = model.arena.frame(h) else {
+                continue;
             };
-            let Some(old) = model.frame_rects.get(&fh).copied() else {
-                return false;
-            };
-            let stored = inp.stored(&space);
-            let layout::ResolveOutcome::Resolved(raw) = layout::resolve_rect(&stored, |tid| {
-                lookup_rect(tid, true, &sub_ids[..sub_len], &new_rects, &computed)
-            }) else {
-                return false;
-            };
-            let rect = if layout::keeps_rect(old, raw, resolve_eps) {
-                old
-            } else {
-                raw
-            };
-            if f64::from((rect.width() - old.width()).abs()) >= size_eps
-                || f64::from((rect.height() - old.height()).abs()) >= size_eps
+            moved_strata |= 1 << f.strata.index();
+            if f.effective_visible
+                && f.mouse_enabled
+                && rect_move_affects_hover(
+                    &model.arena,
+                    &space,
+                    model.hover_cache,
+                    model.mouseover,
+                    h,
+                    false,
+                    old,
+                    new,
+                )
             {
-                return false;
+                model.mouse_rect_gen = model.mouse_rect_gen.wrapping_add(1);
             }
-            new_rects[sub_idx] = rect;
-            computed[sub_idx] = true;
-        } else {
-            let row = model.layout_scope.regions[(node & !REGION_TAG) as usize];
-            let Some(data) = model.region_data.get(&row.rh) else {
-                return false;
-            };
-            let scale = model
-                .arena
-                .frame(row.owner)
-                .map(|f| f.effective_scale)
-                .unwrap_or(1.0);
-            let zero = layout::Len::Script(0.0);
-            let (aw, ah) = data.size.unwrap_or((zero, zero));
-            let size = if row.is_fontstring {
-                let measured = effective_measure(data);
-                (
-                    fontstring_slot(units, aw, measured.map(|m| m.w)),
-                    fontstring_slot(units, ah, measured.map(|m| m.h)),
-                )
-            } else {
-                let (sw, sh) = (aw.layout(units), ah.layout(units));
-                let content = (sw == 0.0 || sh == 0.0)
-                    .then(|| content_span(data, model.texture_size_probe.as_ref()))
-                    .flatten();
-                (
-                    texture_slot(units, sw, content.map(|c| c.0)),
-                    texture_slot(units, sh, content.map(|c| c.1)),
-                )
-            };
-            scratch.anchors = data.anchors.stored(units);
-            scratch.scale = scale;
-            let (edges, _) = layout::resolve_rect_edges_reads_sized(&scratch, size, |tid| {
-                lookup_rect(tid, false, &sub_ids[..sub_len], &new_rects, &computed)
-            });
-            let (Some(bottom), Some(left), Some(top), Some(right)) =
-                (edges[0], edges[1], edges[2], edges[3])
-            else {
-                return false;
-            };
-            let raw = Rect::new(bottom, left, top, right);
-            let old = model.region_rects.get(&row.rh).copied();
-            let rect = old
-                .filter(|&c| layout::keeps_rect(c, raw, resolve_eps))
-                .unwrap_or(raw);
-            new_rects[sub_idx] = rect;
-            computed[sub_idx] = true;
+        }
+        if moved_strata != 0 {
+            model.arena.mark_levels_dirty(moved_strata);
         }
     }
+}
 
-    // Atomic commit: update graph hash, rects, dirty lists, strata mask, and localized hover gen.
-    let root_hash = frame_node_hash(model.layout_inputs.get(&root).expect("checked above"));
-    model.layout_scope.last[root_id as usize] = root_hash;
-    model.layout_fingerprint = None;
-    let mut moved_strata = 0u16;
-    for &sub_idx in &order[..order_len] {
-        let id = sub_ids[sub_idx];
-        let node = model.layout_scope.node_of[id as usize];
-        let rect = new_rects[sub_idx];
-        if node & REGION_TAG == 0 {
-            let (fh, _) = model.layout_scope.plan[node as usize];
-            let old = model.frame_rects.get(&fh).copied();
-            if !opt_rect_bits_eq(old, Some(rect)) {
-                model.frame_rects.insert(fh, rect);
-                model.rects_stored.note(fh);
-                model.paint_dirty_frames.push(fh);
-                if let Some(f) = model.arena.frame(fh) {
-                    moved_strata |= 1 << f.strata.index();
-                    if f.effective_visible
-                        && f.mouse_enabled
-                        && rect_move_affects_hover(
-                            &model.arena,
-                            &space,
-                            model.hover_cache,
-                            model.mouseover,
-                            fh,
-                            false,
-                            old,
-                            Some(rect),
-                        )
-                    {
-                        model.mouse_rect_gen = model.mouse_rect_gen.wrapping_add(1);
-                    }
-                }
-            }
-        } else {
-            let row = model.layout_scope.regions[(node & !REGION_TAG) as usize];
-            let old = model.region_rects.get(&row.rh).copied();
-            if !opt_rect_bits_eq(old, Some(rect)) {
-                model.region_rects.insert(row.rh, rect);
-                model.paint_dirty_regions.push(row.rh);
-            }
-        }
+/// The size slots a region's resolver calls (`0x767579`, `0x7675e9`), each class its own, in layout
+/// units. A texture reads its art only for an axis stored 0, loading it first if it must
+/// (`0x44b3b0`), so only a resolve that reaches the node may ask.
+fn region_size(
+    data: &RegionData,
+    is_fontstring: bool,
+    units: layout::LayoutUnits,
+    probe: Option<&super::TextureSizeProbe>,
+) -> (f64, f64) {
+    let zero = layout::Len::Script(0.0);
+    let (aw, ah) = data.size.unwrap_or((zero, zero));
+    if is_fontstring {
+        let measured = effective_measure(data);
+        return (
+            fontstring_slot(units, aw, measured.map(|m| m.w)),
+            fontstring_slot(units, ah, measured.map(|m| m.h)),
+        );
     }
-    if moved_strata != 0 {
-        model.arena.mark_levels_dirty(moved_strata);
-    }
-    true
+    let (sw, sh) = (aw.layout(units), ah.layout(units));
+    let content = (sw == 0.0 || sh == 0.0)
+        .then(|| content_span(data, probe))
+        .flatten();
+    (
+        texture_slot(units, sw, content.map(|c| c.0)),
+        texture_slot(units, sh, content.map(|c| c.1)),
+    )
 }
 
 impl UiScript {
@@ -1874,6 +1935,14 @@ impl UiScript {
         while k < scope.dirty_list.len() {
             let id = scope.dirty_list[k];
             k += 1;
+            // The recorded reads hold every anchor target, a region's owner besides.
+            let reads = scope.out.get(id as usize).map_or(&[][..], Vec::as_slice);
+            if !reads
+                .iter()
+                .any(|&t| hold_get(layout_hold, t) & HOLD_HELD != 0)
+            {
+                continue;
+            }
             let anchors = node_anchors(layout_inputs, region_data, id_to_frame, id_to_region, id);
             for t in anchors.iter().map(|a| a.relative_to) {
                 if hold_get(layout_hold, t) & HOLD_HELD != 0 && !scope.is_dirty(t) {
@@ -1932,6 +2001,37 @@ impl UiScript {
                 }
             }
         }
+        if layout_prof_enabled() && scope.dirty_list.len() >= 40 {
+            let who = |id: u32| {
+                let (h, r) = match id_to_frame.get(&id) {
+                    Some(&h) => (h, ""),
+                    None => match id_to_region.get(&id).and_then(|&rh| arena.region(rh)) {
+                        Some(r) => (r.owner, "/region"),
+                        None => return format!("#{id}"),
+                    },
+                };
+                let mut at = Some(h);
+                let mut up = String::new();
+                while let Some(f) = at.and_then(|h| arena.frame(h)) {
+                    if let Some(n) = &f.name {
+                        return format!("{n}{up}{r}");
+                    }
+                    up.push('^');
+                    at = f.parent;
+                }
+                format!("?{up}{r}")
+            };
+            let list = |ids: &mut dyn Iterator<Item = u32>| {
+                ids.take(60).map(who).collect::<Vec<_>>().join(",")
+            };
+            eprintln!(
+                "[layout-seeds] dirty={} incr={incremental} forced={} pending={} staged={}",
+                scope.dirty_list.len(),
+                list(&mut forced.iter().copied()),
+                list(&mut pending.iter().copied()),
+                list(&mut scope.staged.iter().map(|s| s.0)),
+            );
+        }
         // This solve's width, beside `layout_solves` (how often) and `layout_rounds` (how deep).
         *layout_last_scope = (solve_frames.len(), sweep_regions.len());
         // ── The keep test's cached rects ──────────────────────────────────────────────────────
@@ -1960,6 +2060,10 @@ impl UiScript {
         let mut seen_states: Vec<u64> = Vec::with_capacity(8);
         seen_states.push(0);
         let mut moved_sample: [(u32, Option<Rect>, Option<Rect>); 4] = [(0, None, None); 4];
+        // The regions whose rect the round moved, and whether each still has one.
+        let mut moved_regions: Vec<(u32, bool)> = Vec::new();
+        // Under verify: the round before was judged to leave the next nothing to move.
+        let mut judged_settled = false;
         // `WOW_LAYOUT_PROF=1`: rounds, graph size, and the frame-solve and region-sweep split.
         let prof = layout_prof_enabled();
         let mut t_frames = std::time::Duration::ZERO;
@@ -1981,6 +2085,7 @@ impl UiScript {
             let mut changed = false;
             let mut deferral_changed = false;
             let mut moved_sample_len = 0usize;
+            moved_regions.clear();
 
             // Seed the screen root and every read rect this pass does not recompute.
             solver.begin();
@@ -2163,6 +2268,7 @@ impl UiScript {
                                     moved_sample_len += 1;
                                 }
                                 changed = true;
+                                moved_regions.push((region_id, true));
                             }
                         }
                         None => {
@@ -2175,6 +2281,7 @@ impl UiScript {
                                     moved_sample_len += 1;
                                 }
                                 changed = true;
+                                moved_regions.push((region_id, false));
                             }
                         }
                     }
@@ -2182,28 +2289,8 @@ impl UiScript {
                 }
                 // The owner supplies the region's scale and nothing else: no fallback edges.
                 let scale = arena.frame(owner).map(|f| f.effective_scale).unwrap_or(1.0);
-                // The size slots the resolver calls (`0x767579`, `0x7675e9`), each class its own,
-                // in layout units. A texture reads its art only for an axis stored 0, loading it
-                // first if it must (`0x44b3b0`), so only a resolve that reaches the node reads it.
                 let units = space.units();
-                let zero = layout::Len::Script(0.0);
-                let (aw, ah) = data.size.unwrap_or((zero, zero));
-                let size = if is_fontstring {
-                    let measured = effective_measure(data);
-                    (
-                        fontstring_slot(units, aw, measured.map(|m| m.w)),
-                        fontstring_slot(units, ah, measured.map(|m| m.h)),
-                    )
-                } else {
-                    let (sw, sh) = (aw.layout(units), ah.layout(units));
-                    let content = (sw == 0.0 || sh == 0.0)
-                        .then(|| content_span(data, texture_size_probe.as_ref()))
-                        .flatten();
-                    (
-                        texture_slot(units, sw, content.map(|c| c.0)),
-                        texture_slot(units, sh, content.map(|c| c.1)),
-                    )
-                };
+                let size = region_size(data, is_fontstring, units, texture_size_probe.as_ref());
                 scratch.anchors = data.anchors.stored(units);
                 scratch.scale = scale;
                 let (edges, reads) = layout::resolve_rect_edges_reads_sized(&scratch, size, |id| {
@@ -2240,6 +2327,7 @@ impl UiScript {
                             moved_sample_len += 1;
                         }
                         changed = true;
+                        moved_regions.push((region_id, false));
                         if !is_fontstring {
                             region_kept.insert(rh, last);
                         }
@@ -2265,6 +2353,7 @@ impl UiScript {
                         moved_sample_len += 1;
                     }
                     changed = true;
+                    moved_regions.push((region_id, true));
                 }
                 if region_kept.remove(&rh).is_some() {
                     paint_dirty_regions.push(rh);
@@ -2331,7 +2420,23 @@ impl UiScript {
                 changed = true;
             }
 
-            if !changed {
+            assert!(
+                !(judged_settled && changed),
+                "WOW_LAYOUT_VERIFY: a round judged to be the last left the next something to move"
+            );
+            // A round starts from the rects the last one left, and only a region's can differ from
+            // what this round's readers saw: frames are solved before the sweep, and the sweep
+            // runs in id order, where a region that lost its rect still shows it to the later
+            // ones. So with no frame and no earlier region reading a moved one, and nothing
+            // reading a lost one, the next round is this one over again.
+            let settled = !deferral_changed
+                && moved_regions.iter().all(|&(id, has_rect)| {
+                    scope
+                        .readers_of(id)
+                        .all(|reader| has_rect && reader > id && scope.is_region(reader))
+                });
+            judged_settled = verify && settled;
+            if !changed || (settled && !verify) {
                 if prof {
                     // `anchored` is the sweep's roster, `solved` and `swept` this pass's scope.
                     eprintln!(
