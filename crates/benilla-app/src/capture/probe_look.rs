@@ -21,6 +21,14 @@ struct Turn {
     until: f32,
 }
 
+impl Turn {
+    /// The seconds of this turn inside the frame that took `dt` and ends at `now`: a turn's frames
+    /// add up to its duration however they fall, so a scripted run keeps its heading.
+    fn share(&self, now: f32, dt: f32) -> f32 {
+        (now.min(self.until) - (now - dt).max(self.at)).max(0.0)
+    }
+}
+
 #[derive(Resource)]
 pub(crate) struct ProbeLook {
     turns: Vec<Turn>,
@@ -69,14 +77,9 @@ pub(crate) fn drive_probe_look(
     }
     let now = time.elapsed_secs();
     let dt = time.delta_secs();
-    let rate: f32 = probe
-        .turns
-        .iter()
-        .filter(|t| now >= t.at && now < t.until)
-        .map(|t| t.rate)
-        .sum();
-    if rate != 0.0 {
-        player.turn_aim(rate * dt);
+    let turned: f32 = probe.turns.iter().map(|t| t.rate * t.share(now, dt)).sum();
+    if turned != 0.0 {
+        player.turn_aim(turned);
     }
 }
 
@@ -96,5 +99,27 @@ impl Plugin for ProbeLookPlugin {
                 .before(crate::player::PlayerControlSet)
                 .in_set(crate::client_state::InWorldGated),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_turn_adds_up_whatever_the_frames() {
+        let turn = Turn {
+            rate: 1.0,
+            at: 0.5,
+            until: 0.8,
+        };
+        for frame in [0.004, 0.011, 0.07, 0.4] {
+            let turned: f32 = (1..)
+                .map(|i| i as f32 * frame)
+                .take_while(|now| *now < 2.0)
+                .map(|now| turn.share(now, frame))
+                .sum();
+            assert!((turned - 0.3).abs() < 1e-4, "{frame}: {turned}");
+        }
     }
 }
