@@ -36,7 +36,7 @@ use cosmic_text::{
 use benilla_assets::WorldAssets;
 use benilla_ui::fast_map::FastHashMap;
 
-use faces::{charmap_glyph, hhea_ascent_ratio, register_font, unicode_charmap, CLIENT_FONTS};
+use faces::{charmap_glyph, register_font, FontFile, FontsAhead, CLIENT_FONTS};
 pub(crate) use gpu::{FontAtlasInit, UiTextPlugin};
 
 use super::outline::{mono_cell, outlined_cell, Bake};
@@ -170,7 +170,12 @@ fn client_font_system() -> FontSystem {
 impl TextEngine {
     /// Register the client TTFs, each read as a font face opens ([`read_font_bytes`]); `None`, and
     /// no text, without Friz Quadrata.
-    fn load(world_assets: &WorldAssets, images: &Assets<Image>, dpi: f32) -> Option<Self> {
+    fn load(
+        world_assets: &WorldAssets,
+        images: &Assets<Image>,
+        dpi: f32,
+        mut ahead: Option<&mut FontsAhead>,
+    ) -> Option<Self> {
         let mut font_system = client_font_system();
         let mut faces: Vec<Face> = Vec::new();
         let mut path_to_face = HashMap::new();
@@ -182,17 +187,29 @@ impl TextEngine {
             },
         };
         for &path in CLIENT_FONTS {
-            let Some(bytes) = read_font_bytes(&source, path) else {
-                warn!("ui_text: failed to read {path} from the loose files or the patch chain");
-                continue;
+            // A loose file answers ahead of the archives.
+            let loose = source
+                .loose
+                .find(path, benilla_assets::LooseOpen::BareNameFirst);
+            let ahead = match (loose, &mut ahead) {
+                (None, Some(ahead)) => ahead.take(path),
+                _ => None,
             };
-            let Some(charmap) = unicode_charmap(&bytes) else {
-                warn!("ui_text: {path} has no Unicode charmap, so it does not open");
-                continue;
+            let font = match ahead {
+                Some(font) => font,
+                None => {
+                    let Some(bytes) = read_font_bytes(&source, path) else {
+                        warn!("ui_text: failed to read {path} from the loose files or the patch chain");
+                        continue;
+                    };
+                    let Some(font) = FontFile::parse(bytes) else {
+                        warn!("ui_text: {path} has no Unicode charmap, so it does not open");
+                        continue;
+                    };
+                    font
+                }
             };
-            let ascent_ratio = hhea_ascent_ratio(&bytes).unwrap_or(0.794);
-            let sfnt = sfnt::Sfnt::parse(bytes.clone()).map(Arc::new);
-            match register_font(&mut font_system, bytes) {
+            match register_font(&mut font_system, font.bytes) {
                 Ok(r) => {
                     path_to_face.insert(path.to_ascii_lowercase(), faces.len());
                     faces.push(Face {
@@ -202,9 +219,9 @@ impl TextEngine {
                         weight: r.weight,
                         style: r.style,
                         stretch: r.stretch,
-                        ascent_ratio,
-                        sfnt,
-                        charmap,
+                        ascent_ratio: font.ascent_ratio,
+                        sfnt: font.sfnt,
+                        charmap: font.charmap,
                     });
                 }
                 Err(e) => warn!("ui_text: failed to register {path}: {e:#}"),
@@ -310,13 +327,11 @@ impl TextEngine {
     fn load_face(&mut self, path: &str, key: &str) -> Option<usize> {
         let source = self.source.as_ref()?;
         let bytes = read_font_bytes(source, path)?;
-        let Some(charmap) = unicode_charmap(&bytes) else {
+        let Some(font) = FontFile::parse(bytes) else {
             warn!("ui_text: {path} has no Unicode charmap, so it does not open");
             return None;
         };
-        let ascent_ratio = hhea_ascent_ratio(&bytes).unwrap_or(0.794);
-        let sfnt = sfnt::Sfnt::parse(bytes.clone()).map(Arc::new);
-        let r = register_font(&mut self.font_system, bytes)
+        let r = register_font(&mut self.font_system, font.bytes)
             .inspect_err(|e| warn!("ui_text: failed to register {path}: {e:#}"))
             .ok()?;
         let index = self.faces.len();
@@ -327,9 +342,9 @@ impl TextEngine {
             weight: r.weight,
             style: r.style,
             stretch: r.stretch,
-            ascent_ratio,
-            sfnt,
-            charmap,
+            ascent_ratio: font.ascent_ratio,
+            sfnt: font.sfnt,
+            charmap: font.charmap,
         });
         self.path_to_face.insert(key.to_string(), index);
         info!("ui_text: loaded font face {path}");
@@ -799,10 +814,8 @@ pub(super) fn test_engine(dpi: f32) -> Option<TextEngine> {
         let Ok(bytes) = chain.read(path) else {
             continue;
         };
-        let charmap = unicode_charmap(&bytes)?;
-        let ascent_ratio = hhea_ascent_ratio(&bytes).unwrap_or(0.794);
-        let sfnt = sfnt::Sfnt::parse(bytes.clone()).map(Arc::new);
-        let r = register_font(&mut font_system, bytes).ok()?;
+        let font = FontFile::parse(bytes)?;
+        let r = register_font(&mut font_system, font.bytes).ok()?;
         path_to_face.insert(path.to_ascii_lowercase(), faces.len());
         faces.push(Face {
             id: r.id,
@@ -811,9 +824,9 @@ pub(super) fn test_engine(dpi: f32) -> Option<TextEngine> {
             weight: r.weight,
             style: r.style,
             stretch: r.stretch,
-            ascent_ratio,
-            sfnt,
-            charmap,
+            ascent_ratio: font.ascent_ratio,
+            sfnt: font.sfnt,
+            charmap: font.charmap,
         });
     }
     let default_face = *path_to_face.get(&CLIENT_FONTS[0].to_ascii_lowercase())?;

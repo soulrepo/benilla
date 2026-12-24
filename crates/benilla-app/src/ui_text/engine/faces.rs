@@ -1,8 +1,13 @@
 //! Reading the client's own TTFs, and what has to come off the raw bytes: one metric and the
 //! charmap.
 
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+
 use cosmic_text::skrifa::raw::{tables::cmap::PlatformId, FontRef, TableProvider};
 use cosmic_text::FontSystem;
+
+use super::sfnt::Sfnt;
 
 /// The four client TTFs, plain TTF in `fonts.MPQ`, read through the patch chain. Index 0, Friz
 /// Quadrata, is the fallback face and is required.
@@ -12,6 +17,53 @@ pub(super) const CLIENT_FONTS: &[&str] = &[
     "Fonts\\MORPHEUS.TTF",
     "Fonts\\SKURRI.TTF",
 ];
+
+/// A font file with what is read off its raw bytes, ready to register.
+pub(super) struct FontFile {
+    pub(super) bytes: Arc<Vec<u8>>,
+    pub(super) ascent_ratio: f32,
+    pub(super) sfnt: Option<Arc<Sfnt>>,
+    pub(super) charmap: u16,
+}
+
+impl FontFile {
+    /// `None` for a font with no Unicode charmap, which does not open.
+    pub(super) fn parse(bytes: Vec<u8>) -> Option<Self> {
+        let bytes = Arc::new(bytes);
+        Some(Self {
+            charmap: unicode_charmap(&bytes)?,
+            ascent_ratio: hhea_ascent_ratio(&bytes).unwrap_or(0.794),
+            sfnt: Sfnt::parse(bytes.clone()).map(Arc::new),
+            bytes,
+        })
+    }
+}
+
+/// The archives' copies of [`CLIENT_FONTS`], read on their own threads while the app is built: a
+/// patch archive's replacements run to tens of megabytes.
+#[derive(bevy::prelude::Resource)]
+pub(super) struct FontsAhead(Vec<(&'static str, JoinHandle<Option<FontFile>>)>);
+
+impl FontsAhead {
+    /// `None` with no install, or an archive that will not open: the engine reports that itself.
+    pub(super) fn start() -> Option<Self> {
+        let data = benilla_formats::wow_data()?;
+        let chain = benilla_formats::open_chain(&data).ok()?;
+        let read = |&path: &&'static str| {
+            let archive = chain.archive_for(path).ok()?;
+            let read = move || FontFile::parse(archive.read_file(path).ok()?);
+            let thread = thread::Builder::new().name("client-font".into());
+            Some((path, thread.spawn(read).ok()?))
+        };
+        Some(Self(CLIENT_FONTS.iter().filter_map(read).collect()))
+    }
+
+    /// The archives' copy of `path`; `None` when it is not here or did not read.
+    pub(super) fn take(&mut self, path: &str) -> Option<FontFile> {
+        let at = self.0.iter().position(|(name, _)| *name == path)?;
+        self.0.swap_remove(at).1.join().ok()?
+    }
+}
 
 /// The face's ascender as a fraction of the em, `hhea.asc / (hhea.asc + |hhea.desc|)`, off the raw
 /// sfnt bytes. The reference puts the baseline at `cellTop + round(em · ratio)` (`[CGxFont+0x17c]`,
@@ -79,12 +131,11 @@ pub(super) struct Registered {
 /// Register a raw TTF into `font_system`'s database, named by what the loaded face says.
 pub(super) fn register_font(
     font_system: &mut FontSystem,
-    bytes: Vec<u8>,
+    bytes: Arc<Vec<u8>>,
 ) -> anyhow::Result<Registered> {
-    let source = fontdb::Source::Binary(
-        std::sync::Arc::new(bytes) as std::sync::Arc<dyn AsRef<[u8]> + Sync + Send>
-    );
-    let ids = font_system.db_mut().load_font_source(source);
+    let ids = font_system
+        .db_mut()
+        .load_font_source(fontdb::Source::Binary(bytes));
     let id = *ids
         .first()
         .ok_or_else(|| anyhow::anyhow!("font source produced no faces (not a valid TTF?)"))?;

@@ -17,7 +17,7 @@ use bevy::window::PrimaryWindow;
 
 use benilla_assets::WorldAssets;
 
-use super::{TextEngine, UiFontAtlas};
+use super::{FontsAhead, TextEngine, UiFontAtlas};
 use crate::ui_text::pack::CellUpload;
 
 /// Cells rasterized this frame, waiting for the render world.
@@ -43,6 +43,9 @@ impl Plugin for UiTextPlugin {
         // It runs at `Startup` too, so the stock glue's first screen, built then, measures its text
         // inline as the reference's does: `AccountLogin_ShowUserAgreements` sizes the agreement
         // header off `TOSFrameTitle:GetWidth()` in that show.
+        if let Some(ahead) = FontsAhead::start() {
+            app.insert_resource(ahead);
+        }
         app.init_resource::<GlyphUploadQueue>()
             .add_systems(
                 Startup,
@@ -72,6 +75,7 @@ fn init(
     images: Res<Assets<Image>>,
     windows: Query<&Window, With<PrimaryWindow>>,
     existing: Option<Res<UiFontAtlas>>,
+    mut ahead: Option<ResMut<FontsAhead>>,
 ) {
     if existing.is_some() {
         return;
@@ -79,9 +83,11 @@ fn init(
     let (Some(world_assets), Ok(window)) = (world_assets, windows.single()) else {
         return;
     };
-    let Some(engine) = TextEngine::load(&world_assets, &images, window.scale_factor()) else {
+    let (dpi, ahead) = (window.scale_factor(), ahead.as_deref_mut());
+    let Some(engine) = TextEngine::load(&world_assets, &images, dpi, ahead) else {
         return;
     };
+    commands.remove_resource::<FontsAhead>();
     commands.insert_resource(UiFontAtlas {
         engine: Arc::new(Mutex::new(engine)),
         generation: 0,

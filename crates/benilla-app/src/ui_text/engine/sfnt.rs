@@ -6,6 +6,7 @@
 //! pixel short.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use benilla_ui::fast_map::FastHashMap;
 
@@ -53,7 +54,8 @@ impl Outline26 {
 
 /// The tables a glyph's metrics come off, located once per face.
 pub(super) struct Sfnt {
-    data: Vec<u8>,
+    /// The font file, shared with the shaper's database.
+    data: Arc<Vec<u8>>,
     upem: u16,
     n_hmetrics: u16,
     num_glyphs: u16,
@@ -81,7 +83,7 @@ fn be32(d: &[u8], at: usize) -> Option<u32> {
 
 impl Sfnt {
     /// Locate the tables; `None` for a font that is not TrueType-outlined.
-    pub(super) fn parse(data: Vec<u8>) -> Option<Self> {
+    pub(super) fn parse(data: Arc<Vec<u8>>) -> Option<Self> {
         let d = &data[..];
         let num = usize::from(be16(d, 4)?);
         let mut table = HashMap::new();
