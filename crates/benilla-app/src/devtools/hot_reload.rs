@@ -1,14 +1,14 @@
 //! Hot reload: an edited `.lua` file of a loaded addon, or of benilla's own layer, takes effect in
 //! the running UI, its functions swapped into the live closures (`benilla_lua::reload`), state and
 //! registrations kept; an edited handler body in one of their `.xml` files is swapped into the
-//! frames running it. Each file is checked about twice a second, a slice of them each frame; each
-//! reload is reported in the chat frame.
+//! frames running it. The files are checked about once a second, off the main thread; each reload
+//! is reported in the chat frame.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::SystemTime;
 
+use benilla_ui::mlua::benilla_lua::proto::Bytes;
 use benilla_ui::mlua::benilla_lua::reload::{top_level_changed, Report};
 use benilla_ui::mlua::{ObjectLike, Table};
 use benilla_ui::script::UiScript;
@@ -20,44 +20,39 @@ const POLL_SECS: f32 = 1.0;
 /// Reloads the profiler panel lists.
 pub(super) const LOG_LINES: usize = 6;
 
-/// Background `stat` state moved onto [`IoTaskPool`] during each scan and returned when finished.
+/// A chunk name of each source id; `None` for a freed one.
+type Sources = Vec<Option<Vec<u8>>>;
+
+/// What is watched, for one VM session: a scan takes it to [`IoTaskPool`] and hands it back.
 #[derive(Default)]
-struct ScanState {
-    session: u64,
-    mtimes: HashMap<PathBuf, SystemTime>,
-}
-
-struct ScanOutput {
-    state: ScanState,
-    changed: Vec<(Option<usize>, PathBuf)>,
-    new_ran: Vec<(PathBuf, Vec<u8>)>,
-}
-
-#[derive(Resource, Default)]
-pub(crate) struct HotReload {
-    /// The VM session the files below were read from.
-    session: u64,
-    /// Each source id's file on disk, for a chunk the loader read from the addon folder, as of
-    /// source epoch `epoch` (`Heap::sources_epoch`): a freed slot may hold another chunk later.
-    files: Vec<Option<PathBuf>>,
-    epoch: u64,
+struct Watched {
     /// Each chunk name's file, resolved once.
-    resolved: HashMap<Box<[u8]>, Option<PathBuf>>,
+    resolved: HashMap<Vec<u8>, Option<PathBuf>>,
     /// Every watched file: a `.lua` file by the source id the VM loaded it as, or an `.xml` file.
-    /// Shared cheaply via `Arc` with the background [`IoTaskPool`] scanner.
-    watch: Arc<[(Option<usize>, PathBuf)]>,
-    /// Owned between background scans; moved into `scan_task` while a scan is in flight.
-    scan_state: Option<ScanState>,
-    /// In-flight background `std::fs::metadata` scan on [`IoTaskPool`].
-    scan_task: Option<Task<ScanOutput>>,
+    files: Vec<(Option<usize>, PathBuf)>,
+    mtimes: HashMap<PathBuf, SystemTime>,
     /// Each watched `.lua` file's text when first seen, the one its top level ran: an edit of the
     /// top level is told apart from it.
     ran: HashMap<PathBuf, Vec<u8>>,
     /// Each watched `.xml` file's addon and its text as last read: an edited handler's old body
     /// is what finds the frames running it.
     xml: HashMap<PathBuf, (String, String)>,
-    /// The folders whose `.xml` files are watched, each walked once a VM session.
+    /// The folders whose `.xml` files are watched, each walked once.
     walked: HashSet<PathBuf>,
+}
+
+/// The files a scan found edited, each as [`Watched::files`] lists it.
+type Changed = Vec<(Option<usize>, PathBuf)>;
+
+#[derive(Resource, Default)]
+pub(crate) struct HotReload {
+    /// The VM session `watched` is of.
+    session: u64,
+    /// The source epoch (`Heap::sources_epoch`) `watched` lists the files of.
+    epoch: Option<u64>,
+    /// Owned between scans.
+    watched: Watched,
+    scan: Option<Task<(Watched, Changed)>>,
     next_poll: f32,
     /// The latest reloads, newest last: the time, the line and whether it applied.
     pub(super) log: VecDeque<(f32, String, bool)>,
@@ -68,157 +63,168 @@ pub(super) fn poll(
     mut hosted_vm: crate::script_calls::HostedVm,
     mut hr: ResMut<HotReload>,
 ) {
+    let now = time.elapsed_secs();
+    if hr.scan.is_none() && now < hr.next_poll {
+        return;
+    }
     let Some(root) = crate::ui_script::addons::root() else {
         return;
     };
     let hr = &mut *hr;
-    let now = time.elapsed_secs();
-
-    // Non-blocking check on an in-flight off-thread scan (~0.2 us on steady frames).
-    if let Some(task) = hr.scan_task.as_mut() {
-        let Some(out) = block_on(future::poll_once(task)) else {
+    if let Some(task) = hr.scan.as_mut() {
+        let Some((watched, changed)) = block_on(future::poll_once(task)) else {
             return;
         };
-        hr.scan_task = None;
+        hr.scan = None;
+        hr.watched = watched;
         hr.next_poll = now + POLL_SECS;
-        if out.state.session == hr.session {
-            hr.scan_state = Some(out.state);
-            for (path, text) in out.new_ran {
-                hr.ran.insert(path, text);
-            }
-            if !out.changed.is_empty() {
-                hosted_vm.run(|script| {
-                    let Some(script) = script else {
-                        return;
-                    };
-                    if hr.session != script.session() {
-                        return;
-                    }
-                    for (id, path) in out.changed {
-                        let (line, ok) = match id {
-                            Some(id) => reload(script, &root, id, &path, hr.ran.get(&path)),
-                            None => reload_xml(script, &root, &path, &mut hr.xml),
-                        };
-                        info!("devtools: {line}");
-                        chat(script, &line, ok);
-                        hr.log.push_back((now, line, ok));
-                        while hr.log.len() > LOG_LINES {
-                            hr.log.pop_front();
-                        }
-                    }
-                });
-            }
+        if changed.is_empty() {
+            return;
         }
+        hosted_vm.run(|script| {
+            let Some(script) = script.filter(|s| s.session() == hr.session) else {
+                return;
+            };
+            for (id, path) in changed {
+                let (line, ok) = match id {
+                    Some(id) => reload(script, &root, id, &path, hr.watched.ran.get(&path)),
+                    None => reload_xml(script, &root, &path, &mut hr.watched.xml),
+                };
+                info!("devtools: {line}");
+                chat(script, &line, ok);
+                hr.log.push_back((now, line, ok));
+                while hr.log.len() > LOG_LINES {
+                    hr.log.pop_front();
+                }
+            }
+        });
         return;
     }
 
-    if !hr.watch.is_empty() && now < hr.next_poll {
-        return;
-    }
-
-    // Refresh the watch list at `POLL_SECS` cadence (or on first frame), then hand all
-    // `std::fs::metadata` / initial-read I/O to `IoTaskPool` so the main thread never stats files.
+    hr.next_poll = now + POLL_SECS;
+    let mut sources = None;
     hosted_vm.run(|script| {
         let Some(script) = script else {
             return;
         };
         if hr.session != script.session() {
             hr.session = script.session();
-            hr.files.clear();
-            hr.epoch = u64::MAX;
-            hr.watch = Arc::from([]);
-            hr.scan_state = Some(ScanState {
-                session: hr.session,
-                mtimes: HashMap::new(),
-            });
-            hr.ran.clear();
-            hr.xml.clear();
-            hr.walked.clear();
-            hr.next_poll = 0.0;
+            hr.epoch = None;
+            hr.watched = Watched::default();
         }
-        if now >= hr.next_poll {
-            refresh(hr, script, &root);
-        }
+        sources = script.lua().with_vm(|vm| {
+            let epoch = Some(vm.heap.sources_epoch());
+            if hr.epoch == epoch {
+                return None;
+            }
+            hr.epoch = epoch;
+            let name = |n: &Option<_>| n.as_ref().map(|n: &Bytes| n.to_vec());
+            Some(vm.heap.sources.iter().map(name).collect::<Sources>())
+        });
     });
-    if hr.watch.is_empty() {
-        hr.next_poll = now + POLL_SECS;
-        return;
+    if sources.is_some() || !hr.watched.files.is_empty() {
+        hr.start_scan(sources, root);
     }
-    let state = hr.scan_state.take().unwrap_or_else(|| ScanState {
-        session: hr.session,
-        mtimes: HashMap::new(),
-    });
-    let watch = Arc::clone(&hr.watch);
-    hr.scan_task = Some(IoTaskPool::get().spawn(async move { scan_watch(state, &watch) }));
 }
 
-/// Off-thread pass over every watched file: checks mtimes and records first-seen `.lua` chunks.
-fn scan_watch(mut state: ScanState, watch: &[(Option<usize>, PathBuf)]) -> ScanOutput {
-    let mut changed = Vec::new();
-    let mut new_ran = Vec::new();
-    for (id, path) in watch {
-        let Ok(t) = std::fs::metadata(path).and_then(|m| m.modified()) else {
-            continue;
-        };
-        if let Some(slot) = state.mtimes.get_mut(path.as_path()) {
-            if *slot != t {
-                *slot = t;
-                changed.push((*id, path.clone()));
+impl HotReload {
+    /// Scan on [`IoTaskPool`], watching the files of `sources` first when the VM's list moved.
+    fn start_scan(&mut self, sources: Option<Sources>, root: PathBuf) {
+        let mut watched = std::mem::take(&mut self.watched);
+        self.scan = Some(IoTaskPool::get().spawn(async move {
+            if let Some(sources) = sources {
+                let layer = crate::run_mode::dev_source_dir().map(|d| d.join("assets/ui"));
+                watched.list(&sources, &root, layer.as_deref());
             }
-        } else {
-            // A file first seen is recorded, not reloaded.
-            state.mtimes.insert(path.clone(), t);
+            let changed = watched.scan();
+            (watched, changed)
+        }));
+    }
+}
+
+impl Watched {
+    /// Check every watched file's mtime. A file first seen is recorded, not reloaded.
+    fn scan(&mut self) -> Changed {
+        let mut changed = Vec::new();
+        for (id, path) in &self.files {
+            let Ok(t) = std::fs::metadata(path).and_then(|m| m.modified()) else {
+                continue;
+            };
+            if let Some(slot) = self.mtimes.get_mut(path.as_path()) {
+                if *slot != t {
+                    *slot = t;
+                    changed.push((*id, path.clone()));
+                }
+                continue;
+            }
+            self.mtimes.insert(path.clone(), t);
             if id.is_some() {
                 if let Ok(bytes) = std::fs::read(path) {
                     let text = benilla_ui::source::chunk(&bytes).to_vec();
-                    new_ran.push((path.clone(), text));
+                    self.ran.insert(path.clone(), text);
                 }
             }
         }
+        changed
     }
-    ScanOutput {
-        state,
-        changed,
-        new_ran,
-    }
-}
 
-/// Read the VM's list of loaded chunks again when it moved, and with it the watch list.
-fn refresh(hr: &mut HotReload, script: &UiScript, root: &Path) {
-    let layer = crate::run_mode::dev_source_dir().map(|d| d.join("assets/ui"));
-    let moved = script.lua().with_vm(|vm| {
-        let heap = &vm.heap;
-        if hr.epoch == heap.sources_epoch() {
-            return false;
+    /// Watch the files `sources` were read from, and the `.xml` files beside them.
+    fn list(&mut self, sources: &Sources, root: &Path, layer: Option<&Path>) {
+        self.files.clear();
+        for (id, name) in sources.iter().enumerate() {
+            let Some(name) = name else { continue };
+            let file = self
+                .resolved
+                .entry(name.clone())
+                .or_insert_with(|| file_of(root, layer, &String::from_utf8_lossy(name)));
+            if let Some(path) = file {
+                self.files.push((Some(id), path.clone()));
+            }
         }
-        hr.epoch = heap.sources_epoch();
-        let resolved = &mut hr.resolved;
-        hr.files = heap
-            .sources
-            .iter()
-            .map(|name| {
-                let name = name.as_ref()?;
-                if let Some(p) = resolved.get(&name[..]) {
-                    return p.clone();
-                }
-                let p = file_of(root, layer.as_deref(), &String::from_utf8_lossy(name));
-                resolved.insert(Box::from(&name[..]), p.clone());
-                p
-            })
-            .collect();
-        true
-    });
-    if !moved {
-        return;
+        self.watch_xml(root, layer);
+        self.files
+            .extend(self.xml.keys().map(|path| (None, path.clone())));
     }
-    watch_xml(hr, root, layer.as_deref());
-    let lua = hr
-        .files
-        .iter()
-        .enumerate()
-        .filter_map(|(id, p)| Some((Some(id), p.clone()?)));
-    let xml = hr.xml.keys().map(|p| (None, p.clone()));
-    hr.watch = Arc::from(lua.chain(xml).collect::<Vec<_>>());
+
+    /// Watch every `.xml` file under the folder of each addon a watched `.lua` file is in, and
+    /// under the layer's, each folder walked once: its text is read now, the old text of a later
+    /// edit.
+    fn watch_xml(&mut self, root: &Path, layer: Option<&Path>) {
+        let mut dirs: Vec<(String, PathBuf)> = Vec::new();
+        for (_, path) in &self.files {
+            let dir = if let Some(l) = layer.filter(|l| path.starts_with(l)) {
+                ("benilla".to_string(), l.to_path_buf())
+            } else if let Ok(rel) = path.strip_prefix(root) {
+                let Some(folder) = rel.components().next() else {
+                    continue;
+                };
+                let folder = folder.as_os_str().to_string_lossy().into_owned();
+                (folder.clone(), root.join(folder))
+            } else {
+                continue;
+            };
+            if !dirs.contains(&dir) {
+                dirs.push(dir);
+            }
+        }
+        for (addon, dir) in dirs {
+            if !self.walked.insert(dir.clone()) {
+                continue;
+            }
+            let mut found = Vec::new();
+            walk_xml(&dir, &mut found);
+            for path in found {
+                if self.xml.contains_key(&path) {
+                    continue;
+                }
+                let Ok(bytes) = std::fs::read(&path) else {
+                    continue;
+                };
+                let text = benilla_ui::source::decode(&bytes).into_owned();
+                self.xml.insert(path, (addon.clone(), text));
+            }
+        }
+    }
 }
 
 /// The file a chunk was read from: the loader names it `@Interface\AddOns\<Folder>\<file>`, in
@@ -233,54 +239,6 @@ fn file_of(root: &Path, layer: Option<&Path>, chunk: &str) -> Option<PathBuf> {
     let file = rel.strip_prefix("Interface\\AddOns\\benilla\\")?;
     let p = layer?.join(file.replace('\\', "/"));
     p.is_file().then_some(p)
-}
-
-/// Watch every `.xml` file under the folder of each addon a watched `.lua` file is in, and under
-/// the layer's, each folder walked once: its text is read now, the old text of a later edit.
-fn watch_xml(hr: &mut HotReload, root: &Path, layer: Option<&Path>) {
-    let mut dirs: Vec<(String, PathBuf)> = Vec::new();
-    for path in hr.files.iter().flatten() {
-        let dir = if let Some(l) = layer.filter(|l| path.starts_with(l)) {
-            ("benilla".to_string(), l.to_path_buf())
-        } else if let Ok(rel) = path.strip_prefix(root) {
-            let Some(folder) = rel.components().next() else {
-                continue;
-            };
-            let folder = folder.as_os_str().to_string_lossy().into_owned();
-            (folder.clone(), root.join(folder))
-        } else {
-            continue;
-        };
-        if !dirs.contains(&dir) {
-            dirs.push(dir);
-        }
-    }
-    for (addon, dir) in dirs {
-        if !hr.walked.insert(dir.clone()) {
-            continue;
-        }
-        let mut found = Vec::new();
-        walk_xml(&dir, &mut found);
-        for path in found {
-            if hr.xml.contains_key(&path) {
-                continue;
-            }
-            let Ok(bytes) = std::fs::read(&path) else {
-                continue;
-            };
-            let text = benilla_ui::source::decode(&bytes).into_owned();
-            if let Ok(t) = std::fs::metadata(&path).and_then(|m| m.modified()) {
-                hr.scan_state
-                    .get_or_insert_with(|| ScanState {
-                        session: hr.session,
-                        mtimes: HashMap::new(),
-                    })
-                    .mtimes
-                    .insert(path.clone(), t);
-            }
-            hr.xml.insert(path, (addon.clone(), text));
-        }
-    }
 }
 
 fn walk_xml(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -515,44 +473,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn scan_watch_records_first_seen_and_detects_later_mtime_change() {
-        let dir = std::env::temp_dir().join(format!(
-            "benilla_hot_reload_test_{}_{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let lua_path = dir.join("a.lua");
-        std::fs::write(&lua_path, b"local x = 1\n").unwrap();
-        let watch = vec![(Some(3), lua_path.clone())];
+    fn a_scan_records_a_file_first_seen_and_reports_it_once_edited() {
+        let root = std::env::temp_dir().join(format!("benilla-hot-reload-{}", std::process::id()));
+        let addon = root.join("Tool");
+        std::fs::create_dir_all(&addon).unwrap();
+        let (lua, xml) = (addon.join("a.lua"), addon.join("a.xml"));
+        std::fs::write(&lua, b"local x = 1\n").unwrap();
+        std::fs::write(&xml, b"<Ui/>").unwrap();
+        let sources = vec![
+            None,
+            Some(b"(chunk)".to_vec()),
+            Some(b"@Interface\\AddOns\\Tool\\A.lua".to_vec()),
+        ];
 
-        let out1 = scan_watch(
-            ScanState {
-                session: 1,
-                mtimes: HashMap::new(),
-            },
-            &watch,
-        );
-        assert!(out1.changed.is_empty(), "first scan records without reloading");
-        assert_eq!(out1.new_ran.len(), 1);
-        assert_eq!(out1.new_ran[0].0, lua_path);
-        assert_eq!(out1.new_ran[0].1, b"local x = 1\n");
+        let mut watched = Watched::default();
+        watched.list(&sources, &root, None);
+        assert_eq!(watched.files, [(Some(2), lua.clone()), (None, xml.clone())]);
+        assert_eq!(watched.xml[&xml], ("Tool".into(), "<Ui/>".into()));
+        assert!(watched.scan().is_empty(), "first seen");
+        assert_eq!(watched.ran[&lua], b"local x = 1\n");
+        assert!(watched.scan().is_empty(), "unchanged");
 
-        let out2 = scan_watch(out1.state, &watch);
-        assert!(out2.changed.is_empty(), "unchanged mtime produces no reload");
-        assert!(out2.new_ran.is_empty());
-
-        // Simulate a modified mtime on disk by shifting the recorded mtime backwards.
-        let mut state = out2.state;
-        let past = state.mtimes[&lua_path] - std::time::Duration::from_secs(5);
-        state.mtimes.insert(lua_path.clone(), past);
-        let out3 = scan_watch(state, &watch);
-        assert_eq!(out3.changed, vec![(Some(3), lua_path.clone())]);
-
-        let _ = std::fs::remove_dir_all(&dir);
+        for path in [&lua, &xml] {
+            *watched.mtimes.get_mut(path).unwrap() -= std::time::Duration::from_secs(5);
+        }
+        assert_eq!(watched.scan(), watched.files, "both edited");
+        assert!(watched.scan().is_empty(), "reported once");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
