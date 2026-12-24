@@ -222,8 +222,10 @@ impl<T: SavedCache> Session<T> {
     /// A fresh client process logging in on `realm`: the store starts empty and the realm's file
     /// is loaded.
     fn start(realm: &str) -> Self {
+        IoTaskPool::get_or_init(bevy::tasks::TaskPool::new);
         let mut app = App::new();
         app.insert_resource(roster(realm))
+            .init_resource::<Time>()
             .init_resource::<T>()
             .init_resource::<WdbFile<T>>();
         app.world_mut()
@@ -248,10 +250,9 @@ impl<T: SavedCache> Session<T> {
 
     /// A debounced write between frames.
     fn save(&mut self) {
-        self.app
-            .world_mut()
-            .run_system_once(save_on_exit::<T>)
-            .expect("the write runs");
+        let world = self.app.world_mut();
+        world.resource_mut::<WdbFile<T>>().since_save = SAVE_DEBOUNCE;
+        world.run_system_once(save::<T>).expect("the write runs");
     }
 
     /// The process exits.
@@ -607,6 +608,46 @@ fn bytes_that_land_after_a_write_still_reach_the_file() {
         .world_mut()
         .resource_mut::<WdbFile<NameCache>>()
         .keep(body);
+    first.exit();
+
+    let mut next = Session::<NameCache>::start("R");
+    assert!(next.store().creature_record(CREATURE).is_some());
+}
+
+/// The exit waits for the write under way, even with nothing left to write itself.
+#[test]
+fn the_exit_waits_for_the_write_under_way() {
+    let _home = Home::new("under-way");
+    let mut first = Session::<NameCache>::start("R");
+    first.answer(creature_answer(CREATURE));
+    first.save();
+    let file = first.app.world().resource::<WdbFile<NameCache>>();
+    assert!(
+        file.writing.is_some(),
+        "the debounced write is off the frame"
+    );
+    first.exit();
+
+    let mut next = Session::<NameCache>::start("R");
+    assert!(next.store().creature_record(CREATURE).is_some());
+}
+
+/// A write the disk refused is made again once it can be.
+#[test]
+fn a_failed_write_is_made_again() {
+    let home = Home::new("refused");
+    let mut first = Session::<NameCache>::start("R");
+    first.answer(creature_answer(CREATURE));
+    // A file where the state folder belongs.
+    std::fs::write(&home.dir, "").unwrap();
+    first.save();
+    first
+        .app
+        .world_mut()
+        .resource_mut::<WdbFile<NameCache>>()
+        .settle();
+    std::fs::remove_file(&home.dir).unwrap();
+    first.save();
     first.exit();
 
     let mut next = Session::<NameCache>::start("R");

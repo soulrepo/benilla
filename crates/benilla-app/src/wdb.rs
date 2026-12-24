@@ -47,6 +47,7 @@ use std::path::PathBuf;
 use benilla_protocol::messages::opcode;
 use benilla_protocol::{SessionEvent, SessionEventKind};
 use bevy::prelude::*;
+use bevy::tasks::{block_on, IoTaskPool, Task};
 
 use crate::death::DeathNet;
 use crate::glue_session::roster::Roster;
@@ -480,6 +481,8 @@ pub(crate) struct WdbFile<T> {
     /// Bytes have landed since the last write, which the generation does not count.
     dirty: bool,
     since_save: f32,
+    /// The write under way off the frame: the disk's confirmation takes a frame's time or more.
+    writing: Option<Task<std::io::Result<()>>>,
     _store: PhantomData<T>,
 }
 
@@ -492,6 +495,7 @@ impl<T> Default for WdbFile<T> {
             saved: 0,
             dirty: false,
             since_save: 0.0,
+            writing: None,
             _store: PhantomData,
         }
     }
@@ -514,6 +518,26 @@ impl<T> WdbFile<T> {
             self.bodies.insert(key, body);
         }
         self.dirty = true;
+    }
+
+    /// Waits out the write under way, if any. One that failed leaves the store to write again.
+    fn settle(&mut self) {
+        if let Some(write) = self.writing.take() {
+            self.wrote(block_on(write));
+        }
+    }
+
+    fn wrote(&mut self, result: std::io::Result<()>) {
+        let Some(path) = self.path.as_ref() else {
+            return;
+        };
+        match result {
+            Ok(()) => debug!("wdb: wrote {}", path.display()),
+            Err(e) => {
+                warn!("wdb: cannot write {}: {e}", path.display());
+                self.dirty = true;
+            }
+        }
     }
 }
 
@@ -572,43 +596,51 @@ fn load<T: SavedCache>(roster: Res<Roster>, mut file: ResMut<WdbFile<T>>, mut ca
     debug!("wdb: loaded {n} {} records for {realm}", T::FILE);
 }
 
-/// Writes the store when its records have changed and the debounce has elapsed.
+/// Writes the store off the frame when its records have changed and the debounce has elapsed.
 fn save<T: SavedCache>(time: Res<Time>, mut file: ResMut<WdbFile<T>>, cache: Res<T>) {
     file.since_save += time.delta_secs();
-    if file.since_save < SAVE_DEBOUNCE {
+    if file.since_save < SAVE_DEBOUNCE || file.writing.as_ref().is_some_and(|w| !w.is_finished()) {
         return;
     }
     file.since_save = 0.0;
-    write_now(&mut file, &cache);
+    file.settle();
+    if let Some((path, bytes)) = unsaved(&mut file, &*cache) {
+        file.writing = Some(
+            IoTaskPool::get()
+                .spawn(async move { crate::local_state::write_atomic_bytes(&path, &bytes) }),
+        );
+    }
 }
 
 /// The exit write, regardless of the debounce.
 fn save_on_exit<T: SavedCache>(mut file: ResMut<WdbFile<T>>, cache: Res<T>) {
-    write_now(&mut file, &cache);
+    write_now(&mut file, &*cache);
 }
 
+/// Writes the store before returning, after the write under way: both go through one `.tmp`.
 fn write_now<T: SavedCache>(file: &mut WdbFile<T>, cache: &T) {
+    file.settle();
+    if let Some((path, bytes)) = unsaved(file, cache) {
+        file.wrote(crate::local_state::write_atomic_bytes(&path, &bytes));
+    }
+}
+
+/// The store's file as it should now stand, marked saved; `None` when nothing has changed.
+fn unsaved<T: SavedCache>(file: &mut WdbFile<T>, cache: &T) -> Option<(PathBuf, Vec<u8>)> {
     let generation = cache.store().generation();
     if generation == file.saved && !file.dirty {
-        return;
+        return None;
     }
-    let (Some(path), Some(realm)) = (file.path.as_ref(), file.realm.as_ref()) else {
-        return;
-    };
+    let (path, realm) = (file.path.clone()?, file.realm.as_ref()?);
     let mut keys: Vec<u32> = cache.store().iter().map(|(&k, _)| k).collect();
     keys.sort_unstable();
     let entries = keys
         .into_iter()
         .filter_map(|k| file.bodies.get(&k).map(|b| (k, b.as_slice())));
     let bytes = encode(T::TAG, realm, entries);
-    match crate::local_state::write_atomic_bytes(path, &bytes) {
-        Ok(()) => {
-            file.saved = generation;
-            file.dirty = false;
-            debug!("wdb: wrote {}", path.display());
-        }
-        Err(e) => warn!("wdb: cannot write {}: {e}", path.display()),
-    }
+    file.saved = generation;
+    file.dirty = false;
+    Some((path, bytes))
 }
 
 /// The header's locale, the client's locale tag as each `.wdb` header carries it (`[0xc2a2a4]`,
