@@ -460,3 +460,66 @@ fn setglobal_sets_the_top_value_as_the_clients() {
         ["ni", "idx"]
     );
 }
+
+/// `lmemfind`: a plain search answers the first place the pattern's bytes stand, whatever the
+/// lengths, the start and the bytes.
+#[test]
+fn a_plain_find_answers_the_first_occurrence() {
+    let mut seed = 1u32;
+    let mut next = |n: u32| {
+        seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+        (seed >> 16) % n
+    };
+    let mut vm = benilla_lua::new_state();
+    let lua = |b: &[u8]| -> String { b.iter().map(|c| format!("\\{c:03}")).collect() };
+    for _ in 0..4000 {
+        let mut bytes = |n: u32| -> Vec<u8> {
+            let n = next(n);
+            (0..n)
+                .map(|_| [b'a', b'a', b'b', 0, 0xff][next(5) as usize])
+                .collect()
+        };
+        let (s, p) = (bytes(70), bytes(5));
+        let init = next(80) as usize + 1;
+        let from = (init - 1).min(s.len());
+        let want = (from..=s.len()).find(|&i| s[i..].starts_with(&p));
+        let want = want.map_or("nil".into(), |i| format!("{} {}", i + 1, i + p.len()));
+        for plain in ["true", "false"] {
+            let src = format!(
+                "local a, b = string.find(\"{}\", \"{}\", {init}, {plain}) \
+                 return a and a .. ' ' .. b or 'nil'",
+                lua(&s),
+                lua(&p)
+            );
+            let got = vm.exec(src.as_bytes(), b"=t").map(|v| vm.display(v[0]));
+            assert_eq!(got.ok().as_ref(), Some(&want), "{src}");
+        }
+    }
+}
+
+/// A pattern that begins with a literal byte answers as the same pattern with that byte written
+/// as a set.
+#[test]
+fn a_pattern_from_a_literal_byte_answers_as_from_a_set() {
+    let subjects = ["", "a", "xxaab", "b a1 a22 aab", "aaaa", "x.a.a%"];
+    let tails = [
+        "", "+", "*", "?", "-b", "%d+", "(%d*)", "()", ".", "$", "b*", "[ab]", "%d*()", "%f",
+    ];
+    for s in subjects {
+        for tail in tails {
+            for init in 1..8 {
+                let all = |head: &str| {
+                    ok(&format!(
+                        r#"local t = {{}}
+                        local function put(...) for i = 1, arg.n do t[table.getn(t) + 1] = tostring(arg[i]) end end
+                        put(pcall(string.find, "{s}", "{head}{tail}", {init}))
+                        put(pcall(function() for x, y in string.gfind("{s}", "{head}{tail}") do put(x, y) end end))
+                        return table.concat(t, "|")"#
+                    ))
+                };
+                assert_eq!(all("a"), all("[a]"), "{s:?} a{tail} from {init}");
+                assert_eq!(all("%."), all("[.]"), "{s:?} %.{tail} from {init}");
+            }
+        }
+    }
+}

@@ -4,7 +4,7 @@
 
 use crate::api::R;
 use crate::cfmt::{self, Spec};
-use crate::value::{Value, V};
+use crate::value::{StrRef, Value, V};
 use crate::vm::{LuaError, Vm};
 
 pub fn open(vm: &mut Vm) {
@@ -764,8 +764,6 @@ fn pat_err(vm: &mut Vm, e: PatErr) -> LuaError {
     vm.error_at(1, e.0)
 }
 
-/// The pattern as 5.0 reads it: up to its first NUL, then a NUL.
-/// The pattern as 5.0's matcher reads it, a C string: up to its first NUL, then one.
 /// The byte a match of `pat` from `p` must start with, when its first item is one literal byte
 /// that must occur (no `*`, `?` or `-` after it): `do_match` returns no match at once at any
 /// position without it, before it reads the rest of the pattern, so skipping such positions
@@ -789,6 +787,7 @@ fn first_literal(pat: &[u8], p: usize) -> Option<u8> {
     }
 }
 
+/// The pattern as 5.0's matcher reads it, a C string: up to its first NUL, then one.
 fn c_pattern(p: &[u8], out: &mut Vec<u8>) {
     out.clear();
     out.extend_from_slice(&p[..p.iter().position(|&b| b == 0).unwrap_or(p.len())]);
@@ -805,16 +804,55 @@ fn new_state<'a>(vm: &Vm, src: &'a [u8], pat: &'a [u8]) -> MatchState<'a> {
     }
 }
 
-// The pattern functions copy the subject and pattern out of the heap (a match calls back into
-// the VM); the copies go into buffers the VM keeps, not fresh allocations.
-fn find(vm: &mut Vm, nargs: usize) -> R<usize> {
-    let mut b = vm.take_bufs::<3>();
-    let r = find_in(vm, nargs, &mut b);
-    vm.give_bufs(b);
-    r
+/// Whether `pat` holds one of `SPECIALS` before its first NUL.
+fn has_specials(pat: &[u8]) -> bool {
+    const KIND: [u8; 256] = {
+        let mut k = [0; 256];
+        let mut i = 0;
+        while i < SPECIALS.len() {
+            k[SPECIALS[i] as usize] = 1;
+            i += 1;
+        }
+        k[0] = 2;
+        k
+    };
+    pat.iter()
+        .map(|&c| KIND[c as usize])
+        .find(|&k| k != 0)
+        .is_some_and(|k| k == 1)
 }
 
-fn find_in(vm: &mut Vm, nargs: usize, [src, pat, cpat]: &mut [Vec<u8>; 3]) -> R<usize> {
+/// Where `pat` first occurs in `hay`.
+fn find_bytes(hay: &[u8], pat: &[u8]) -> Option<usize> {
+    const N: usize = 16;
+    let (Some(&first), Some(&last)) = (pat.first(), pat.last()) else {
+        return Some(0);
+    };
+    // The positions a match can start at, and the byte its last one would be at.
+    let starts = &hay[..(hay.len() + 1).checked_sub(pat.len())?];
+    let ends = &hay[pat.len() - 1..];
+    let at = |i: usize| hay[i..i + pat.len()] == *pat;
+    let (a, a_rest) = starts.as_chunks::<N>();
+    let (b, b_rest) = ends.as_chunks::<N>();
+    for (k, (a, b)) in a.iter().zip(b).enumerate() {
+        let hit: [u8; N] = std::array::from_fn(|i| u8::from((a[i] == first) & (b[i] == last)));
+        // One bit in each byte that is a candidate, the first position lowest.
+        let mut hits = u128::from_le_bytes(hit);
+        while hits != 0 {
+            let i = k * N + hits.trailing_zeros() as usize / 8;
+            if at(i) {
+                return Some(i);
+            }
+            hits &= hits - 1;
+        }
+    }
+    let done = a.len() * N;
+    (0..a_rest.len())
+        .find(|&i| a_rest[i] == first && b_rest[i] == last && at(done + i))
+        .map(|i| done + i)
+}
+
+fn find(vm: &mut Vm, nargs: usize) -> R<usize> {
     let s = vm.check_str(nargs, 1)?;
     let p = vm.check_str(nargs, 2)?;
     let l1 = vm.heap.str(s).len();
@@ -822,28 +860,35 @@ fn find_in(vm: &mut Vm, nargs: usize, [src, pat, cpat]: &mut [Vec<u8>; 3]) -> R<
     // clamp (`0x7fc401`-`0x7fc413`) in 32 bits.
     let init = posrelat(vm.opt_int(nargs, 3, 1)?, l1).wrapping_sub(1);
     let init = if init < 0 { 0 } else { (init as usize).min(l1) };
-    let plain = vm.arg(nargs, 3).truthy();
-    src.extend_from_slice(vm.heap.str(s));
-    pat.extend_from_slice(vm.heap.str(p));
-    c_pattern(pat, cpat);
-    let (src, pat, cpat) = (&src[..], &pat[..], &cpat[..]);
-    if plain || !cpat[..cpat.len() - 1].iter().any(|c| SPECIALS.contains(c)) {
+    let pat = vm.heap.str(p);
+    if vm.arg(nargs, 3).truthy() || !has_specials(pat) {
         // `lmemfind` over the whole pattern, NULs included.
-        let hay = &src[init..];
-        let found = if pat.is_empty() {
-            Some(0)
-        } else if pat.len() > hay.len() {
-            None
-        } else {
-            hay.windows(pat.len()).position(|w| w == pat)
+        let len = pat.len();
+        let Some(i) = find_bytes(&vm.heap.str(s)[init..], pat) else {
+            return Ok(vm.ret1(Value::Nil));
         };
-        if let Some(i) = found {
-            vm.push(Value::Num((init + i + 1) as f64));
-            vm.push(Value::Num((init + i + pat.len()) as f64));
-            return Ok(2);
-        }
-        return Ok(vm.ret1(Value::Nil));
+        vm.push(Value::Num((init + i + 1) as f64));
+        vm.push(Value::Num((init + i + len) as f64));
+        return Ok(2);
     }
+    let mut b = vm.take_bufs::<2>();
+    let r = find_pattern(vm, s, p, init, &mut b);
+    vm.give_bufs(b);
+    r
+}
+
+// The pattern functions copy the subject and pattern out of the heap (a match calls back into
+// the VM); the copies go into buffers the VM keeps, not fresh allocations.
+fn find_pattern(
+    vm: &mut Vm,
+    s: StrRef,
+    p: StrRef,
+    init: usize,
+    [src, cpat]: &mut [Vec<u8>; 2],
+) -> R<usize> {
+    src.extend_from_slice(vm.heap.str(s));
+    c_pattern(vm.heap.str(p), cpat);
+    let (src, cpat) = (&src[..], &cpat[..]);
     let (anchor, start) = if cpat[0] == b'^' {
         (true, 1)
     } else {
@@ -851,7 +896,18 @@ fn find_in(vm: &mut Vm, nargs: usize, [src, pat, cpat]: &mut [Vec<u8>; 3]) -> R<
     };
     let mut ms = new_state(vm, src, cpat);
     let mut s1 = init;
+    let lit = if anchor {
+        None
+    } else {
+        first_literal(cpat, start)
+    };
     loop {
+        if let Some(c) = lit {
+            match src[s1..].iter().position(|&b| b == c) {
+                Some(k) => s1 += k,
+                None => break,
+            }
+        }
         ms.level = 0;
         match ms.do_match(s1, start) {
             Err(e) => return Err(pat_err(vm, e)),
@@ -906,7 +962,14 @@ fn gfind_in(vm: &mut Vm, _nargs: usize, [src, cpat]: &mut [Vec<u8>; 2]) -> R<usi
     let (src, cpat) = (&src[..], &cpat[..]);
     let mut ms = new_state(vm, src, cpat);
     let mut at = pos;
+    let lit = first_literal(cpat, 0);
     while at <= src.len() {
+        if let Some(c) = lit {
+            match src[at..].iter().position(|&b| b == c) {
+                Some(k) => at += k,
+                None => break,
+            }
+        }
         ms.level = 0;
         match ms.do_match(at, 0) {
             Err(e) => return Err(pat_err(vm, e)),
