@@ -160,10 +160,10 @@ pub(crate) struct CvarSteps<'w> {
     views: Option<ResMut<'w, crate::player::camera_view::CameraViews>>,
 }
 
-impl CvarSteps<'_> {
-    /// The registry, absent in a harness without the plugin.
-    pub(crate) fn cvars(&mut self) -> Option<&mut Cvars> {
-        self.cvars.as_deref_mut()
+impl<'w> CvarSteps<'w> {
+    /// The registry, absent in a harness without the plugin; a read leaves it unmarked as changed.
+    pub(crate) fn cvars(&mut self) -> Option<&mut ResMut<'w, Cvars>> {
+        self.cvars.as_mut()
     }
 
     /// Host writes an engine verb makes inside its call (`CVar::Set`, `0x63df50`), each through
@@ -180,9 +180,9 @@ impl CvarSteps<'_> {
 
     /// Take the VM's queued writes into the registry, run each accepted move's callback, then hand
     /// the VM what the registry wrote (a host write, a callback's mirror of a second spelling).
-    /// Read before taking, so a quiet sync never deref-muts the registry.
+    /// Read before taking, so a quiet sync never deref-muts the registry, which marks it changed.
     pub(crate) fn sync(&mut self, script: Option<&mut UiScript>) {
-        let Some(cvars) = self.cvars.as_deref_mut() else {
+        let Some(cvars) = self.cvars.as_mut() else {
             return;
         };
         if let Some(views) = self.views.as_mut().filter(|v| v.owes_active()) {
