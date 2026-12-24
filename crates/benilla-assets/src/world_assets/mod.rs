@@ -525,10 +525,25 @@ pub fn read_loose_or_chain(
     path: &str,
     open: LooseOpen,
 ) -> Option<Vec<u8>> {
-    match loose.find(path, open) {
-        Some(file) => file.read(),
-        None => chain.lock_recover().read(path).ok(),
-    }
+    find_loose_or_chain(chain, loose, path, open)?()
+}
+
+/// [`read_loose_or_chain`] split at the disk: the file is looked up here, `None` for one that is
+/// nowhere, and the closure reads it, on any thread and off the chain's lock.
+pub fn find_loose_or_chain(
+    chain: &Mutex<Chain>,
+    loose: &LooseFiles,
+    path: &str,
+    open: LooseOpen,
+) -> Option<impl FnOnce() -> Option<Vec<u8>> + Send + use<>> {
+    let found = match loose.find(path, open) {
+        Some(file) => Ok(file),
+        None => Err((chain.lock_recover().archive_for(path).ok()?, path.to_owned())),
+    };
+    Some(move || match found {
+        Ok(file) => file.read(),
+        Err((archive, name)) => archive.read_file(&name).ok(),
+    })
 }
 
 /// The normalized prefix of an addon path.
@@ -750,6 +765,14 @@ impl WorldAssets {
     /// with flag 1, and the glue's own interface files.
     pub fn read_file_or_loose(&self, path: &str) -> Option<Vec<u8>> {
         read_loose_or_chain(&self.chain, &self.loose, path, LooseOpen::Index)
+    }
+
+    /// [`Self::read_file_or_loose`] split at the disk ([`find_loose_or_chain`]).
+    pub fn find_file_or_loose(
+        &self,
+        path: &str,
+    ) -> Option<impl FnOnce() -> Option<Vec<u8>> + Send + use<>> {
+        find_loose_or_chain(&self.chain, &self.loose, path, LooseOpen::Index)
     }
 
     /// The loose files this store reads, for a probe that must answer what draws.

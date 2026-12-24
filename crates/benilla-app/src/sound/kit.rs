@@ -9,9 +9,11 @@
 //! re-entry itself (`0x7a5095`, `0x7a51a2`).
 
 use std::collections::HashMap;
+use std::sync::{Arc, OnceLock};
 
 use anyhow::{anyhow, Context, Result};
 use bevy::prelude::*;
+use bevy::tasks::IoTaskPool;
 use kira::sound::PlaybackState;
 
 use benilla_formats::{sound_kit_flags, SoundKitCatalog};
@@ -58,12 +60,9 @@ impl Rng {
 #[derive(Resource)]
 pub(crate) struct SoundKits {
     catalog: SoundKitCatalog,
-    /// Decoded SFX by lowercased path, cloned per play with shared frames (SoundFileDataCache).
-    cache: HashMap<String, StaticSoundData>,
-    /// Lowercased paths that failed to read or decode (missing/truncated/unsupported format).
-    /// Retained across `MapChange` so repeated combat triggers do not re-read the MPQ or
-    /// synchronously probe Symphonia to EOF on the main thread.
-    failed_paths: std::collections::HashSet<String>,
+    /// SFX by lowercased path, cloned per play with shared frames (SoundFileDataCache). A file
+    /// that failed is kept across `MapChange`, so repeated combat triggers do not read it again.
+    cache: HashMap<String, Clip>,
     /// Unknown sound kit IDs already logged once.
     warned_unknown_kits: std::collections::HashSet<u32>,
     pick: HashMap<u32, PickState>,
@@ -83,6 +82,50 @@ impl SoundKits {
     }
 }
 
+/// A sound file's decode, filled in by a worker: empty while it loads, `None` once it failed.
+type Clip = Arc<OnceLock<Option<StaticSoundData>>>;
+
+/// How a channel's sound starts, settled at the play.
+struct Start {
+    /// The varied playback frequency in Hz; `None` plays at the file's own rate.
+    freq: Option<i32>,
+    looping: bool,
+    /// Whether a positional sound feeds the reverb ([`mixer::Mixer::play_3d`]).
+    reverb_send: bool,
+}
+
+/// A channel's sound. Every play of the reference is an FMOD stream (`FSOUND_Stream_Open` at
+/// `0x7a52e5`, `FSOUND_Stream_PlayEx` at `0x7a5360`), decoded off the main thread as it plays; here
+/// the play takes its channel and a worker loads the file.
+enum Voice {
+    /// Its file is loading; [`pump_channels`] starts it.
+    Opening(Clip, Start),
+    Live(mixer::StaticSoundHandle),
+}
+
+impl Voice {
+    fn stopped(&self) -> bool {
+        match self {
+            Voice::Opening(..) => false,
+            Voice::Live(h) => h.state() == PlaybackState::Stopped,
+        }
+    }
+
+    /// Fade a live sound out. One still opening makes no sound once its channel is dropped, which
+    /// every caller does next.
+    fn stop(&mut self, fade: kira::Tween) {
+        if let Voice::Live(h) = self {
+            h.stop(fade);
+        }
+    }
+
+    fn set_volume(&mut self, amp: f32) {
+        if let Voice::Live(h) = self {
+            h.set_volume(mixer::amp_to_db(amp), mixer::glide());
+        }
+    }
+}
+
 /// One playing channel the pump owns, the client's channel struct.
 pub(crate) struct ActiveChannel {
     pub(crate) kit: u32,
@@ -93,7 +136,7 @@ pub(crate) struct ActiveChannel {
     source: Option<Entity>,
     /// A source-tagged loop follows its unit (the tracked play `0x61fec0`); one-shots stay put.
     tracked: bool,
-    handle: mixer::StaticSoundHandle,
+    handle: Voice,
     /// The spatial track keeping the 3D voice alive; `None` = 2D (main track).
     track: Option<mixer::SpatialTrackHandle>,
     pos: Option<Vec3>,
@@ -295,8 +338,7 @@ fn claim_voice(out: &mut SoundOutput, candidate_amp: f32) -> bool {
     if out.live_voices() >= SOFTWARE_CHANNELS {
         // Reap first: a channel that ended earlier this frame would still count against the
         // ceiling until the pump runs.
-        out.channels
-            .retain(|c| c.handle.state() != PlaybackState::Stopped);
+        out.channels.retain(|c| !c.handle.stopped());
     }
     let stealable = out
         .channels
@@ -527,8 +569,7 @@ pub(super) fn play_kit_ext(
         return Ok(false);
     }
 
-    // Decode (cached, with negative caching for missing/unsupported files).
-    let Some(data) = kits.sfx(assets, &path)? else {
+    let Some(clip) = kits.sfx(assets, &path)? else {
         return Ok(false);
     };
 
@@ -545,16 +586,9 @@ pub(super) fn play_kit_ext(
         math::fmod_rolloff(d, min_dist) * near_field(d, cutoff)
     });
     let amp = config.category_amp(category) * v * atten;
-    let mut data = data.volume(mixer::amp_to_db(amp));
-    if flags & sound_kit_flags::VARY_PITCH != 0 {
-        let draw = math::variation_draw(kits.rng.next());
-        let freq = math::variation_pitch_freq(draw);
-        data = data.playback_rate(freq as f64 / data.sample_rate as f64);
-    }
+    let freq = (flags & sound_kit_flags::VARY_PITCH != 0)
+        .then(|| math::variation_pitch_freq(math::variation_draw(kits.rng.next())));
     let looping = force_loop || flags & sound_kit_flags::LOOPING != 0;
-    if looping {
-        data = data.loop_region(..);
-    }
 
     // The global ceiling goes last: it alone can stop another sound, and must not for a play a
     // cheaper gate drops.
@@ -564,18 +598,9 @@ pub(super) fn play_kit_ext(
 
     // No audio device (`WOW_NOSOUND=1`, CI, a lost device) is a no-op: `sound::plugin` warns once
     // at startup, and `false` already means dropped.
-    let Some(mixer) = out.mixer.as_mut() else {
+    if out.mixer.is_none() {
         return Ok(false);
-    };
-    let (track, handle) = match pos {
-        Some(p) => {
-            // `EAXDef 0` has no `SoundSamplePreferences` row and the reference gives it no reverb
-            // (`0x45cdc0`/`0x7a5bf0`), so NPC voice lines (every `SoundType 17` row) stay dry.
-            let (t, h) = mixer.play_3d(data, p, eax_def != 0)?;
-            (Some(t), h)
-        }
-        None => (None, mixer.play_2d(data)?),
-    };
+    }
     // Every play, named with its wet or dry class, at `RUST_LOG=benilla_app::sound=debug`.
     let name = kits.catalog.get(id).map_or("?", |k| k.name.as_str());
     let cat = match category {
@@ -593,13 +618,20 @@ pub(super) fn play_kit_ext(
     if let Some(probe) = out.probe.as_ref() {
         probe.note_play(id, name, cat, spatial);
     }
-    out.channels.push(ActiveChannel {
+    let start = Start {
+        freq,
+        looping,
+        // `EAXDef 0` has no `SoundSamplePreferences` row and the reference gives it no reverb
+        // (`0x45cdc0`/`0x7a5bf0`), so NPC voice lines (every `SoundType 17` row) stay dry.
+        reverb_send: eax_def != 0,
+    };
+    let mut channel = ActiveChannel {
         kit: id,
         file: path,
         source,
         tracked: looping && source.is_some(),
-        handle,
-        track,
+        handle: Voice::Opening(clip, start),
+        track: None,
         pos,
         min_dist,
         cutoff,
@@ -610,8 +642,13 @@ pub(super) fn play_kit_ext(
         amp,
         bus,
         latch,
-    });
-    Ok(true)
+    };
+    // A file already decoded starts now.
+    let started = channel.start(out)?;
+    if started {
+        out.channels.push(channel);
+    }
+    Ok(started)
 }
 
 /// The state of `unit`'s live bark: `[unit+0xb20]` live and `[unit+0xb24]`; `None` is a free slot
@@ -782,28 +819,31 @@ pub(crate) fn play_file(
     let Some(bus) = sound_file_bus(out.channels.iter().map(|c| c.bus)) else {
         return Ok(());
     };
-    let Some(data) = kits.sfx(assets, path)? else {
+    let Some(clip) = kits.sfx(assets, path)? else {
         return Ok(());
     };
     let amp = config.category_amp(category);
-    let data = data.volume(mixer::amp_to_db(amp));
     if !claim_voice(out, amp) {
         return Ok(());
     }
     // No device is a no-op, as in [`play_kit_ext`].
-    let Some(mixer) = out.mixer.as_mut() else {
+    if out.mixer.is_none() {
         return Ok(());
-    };
-    let handle = mixer.play_2d(data)?;
+    }
     if let Some(probe) = out.probe.as_ref() {
         probe.note_play(0, path, "sfx", "2d");
     }
-    out.channels.push(ActiveChannel {
+    let start = Start {
+        freq: None,
+        looping: false,
+        reverb_send: false,
+    };
+    let mut channel = ActiveChannel {
         kit: 0,
         file: path.to_string(),
         source: None,
         tracked: false,
-        handle,
+        handle: Voice::Opening(clip, start),
         track: None,
         pos: None,
         min_dist: 0.0,
@@ -815,7 +855,10 @@ pub(crate) fn play_file(
         amp,
         bus,
         latch: Latch::None,
-    });
+    };
+    if channel.start(out)? {
+        out.channels.push(channel);
+    }
     Ok(())
 }
 
@@ -843,7 +886,6 @@ impl SoundKits {
         Self {
             catalog,
             cache: HashMap::new(),
-            failed_paths: std::collections::HashSet::new(),
             warned_unknown_kits: std::collections::HashSet::new(),
             pick: HashMap::new(),
             rng: Rng(0x9e37_79b9),
@@ -899,48 +941,102 @@ impl SoundKits {
         st.remaining.len() - 1
     }
 
-    /// A decoded kit file, read and decoded whole on a cache miss. Returns `Ok(None)` immediately
-    /// on subsequent hits for a path that previously failed to read or decode, avoiding repeated
-    /// synchronous MPQ I/O and Symphonia EOF probes during combat.
-    fn sfx(&mut self, assets: &WorldAssets, path: &str) -> Result<Option<StaticSoundData>> {
+    /// A kit file's decode, started on a worker on a cache miss. An error names a file that is
+    /// nowhere, once; `Ok(None)` is a file that failed before.
+    fn sfx(&mut self, assets: &WorldAssets, path: &str) -> Result<Option<Clip>> {
         let key = path.to_ascii_lowercase();
-        if let Some(d) = self.cache.get(&key) {
-            return Ok(Some(d.clone()));
-        }
-        if self.failed_paths.contains(&key) {
-            return Ok(None);
+        if let Some(clip) = self.cache.get(&key) {
+            return Ok((!matches!(clip.get(), Some(None))).then(|| clip.clone()));
         }
         // An addon's loose file, then the chain ([`benilla_assets::read_loose_or_chain`]):
         // `PlaySoundFile` is by path, and addon audio lives on disk, never in an MPQ.
-        let bytes = match assets
-            .read_file_or_loose(path)
-            .with_context(|| format!("reading {path}"))
-        {
-            Ok(b) => b,
-            Err(e) => {
-                self.failed_paths.insert(key);
-                return Err(e);
-            }
+        let Some(read) = assets.find_file_or_loose(path) else {
+            self.cache.insert(key, Arc::new(OnceLock::from(None)));
+            return Err(anyhow!(
+                "reading {path}: not in the loose files or the patch chain"
+            ));
         };
-        if bytes.len() < 4 {
-            self.failed_paths.insert(key);
-            return Err(anyhow!("decoding sfx {path}: truncated ({} bytes)", bytes.len()));
-        }
-        let data = match mixer::sfx_from_bytes(bytes) {
-            Ok(d) => d,
-            Err(e) => {
-                self.failed_paths.insert(key);
-                return Err(e);
-            }
-        };
-        self.cache.insert(key, data.clone());
-        DECODES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Ok(Some(data))
+        Ok(Some(self.load(key, path.to_owned(), read)))
+    }
+
+    /// Cache `key` as loading and hand `read` and the decode to a worker.
+    fn load(
+        &mut self,
+        key: String,
+        path: String,
+        read: impl FnOnce() -> Option<Vec<u8>> + Send + 'static,
+    ) -> Clip {
+        let clip = Clip::default();
+        self.cache.insert(key, clip.clone());
+        let slot = clip.clone();
+        IoTaskPool::get()
+            .spawn(async move {
+                let data = read()
+                    .with_context(|| format!("reading {path}"))
+                    .and_then(|bytes| decode(bytes, &path))
+                    .inspect_err(|e| warn!("sound: {e:#}"))
+                    .ok();
+                let _ = slot.set(data);
+                DECODES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            })
+            .detach();
+        clip
+    }
+
+    /// Drop the decoded files. One still loading has a channel waiting on it, and one that failed
+    /// would only fail again.
+    fn evict(&mut self) {
+        self.cache
+            .retain(|_, clip| !matches!(clip.get(), Some(Some(_))));
     }
 }
 
-/// First-play decodes so far, each a main-thread read and decode; `FPS_PROBE` reads it per frame
-/// to annotate a slow frame.
+/// Decode one kit file whole.
+fn decode(bytes: Vec<u8>, path: &str) -> Result<StaticSoundData> {
+    if bytes.len() < 4 {
+        return Err(anyhow!(
+            "decoding sfx {path}: truncated ({} bytes)",
+            bytes.len()
+        ));
+    }
+    mixer::sfx_from_bytes(bytes).with_context(|| path.to_owned())
+}
+
+impl ActiveChannel {
+    /// Start an opening channel whose file has loaded, where it is now and at its current
+    /// amplitude. `false` when there is nothing to play: the file failed, or the device closed.
+    fn start(&mut self, out: &mut SoundOutput) -> Result<bool> {
+        let Voice::Opening(clip, start) = &self.handle else {
+            return Ok(true);
+        };
+        let Some(loaded) = clip.get() else {
+            return Ok(true);
+        };
+        let (Some(data), Some(mixer)) = (loaded, out.mixer.as_mut()) else {
+            return Ok(false);
+        };
+        let mut data = data.volume(mixer::amp_to_db(self.amp));
+        if let Some(freq) = start.freq {
+            data = data.playback_rate(freq as f64 / data.sample_rate as f64);
+        }
+        if start.looping {
+            data = data.loop_region(..);
+        }
+        let handle = match self.pos {
+            Some(p) => {
+                let (track, handle) = mixer.play_3d(data, p, start.reverb_send)?;
+                self.track = Some(track);
+                handle
+            }
+            None => mixer.play_2d(data)?,
+        };
+        self.handle = Voice::Live(handle);
+        Ok(true)
+    }
+}
+
+/// First-play decodes so far, each a worker's read and decode; `FPS_PROBE` reads it per frame to
+/// annotate a slow frame.
 pub(crate) static DECODES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// Startup: load the kit catalog off the chain; on failure there is no resource and every play
@@ -961,7 +1057,7 @@ pub(super) fn load_sound_kits(mut commands: Commands, assets: Option<Res<WorldAs
 }
 
 /// The per-frame channel pump (`0x7a4ad0`): reap finished channels, follow tracked sources, cull
-/// positional ones beyond cutoff, recompute each volume.
+/// positional ones beyond cutoff, recompute each volume, start the ones whose file has loaded.
 pub(super) fn pump_channels(
     mut out: NonSendMut<SoundOutput>,
     config: Res<SoundConfig>,
@@ -969,8 +1065,10 @@ pub(super) fn pump_channels(
     transforms: Query<&Transform, Without<Camera3d>>,
 ) {
     let listener = listener.pos;
+    let mut opening = false;
     out.channels.retain_mut(|ch| {
-        if ch.handle.state() == PlaybackState::Stopped {
+        opening |= matches!(ch.handle, Voice::Opening(..));
+        if ch.handle.stopped() {
             return false;
         }
         // A tracked loop follows its unit (`0x61fec0`); a despawned source keeps its last
@@ -996,8 +1094,7 @@ pub(super) fn pump_channels(
             let amp = config.category_amp(ch.category) * ch.v * ch.gain;
             if amp != ch.amp {
                 ch.amp = amp;
-                ch.handle
-                    .set_volume(mixer::amp_to_db(ch.amp), mixer::glide());
+                ch.handle.set_volume(ch.amp);
             }
             return true;
         };
@@ -1015,11 +1112,21 @@ pub(super) fn pump_channels(
         if amp != ch.amp {
             ch.amp = amp;
             // Glide, not snap: a step is a click, and a hitch steps every live channel at once.
-            ch.handle
-                .set_volume(mixer::amp_to_db(ch.amp), mixer::glide());
+            ch.handle.set_volume(ch.amp);
         }
         true
     });
+    if !opening {
+        return;
+    }
+    let mut channels = std::mem::take(&mut out.channels);
+    channels.retain_mut(|ch| {
+        ch.start(&mut out).unwrap_or_else(|e| {
+            warn!("sound: {}: {e:#}", ch.file);
+            false
+        })
+    });
+    out.channels = channels;
 }
 
 /// Drain the debug panel's "play kit" request: an id, a name, or a path, which plays through
@@ -1113,7 +1220,7 @@ fn evict_kit_cache(
     }
     changes.clear();
     if let Some(mut k) = kits {
-        k.cache.clear();
+        k.evict();
     }
 }
 
@@ -1140,6 +1247,70 @@ pub(super) fn plugin(app: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A mono 16-bit WAV of `frames` samples.
+    fn wav(frames: u32) -> Vec<u8> {
+        let mut w = b"RIFF".to_vec();
+        w.extend((36 + frames * 2).to_le_bytes());
+        w.extend(b"WAVEfmt \x10\0\0\0\x01\0\x01\0");
+        w.extend(22_050u32.to_le_bytes());
+        w.extend(44_100u32.to_le_bytes());
+        w.extend(b"\x02\0\x10\0data");
+        w.extend((frames * 2).to_le_bytes());
+        w.extend((0..frames).flat_map(|i| (i as i16).to_le_bytes()));
+        w
+    }
+
+    fn wait(clip: &Clip) -> Option<usize> {
+        clip.wait().as_ref().map(|d| d.frames.len())
+    }
+
+    #[test]
+    fn a_file_loads_off_the_calling_thread_and_its_channel_waits() {
+        IoTaskPool::get_or_init(bevy::tasks::TaskPool::new);
+        let mut kits = SoundKits::new(benilla_formats::SoundKitCatalog::empty_for_tests());
+        let (go, gate) = std::sync::mpsc::channel::<()>();
+        let clip = kits.load("a.wav".into(), "a.wav".into(), move || {
+            gate.recv().unwrap();
+            Some(wav(8))
+        });
+        // The play returned with the read still blocked; its channel is not a finished one.
+        assert!(clip.get().is_none());
+        let start = Start {
+            freq: None,
+            looping: false,
+            reverb_send: false,
+        };
+        assert!(!Voice::Opening(clip.clone(), start).stopped());
+        go.send(()).unwrap();
+        assert_eq!(wait(&clip), Some(8));
+    }
+
+    #[test]
+    fn a_map_change_keeps_what_is_loading_and_what_failed() {
+        IoTaskPool::get_or_init(bevy::tasks::TaskPool::new);
+        let mut kits = SoundKits::new(benilla_formats::SoundKitCatalog::empty_for_tests());
+        let good = kits.load("good".into(), "good".into(), || Some(wav(4)));
+        let unread = kits.load("unread".into(), "unread".into(), || None);
+        let short = kits.load("short".into(), "short".into(), || Some(vec![0; 3]));
+        let noise = kits.load("noise".into(), "noise".into(), || Some(vec![7; 64]));
+        assert_eq!(wait(&good), Some(4));
+        for bad in [&unread, &short, &noise] {
+            assert_eq!(wait(bad), None);
+        }
+        // Last: a pool of one thread runs nothing past it.
+        let (go, gate) = std::sync::mpsc::channel::<()>();
+        let slow = kits.load("slow".into(), "slow".into(), move || {
+            gate.recv().unwrap();
+            Some(wav(4))
+        });
+        kits.evict();
+        let mut left: Vec<_> = kits.cache.keys().map(String::as_str).collect();
+        left.sort_unstable();
+        assert_eq!(left, ["noise", "short", "slow", "unread"]);
+        go.send(()).unwrap();
+        assert_eq!(wait(&slow), Some(4));
+    }
 
     /// Pinned as the 13 dwords at `.data` `0x87ce60`.
     #[test]
