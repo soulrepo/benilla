@@ -3,8 +3,10 @@
 //! every reachable variant behind the loading cover instead.
 //!
 //! - [`WarmPass`] and `spawn_menagerie`: one tiny rig per reachable variant, spawned once the
-//!   entry cover is on screen and revealed [`WARM_REVEAL_PER_FRAME`] at a time so each frame's
-//!   compile batch is bounded; the cover holds on [`WarmPass::satisfied`] until the cache drains.
+//!   entry cover is on screen; the cover holds on [`WarmPass::satisfied`] until the cache drains.
+//!   Where pipelines compile on the render thread the rigs are revealed [`WARM_REVEAL_PER_FRAME`]
+//!   at a time, so each frame's compile batch is bounded; elsewhere all at once, before the
+//!   world-entry UI load, so they compile on the pool while it runs ([`WarmPass::owes_reveal`]).
 //! - [`PipeWatch`]: counters shared by the main and render worlds, and whether a cover hides the
 //!   frame.
 //! - [`watch_pipelines`]: the tripwire, a `warn!` for every pipeline compiled uncovered, which
@@ -323,12 +325,24 @@ pub(crate) struct WarmPass {
     last_reveal: Option<std::time::Instant>,
     reveal_frames: u32,
     showing: Vec<Entity>,
+    /// Every rig has had its frame.
+    all_revealed: bool,
 }
 
 impl WarmPass {
     /// Cover-lift gate: false while the menagerie still has pipelines in flight.
     pub(crate) fn satisfied(&self) -> bool {
         self.done
+    }
+
+    /// Whether the UI load should wait for the rigs to be drawn once, as their pipelines then
+    /// compile beside it and not after it. `covered` is how many frames the cover has been up:
+    /// past [`REVEAL_WAIT_FRAMES`] the pass is not coming (no camera, no light) and nothing waits.
+    pub(crate) fn owes_reveal(&self, covered: u32) -> bool {
+        !COMPILES_INLINE
+            && !self.warmed_once
+            && !self.all_revealed
+            && (1..=REVEAL_WAIT_FRAMES).contains(&covered)
     }
 
     /// A pass with its warm work done, for the cover's tests.
@@ -344,9 +358,14 @@ impl WarmPass {
 /// How long after the last reveal `pending == 0` means drained: the counters cross worlds a frame
 /// apart.
 const WARM_SETTLE_SECS: f32 = 0.25;
-/// Rigs revealed per frame. On macOS the pipeline cache drains its whole backlog in one frame,
-/// inline, so this bounds each frame's compile batch to within one 43 ms audio device cycle.
-/// `$WOW_WARM_SLICE` overrides it; 0 means unpaced.
+/// Whether Bevy compiles a pipeline on the render thread, as it does on macOS, or on the async
+/// compute pool.
+const COMPILES_INLINE: bool = cfg!(target_os = "macos");
+/// The covered frames [`WarmPass::owes_reveal`] holds the UI load for at most.
+const REVEAL_WAIT_FRAMES: u32 = 12;
+/// Rigs revealed per frame where they compile inline: the pipeline cache drains its whole backlog
+/// in one frame, so this bounds each frame's compile batch to within one 43 ms audio device cycle.
+/// `$WOW_WARM_SLICE` overrides it; 0 means unpaced, as it is elsewhere.
 const WARM_REVEAL_PER_FRAME: usize = 24;
 
 /// The pacing slice actually in force, `$WOW_WARM_SLICE` applied once.
@@ -356,14 +375,19 @@ fn reveal_slice() -> usize {
         let n = std::env::var("WOW_WARM_SLICE")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
-            .map_or(
-                WARM_REVEAL_PER_FRAME,
-                |n| if n == 0 { usize::MAX } else { n },
-            );
-        if n != WARM_REVEAL_PER_FRAME {
-            info!("pipeline warm: slice overridden to {n} rigs/frame (WOW_WARM_SLICE)");
+            .inspect(|n| {
+                info!("pipeline warm: slice overridden to {n} rigs/frame (WOW_WARM_SLICE)")
+            })
+            .unwrap_or(if COMPILES_INLINE {
+                WARM_REVEAL_PER_FRAME
+            } else {
+                0
+            });
+        if n == 0 {
+            usize::MAX
+        } else {
+            n
         }
-        n
     })
 }
 
@@ -434,6 +458,7 @@ fn run_warm_pass(
             return;
         }
         warm.revealed = 0;
+        warm.all_revealed = false;
         warm.reveal_frames = 0;
         // The twin booth warms the custom-projection view key real bakes install; the real
         // booths warm the Perspective one.
@@ -468,7 +493,7 @@ fn run_warm_pass(
         let now = std::time::Instant::now();
         warm.spawned_at = Some(now);
         warm.last_reveal = Some(now);
-        info!("pipeline warm: menagerie up ({count} variants, {WARM_REVEAL_PER_FRAME}/frame)");
+        info!("pipeline warm: menagerie up ({count} variants)");
         return;
     };
     if warm.done {
@@ -509,6 +534,7 @@ fn run_warm_pass(
         warm.reveal_frames += 1;
     }
     let all_revealed = revealed_now == 0;
+    warm.all_revealed = all_revealed;
     let since_reveal = warm
         .last_reveal
         .map_or(0.0, |t| now.saturating_duration_since(t).as_secs_f32());

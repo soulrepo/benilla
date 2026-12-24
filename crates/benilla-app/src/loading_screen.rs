@@ -148,7 +148,6 @@ impl EntryCover {
     }
 
     /// Covered frames so far.
-    #[cfg(test)]
     pub(crate) fn frames(&self) -> u32 {
         self.frames
     }

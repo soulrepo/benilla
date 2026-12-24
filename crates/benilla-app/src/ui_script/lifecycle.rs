@@ -433,6 +433,15 @@ pub(crate) fn run_pending_entry_load(world: &mut World) {
     {
         return;
     }
+    let covered = world
+        .get_resource::<crate::loading_screen::EntryCover>()
+        .map_or(0, |c| c.frames());
+    if world
+        .get_resource::<crate::pipe_warm::WarmPass>()
+        .is_some_and(|w| w.owes_reveal(covered))
+    {
+        return;
+    }
     world.remove_resource::<PendingEntryUiLoad>();
     let start = std::time::Instant::now();
     load_ingame_ui_on_world_entry(world);

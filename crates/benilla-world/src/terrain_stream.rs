@@ -63,6 +63,8 @@ pub use residency::{TerrainResidency, UnloadedObjectDef};
 /// Wall-clock per frame for spawning streamed tiles and placements before the rest waits a frame;
 /// uncapped, a cold start spawns the whole ring at once and blocks the main thread for seconds.
 const SPAWN_BUDGET: Duration = Duration::from_millis(4);
+/// [`SPAWN_BUDGET`] behind a loading screen, where a frame has only the bar to draw.
+const SPAWN_BUDGET_COVERED: Duration = Duration::from_millis(24);
 
 /// The streamer's residency state: the loaded tiles and the entity each spawned as.
 #[derive(Resource, Default)]
@@ -352,6 +354,8 @@ pub struct ViewFocus {
     /// 30 yards, a cinematic shot's far cut, `0x66fc80`). A change is a new load, whatever the
     /// pacing was: the stream re-arms its latch.
     reload: u32,
+    /// A loading screen hides the world.
+    covered: bool,
 }
 
 impl ViewFocus {
@@ -369,12 +373,32 @@ impl ViewFocus {
             paced,
             cinematic: false,
             reload: 0,
+            covered: false,
         }
     }
 
     /// The far reloads asked for so far; only a change from the last frame's matters.
     pub fn with_reload(self, reload: u32) -> Self {
         Self { reload, ..self }
+    }
+
+    /// Whether a loading screen hides the world.
+    pub fn with_cover(self, covered: bool) -> Self {
+        Self { covered, ..self }
+    }
+
+    /// A loading screen hides the world, so a frame may be long.
+    pub(crate) fn unseen(&self) -> bool {
+        self.covered
+    }
+
+    /// What a frame may spend spawning tiles, and again placements.
+    pub(crate) fn spawn_budget(&self) -> Duration {
+        if self.unseen() {
+            SPAWN_BUDGET_COVERED
+        } else {
+            SPAWN_BUDGET
+        }
     }
 
     /// The far reloads asked for so far.
@@ -1005,7 +1029,7 @@ fn spawn_streamed_tiles(
         })
         .collect();
     landed.sort_unstable();
-    let tile_deadline = Instant::now() + SPAWN_BUDGET;
+    let tile_deadline = Instant::now() + focus.spawn_budget();
     for (outer, _, (tx, ty)) in landed {
         // Past the budget the outer ring waits a frame; the `entity` guard makes this re-entrant.
         if outer && Instant::now() >= tile_deadline {

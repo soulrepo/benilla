@@ -39,7 +39,7 @@ use super::collider::{
 use super::merge::{MergeSite, StaticMerge};
 use super::weld::{hull_weld_disabled, HullWelds};
 use super::{
-    doodad_ground_shade, ModelHandle, Placements, ShadeResolve, TerrainStreamer, SPAWN_BUDGET,
+    doodad_ground_shade, ModelHandle, Placements, ShadeResolve, TerrainStreamer,
 };
 use prop_light::{fold_interior_probe, PropLight, PropLobeLight, WmoDoodadInst};
 
@@ -147,9 +147,9 @@ pub(super) fn spawn_loaded_placements(
         ..
     } = placements;
 
-    // At most `SPAWN_BUDGET` per frame, resumed next frame through the `spawned` flags; the check
+    // At most the frame's budget, resumed next frame through the `spawned` flags; the check
     // follows the work, so every frame spawns at least one.
-    let deadline = Instant::now() + SPAWN_BUDGET;
+    let deadline = Instant::now() + focus.spawn_budget();
 
     'placements: for (&unique_id, p) in by_id.iter_mut() {
         // 1. The model's own geometry, once; a WMO also resolves its doodad props for step 2.

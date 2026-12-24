@@ -15,6 +15,8 @@ use bevy::tasks::{block_on, AsyncComputeTaskPool, Task};
 /// Wall clock per frame for attaching finished colliders (one costs ~0.004 ms plus ~1.8e-5 ms per
 /// triangle); the rest wait, and the streamer loads far enough ahead that none is reachable yet.
 const ATTACH_BUDGET: Duration = Duration::from_millis(2);
+/// [`ATTACH_BUDGET`] behind a loading screen.
+const ATTACH_BUDGET_COVERED: Duration = Duration::from_millis(12);
 
 /// A test's override of [`ATTACH_BUDGET`]; `Duration::ZERO` attaches exactly one per call.
 #[derive(Resource)]
@@ -112,7 +114,17 @@ pub(super) fn finish_colliders(world: &mut World, state: &mut PendingColliders) 
     let mut attached = 0u32;
     let budget = world
         .get_resource::<AttachBudget>()
-        .map_or(ATTACH_BUDGET, |b| b.0);
+        .map(|b| b.0)
+        .unwrap_or_else(|| {
+            let unseen = world
+                .get_resource::<super::ViewFocus>()
+                .is_some_and(super::ViewFocus::unseen);
+            if unseen {
+                ATTACH_BUDGET_COVERED
+            } else {
+                ATTACH_BUDGET
+            }
+        });
     let deadline = Instant::now() + budget;
     for entity in ready {
         // The entity may have streamed out while its collider was building.

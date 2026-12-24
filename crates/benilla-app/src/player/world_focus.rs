@@ -57,6 +57,7 @@ pub(super) fn publish_view_focus(
     mut player: Option<ResMut<Player>>,
     roster: Option<Res<crate::glue_session::roster::Roster>>,
     cinematic: Option<Res<crate::cinematic::Cinematic>>,
+    screen: Option<Res<crate::loading_screen::LoadingScreen>>,
     mut was_flying: Local<bool>,
 ) {
     let entry = roster
@@ -104,7 +105,8 @@ pub(super) fn publish_view_focus(
             None => ViewFocus::camera(),
         },
     }
-    .with_reload(reloads);
+    .with_reload(reloads)
+    .with_cover(screen.is_some_and(|s| s.covering()));
 }
 
 /// The reference's reload gate: a forced move of more than 30 yards (`d² > 900`, `0x80c730` is
