@@ -494,7 +494,7 @@ fn freeverb_projection(p: &SoundProvider) -> (f64, f64, Decibels) {
     (feedback, damping, wet)
 }
 
-/// Decode audio-file bytes (WAV incl. IMA-ADPCM, MP3) into a ready-to-play SFX sound.
+/// Decode audio-file bytes (WAV incl. IMA-ADPCM, MP3, Ogg Vorbis) into a ready-to-play SFX sound.
 pub(crate) fn sfx_from_bytes(bytes: Vec<u8>) -> Result<StaticSoundData> {
     StaticSoundData::from_cursor(std::io::Cursor::new(bytes)).context("decoding sfx")
 }
@@ -789,6 +789,22 @@ impl StreamWatch {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+
+    /// `tone.ogg` is 0.2 s of a 440 Hz sine, made for this test.
+    #[test]
+    fn an_addons_ogg_vorbis_file_decodes_as_a_sound_and_as_a_stream() {
+        let file = include_bytes!("tone.ogg").to_vec();
+        let sound = sfx_from_bytes(file.clone()).expect("decodes");
+        assert_eq!(sound.sample_rate, 22_050);
+        assert!((sound.frames.len() as f32 / 22_050.0 - 0.2).abs() < 0.05);
+        let crossings = sound
+            .frames
+            .windows(2)
+            .filter(|w| w[0].left < 0.0 && w[1].left >= 0.0)
+            .count();
+        assert!((80..=96).contains(&crossings), "440 Hz: {crossings}");
+        stream_from_bytes(file).expect("opens as music");
+    }
 
     /// `SoundBufferSize` ships the depth the ring runs at when the config holds none
     /// (`output::MIX_AHEAD_MS`), so `GetCVar` never answers a depth the mixer is not at.

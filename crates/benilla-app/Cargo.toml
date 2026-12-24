@@ -68,7 +68,8 @@ winit = { version = "0.30", default-features = false }
 # `cosmic-text`'s font database, named by `ui_text`; must stay the version it depends on.
 fontdb = "0.23"
 # The mixer. Its `cpal` backend stays off on every target: `sound::output` is our own backend.
-kira = { version = "0.12", default-features = false, features = ["mp3", "wav", "pcm", "adpcm"] }
+# The client's files are WAV and MP3; an addon's may be Ogg Vorbis, which `fmod.dll` plays too.
+kira = { version = "0.12", default-features = false, features = ["mp3", "wav", "pcm", "adpcm", "ogg", "vorbis"] }
 # Aborts a debug build on an allocation in the audio IO callback or render pass; off in release.
 assert_no_alloc = "1.1"
 # `MediaSource`: our source raises kira's decode thread's QoS; must stay kira's version.
