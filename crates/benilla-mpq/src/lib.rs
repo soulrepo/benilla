@@ -326,10 +326,52 @@ impl ArchiveFile {
         }
         let sector_count = self.size.div_ceil(self.sector_size);
         let mut out = Vec::with_capacity(capped(self.size, 1, self.avail));
+        let packed = self.read_packed();
         for i in 0..sector_count {
-            out.extend_from_slice(&self.decode_sector(i)?);
+            // A sector that does not read cleanly here is read on its own, which names the fault.
+            let clean = packed
+                .as_deref()
+                .and_then(|p| self.unpack_onto(p, i, &mut out));
+            if clean.is_none() {
+                out.extend_from_slice(&self.decode_sector(i)?);
+            }
         }
         Ok(out)
+    }
+
+    /// The bytes from the first sector to the end of the last, in one read; `None` when the
+    /// offset table does not end past its start inside the archive.
+    fn read_packed(&mut self) -> Option<Vec<u8>> {
+        let offsets = self.offsets.as_deref()?;
+        let (&start, &end) = (offsets.first()?, offsets.last()?);
+        let len = end.checked_sub(start)? as usize;
+        if capped(len, 1, self.avail) < len {
+            return None;
+        }
+        let at = self.base + u64::from(start);
+        self.file.seek(SeekFrom::Start(at)).ok()?;
+        let mut raw = vec![0u8; len];
+        self.file.read_exact(&mut raw).ok()?;
+        Some(raw)
+    }
+
+    /// Sector `i` of `packed` ([`Self::read_packed`]) appended to `out`, which is left as it was
+    /// on `None`: anything [`Self::decode_sector`] would refuse.
+    fn unpack_onto(&self, packed: &[u8], i: usize, out: &mut Vec<u8>) -> Option<()> {
+        let want = (self.size - i * self.sector_size).min(self.sector_size);
+        let offsets = self.offsets.as_deref()?;
+        let first = *offsets.first()?;
+        let start = offsets.get(i)?.checked_sub(first)? as usize;
+        let end = offsets.get(i + 1)?.checked_sub(first)? as usize;
+        let raw = packed.get(start..end)?;
+        if raw.len() >= want {
+            out.extend_from_slice(&raw[..want]);
+            return Some(());
+        }
+        match raw.split_first()? {
+            (0x02, stream) if self.codec_flags == FLAG_COMPRESS => inflate_onto(stream, want, out),
+            _ => None,
+        }
     }
 
     /// Sector `i` of a sectored file, read and decompressed to exactly its share of the file:
@@ -575,12 +617,40 @@ fn read_block_table(
         .collect())
 }
 
+/// Inflate a whole zlib stream of exactly `expected` bytes onto `out`, with one decoder kept per
+/// thread; `None`, and `out` as it was, for a stream that is not that.
+fn inflate_onto(stream: &[u8], expected: usize, out: &mut Vec<u8>) -> Option<()> {
+    use flate2::{Decompress, FlushDecompress, Status};
+    thread_local! {
+        static DECODER: std::cell::RefCell<Decompress> =
+            std::cell::RefCell::new(Decompress::new(true));
+    }
+    // Deflate packs no tighter than 1032 to 1, so a header cannot ask for a size its stream lacks.
+    if expected / 1032 > stream.len() {
+        return None;
+    }
+    let at = out.len();
+    out.resize(at + expected, 0);
+    let whole = DECODER.with_borrow_mut(|decoder| {
+        decoder.reset(true);
+        let end = decoder.decompress(stream, &mut out[at..], FlushDecompress::Finish);
+        matches!(end, Ok(Status::StreamEnd)) && decoder.total_out() == expected as u64
+    });
+    if !whole {
+        out.truncate(at);
+    }
+    whole.then_some(())
+}
+
 /// Decompress one sector by its codec mask; 1.12.1 data uses zlib alone.
 fn decompress(method: u8, data: &[u8], expected: usize, name: &str) -> Result<Vec<u8>> {
     match method {
         0x02 => {
             use flate2::read::ZlibDecoder;
             let mut out = Vec::with_capacity(expected);
+            if inflate_onto(data, expected, &mut out).is_some() {
+                return Ok(out);
+            }
             // Bounded: a sector inflating past its slot would wrap the caller's next `want`.
             ZlibDecoder::new(data)
                 .take(expected as u64)

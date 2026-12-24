@@ -11,5 +11,5 @@ workspace = true
 [dependencies]
 # Bounds-checked byte readers and the allocation cap on the header, block table and sectors.
 benilla-bytes = { path = "../benilla-bytes" }
-# Inflate for the ZLIB (0x02) sector codec, on its pure-Rust miniz_oxide backend.
-flate2 = "1.1"
+# Inflate for the ZLIB (0x02) sector codec, on its pure-Rust zlib-rs backend.
+flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
