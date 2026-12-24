@@ -298,7 +298,7 @@ pub(crate) struct Model {
     /// in the cached graph (born, freed, re-pointed or re-valued alike) and seeds its dirty
     /// closure from them. `None` derives the graph in full; `WOW_LAYOUT_VERIFY` checks every
     /// incremental pass's rects and graph against a fresh derivation.
-    pub(crate) layout_touched: Option<Vec<u32>>,
+    pub(crate) layout_touched: Option<super::layout::Named>,
     /// Regions a write may have re-keyed for text measure (text, font, outline, wrap, scale) since
     /// the last sweep, which asks only these; `None` walks all. A site that forgets to name its
     /// region is caught by `WOW_LAYOUT_VERIFY`, on for every test here, which panics on the miss.

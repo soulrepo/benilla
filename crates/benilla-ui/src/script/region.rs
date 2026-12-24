@@ -841,6 +841,15 @@ pub(crate) fn free_region(model: &mut Model, rh: RegionHandle) {
 /// `0x767e70(dependent, dying, 0)`: each anchor naming it is freed, and the zero flag queues no
 /// resolve, so the dependent keeps its state until the resolve reaches it.
 pub(crate) fn free_regions(model: &mut Model, dying: &[RegionHandle]) {
+    // While the dying still answer to their ids.
+    if let Some(named) = &mut model.layout_touched {
+        named.index(
+            &model.layout_inputs,
+            &model.region_data,
+            &model.id_to_frame,
+            &model.id_to_region,
+        );
+    }
     let mut ids = Vec::with_capacity(dying.len());
     for &rh in dying {
         if let Some(data) = model.region_data.remove(&rh) {
@@ -875,13 +884,14 @@ pub(crate) fn free_regions(model: &mut Model, dying: &[RegionHandle]) {
     }
     let mut regions: Vec<RegionHandle> = Vec::new();
     let mut frames: Vec<crate::widget::FrameHandle> = Vec::new();
-    match &model.layout_touched {
-        // The cached graph's readers of each dying id, and every node a write named since it was
-        // built, are all that can anchor to one.
+    match &mut model.layout_touched {
+        // The cached graph's readers of each dying id, and the nodes named since it was built that
+        // anchor to one, are all that can.
         Some(named) => {
             // A node met twice has nothing left to release the second time.
+            let since: Vec<u32> = ids.iter().flat_map(|&id| named.take_readers(id)).collect();
             let readers = ids.iter().flat_map(|&id| model.layout_scope.readers_of(id));
-            for id in named.iter().copied().chain(readers) {
+            for id in since.into_iter().chain(readers) {
                 if let Some(&rh) = model.id_to_region.get(&id) {
                     if let Some(d) = model.region_data.get_mut(&rh) {
                         if d.anchors.release_targets(&ids) {

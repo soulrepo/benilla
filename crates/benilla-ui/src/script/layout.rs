@@ -44,6 +44,57 @@ pub(crate) fn node_anchors(
         .unwrap_or_default()
 }
 
+/// The layout ids writes named since the graph was last converged, in order, repeats and all
+/// ([`Model::layout_touched`]), with who among them anchors to which region.
+#[derive(Clone, Default)]
+pub(crate) struct Named {
+    ids: Vec<u32>,
+    /// How many of `ids` `readers` covers.
+    indexed: usize,
+    /// By region id, the named nodes that anchored to it when they were indexed. A node anchored
+    /// elsewhere since stays listed; one that anchors to it since was named again.
+    readers: FastHashMap<u32, Vec<u32>>,
+}
+
+impl std::ops::Deref for Named {
+    type Target = [u32];
+    fn deref(&self) -> &[u32] {
+        &self.ids
+    }
+}
+
+impl Named {
+    pub(crate) fn push(&mut self, id: u32) {
+        self.ids.push(id);
+    }
+
+    /// Cover the ids named since the last call.
+    pub(crate) fn index(
+        &mut self,
+        layout_inputs: &FastHashMap<FrameHandle, LayoutInput>,
+        region_data: &super::model::DirtyRegionMap,
+        id_to_frame: &IdMap<FrameHandle>,
+        id_to_region: &IdMap<RegionHandle>,
+    ) {
+        for &id in &self.ids[self.indexed..] {
+            for a in node_anchors(layout_inputs, region_data, id_to_frame, id_to_region, id).iter() {
+                if id_to_region.get(&a.relative_to).is_some() {
+                    let to = self.readers.entry(a.relative_to).or_default();
+                    if to.last() != Some(&id) {
+                        to.push(id);
+                    }
+                }
+            }
+        }
+        self.indexed = self.ids.len();
+    }
+
+    /// The indexed nodes that may anchor to region `id`, which is dying.
+    pub(crate) fn take_readers(&mut self, id: u32) -> Vec<u32> {
+        self.readers.remove(&id).unwrap_or_default()
+    }
+}
+
 /// A frame's alpha and `effective_scale`, worn by the quads it emits itself.
 #[derive(Clone, Copy)]
 pub(super) struct FramePaint {
@@ -1032,7 +1083,7 @@ pub(super) fn try_fast_move_anchored_frame(model: &mut Model, root: FrameHandle)
 
     let space = model.layout_space();
     if model.layout_epoch_resolved != Some(model.layout_epoch)
-        || !model.layout_touched.as_ref().is_some_and(Vec::is_empty)
+        || !model.layout_touched.as_ref().is_some_and(|n| n.is_empty())
         || !model.layout_pending.is_empty()
         || !model.layout_force.is_empty()
         || !model.content_writes.is_empty()
@@ -1539,7 +1590,7 @@ impl UiScript {
         // the graph's shape, so the cached roster, edges and hashes stand; `None` derives.
         // The named nodes re-derive in place; a change the cached graph cannot take derives.
         let incremental = match model.layout_touched.take() {
-            Some(named) => Self::rederive_named(model, named, &mut pre),
+            Some(named) => Self::rederive_named(model, named.ids, &mut pre),
             None => false,
         };
         let fp = (!incremental).then(|| Self::derive_layout_graph(model, &mut pre));
@@ -1742,7 +1793,7 @@ impl UiScript {
         if gate_skips {
             *layout_epoch_resolved = Some(epoch_at_entry);
             // Re-arm the ledger: the graph is as it was, so the cache is still trustworthy.
-            *layout_touched = Some(Vec::new());
+            *layout_touched = Some(Named::default());
             *layout_chain = chain.clone();
             if !verify {
                 return;
@@ -2321,7 +2372,7 @@ impl UiScript {
                 }
                 // ── Re-arm the ledger ─────────────────────────────────────────────────────────
                 // The graph now describes a converged model, so writes may name nodes against it.
-                *layout_touched = Some(Vec::new());
+                *layout_touched = Some(Named::default());
                 // Under verify, `resolve_layout` re-derives this frame from scratch and compares.
                 *layout_verify_recheck = incremental && verify;
                 // A converged solve closes tier 1, at `epoch_at_entry` rather than the live epoch,
@@ -2405,7 +2456,7 @@ impl UiScript {
         } else {
             scope.commit(*screen);
         }
-        *layout_touched = Some(Vec::new());
+        *layout_touched = Some(Named::default());
         *layout_epoch_resolved = Some(epoch_at_entry);
         *layout_chain = chain;
         queue_size_changes(
