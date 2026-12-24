@@ -380,6 +380,8 @@ pub struct WidgetArena {
     /// The live MessageFrames and ScrollingMessageFrames, kept the same way, so post-resolve and
     /// line-measure sweeps skip the rest of the arena.
     message_kinds: Vec<FrameHandle>,
+    /// The live frames [`WidgetArena::set_toplevel`] ever set, for the draw pass's overlap bits.
+    toplevels: Vec<FrameHandle>,
     /// Frames mutably borrowed since the last incremental paint extract.
     paint_dirty_frames: Vec<FrameHandle>,
     /// Set when an untracked bulk mutation (`iter_frames_mut`) requires a full paint extract.
@@ -445,6 +447,7 @@ impl WidgetArena {
             minimap_kinds: Vec::new(),
             editbox_kinds: Vec::new(),
             message_kinds: Vec::new(),
+            toplevels: Vec::new(),
             paint_dirty_frames: Vec::new(),
             paint_full_dirty: true,
             paint_relinked_frames: Vec::new(),
@@ -461,6 +464,11 @@ impl WidgetArena {
     /// The frames whose kind has an update of its own in the walk ([`FrameKind::kind_update`]).
     pub fn walked_kinds(&self) -> &[FrameHandle] {
         &self.walked_kinds
+    }
+
+    /// The toplevel frames, and any whose toplevel bit was cleared since.
+    pub(crate) fn toplevels(&self) -> &[FrameHandle] {
+        &self.toplevels
     }
 
     pub fn tooltip_kinds(&self) -> &[FrameHandle] {
@@ -945,6 +953,7 @@ impl WidgetArena {
         self.minimap_kinds.retain(|&t| t != h);
         self.editbox_kinds.retain(|&t| t != h);
         self.message_kinds.retain(|&t| t != h);
+        self.toplevels.retain(|&t| t != h);
 
         for c in children {
             self.destroy(c);

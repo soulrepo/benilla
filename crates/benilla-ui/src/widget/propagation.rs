@@ -276,8 +276,12 @@ impl WidgetArena {
 
     /// `SetToplevel` (`0x775440`) via the bit-setter `0x76a3c0`: a flag write that raises nothing.
     pub fn set_toplevel(&mut self, h: FrameHandle, toplevel: bool) {
-        if let Some(f) = self.frame_mut_untracked(h) {
-            f.toplevel = toplevel;
+        let Some(f) = self.frame_mut_untracked(h) else {
+            return;
+        };
+        f.toplevel = toplevel;
+        if toplevel && !self.toplevels.contains(&h) {
+            self.toplevels.push(h);
         }
     }
 

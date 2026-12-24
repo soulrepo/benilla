@@ -120,9 +120,15 @@ pub(in crate::script) fn refresh_overlap_bits(model: &mut Model) {
     let in_dirty = |f: &crate::widget::Frame| dirty & (1 << f.strata.index()) != 0;
     let tops: Vec<FrameHandle> = model
         .arena
-        .iter_frames()
-        .filter(|(_, f)| f.toplevel && f.effective_visible && in_dirty(f))
-        .map(|(h, _)| h)
+        .toplevels()
+        .iter()
+        .copied()
+        .filter(|&h| {
+            model
+                .arena
+                .frame(h)
+                .is_some_and(|f| f.toplevel && f.effective_visible && in_dirty(f))
+        })
         .collect();
     if tops.is_empty() {
         return;
