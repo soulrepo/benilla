@@ -70,6 +70,11 @@ const NO_PIXEL_ENV_PREFIXES: &[&str] = &[
 /// window `AlwaysOnTop` (an occluded macOS window throttles to about 1 fps), overriding this
 /// module's ordering. `WOW_BG=1` with no run-driving env is not a no-pixel run.
 pub fn no_pixel_run() -> bool {
+    static ANSWER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ANSWER.get_or_init(read_no_pixel_run)
+}
+
+fn read_no_pixel_run() -> bool {
     if !background_run() {
         return false;
     }

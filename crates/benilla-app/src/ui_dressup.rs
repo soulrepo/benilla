@@ -395,17 +395,18 @@ fn compose_dressup(
     }
     // The crest comes off the guild cache this system holds, not the outfit `player_look`
     // builds.
-    let dual_wield = known.0.knows_dual_wield(known.1.as_deref());
+    let dual_wield = || known.0.knows_dual_wield(known.1.as_deref());
     let (steps, me) = vm.own();
     let (Some(room), Some(items)) = (steps.room.as_deref(), steps.items.as_deref()) else {
         return;
     };
     let look = match (room.open, me.single().ok()) {
-        (true, Some((store, net, pins))) => player_look(store, net, pins, room, items, dual_wield)
-            .map(|l| DressUpLook {
+        (true, Some((store, net, pins))) => {
+            player_look(store, net, pins, room, items, dual_wield()).map(|l| DressUpLook {
                 emblem: crate::ui_guild::unit_guild_emblem(&store.0, &guilds, Ask::New(&commands)),
                 ..l
-            }),
+            })
+        }
         _ => None,
     };
     if preview.look != look {
