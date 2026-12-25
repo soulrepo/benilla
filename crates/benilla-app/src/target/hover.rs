@@ -217,13 +217,6 @@ pub(super) struct TargetHoverState<'w, 's> {
 }
 
 impl TargetHoverState<'_, '_> {
-    #[inline]
-    fn filters_changed(&self) -> bool {
-        self.self_guid.is_changed()
-            || self.picks_self.is_changed()
-            || self.corpse_pick.is_changed()
-    }
-
     /// `0x480610`'s two exclusions, which come first and which a pick whose flags carry `0x20`
     /// skips (`48062c`, [`crate::spell::PicksSelf`]; `0x481050` ORs it in only for a word
     /// `0x6e61a0` passes, so outside targeting they always run): the active player (`480638`),
@@ -719,20 +712,11 @@ impl UnitPicker<'_, '_> {
     }
 }
 
-/// Stationary-cursor hover cadence: runs posed-mesh picks immediately on any cursor/camera/UI/
-/// targeting/occlusion change (and on clicks via `UnitPicker::pick` directly), while capping
-/// idle-cursor re-picks at 25 Hz instead of re-skinning crowds every frame.
-///
-/// Tracks `last_looking` / `last_plate_hover` / `last_pointer_over_ui` / `last_occlusion_bits` by
-/// value rather than `Res::is_changed()`, because `look_session` dereferences
-/// `ResMut<CameraControl>` every frame and would otherwise defeat the cadence 100% of the time.
+/// How long the GameObject pick rests while nothing it reads has moved: a resting pointer picks
+/// again at 25 Hz.
 #[derive(Default)]
 pub(super) struct HoverCadence {
     last_ray: Option<([u32; 3], [u32; 3])>,
-    last_looking: bool,
-    last_plate_hover: Option<Entity>,
-    last_pointer_over_ui: bool,
-    last_occlusion_bits: u32,
     elapsed: f32,
 }
 
@@ -749,11 +733,9 @@ pub(super) fn update_hover(
     occlusion: Res<PickOcclusion>,
     // The unit whose plate holds the hover after this frame's UI walk.
     plate_hover: Res<crate::vplates::PlateHover>,
-    time: Option<Res<Time>>,
     mut hovered: ResMut<Hovered>,
     mut picker: UnitPicker,
     mut sticky: ResMut<StickyPicks>,
-    mut cadence: Local<HoverCadence>,
 ) {
     let empty = Hovered {
         distance: f32::MAX,
@@ -764,54 +746,24 @@ pub(super) fn update_hover(
     // with no world pick behind it. Freelook wins, as the plates hand the mouse back (`0x60f830`).
     if !rig.is_looking() {
         if let Some(entity) = plate_hover.0 {
-            cadence.last_ray = None;
             let next = picker.plate(entity, &mut sticky.unit);
             hovered.set_if_neq(next);
             return;
         }
     }
     if rig.is_looking() || pointer_over_ui.0 {
-        cadence.last_ray = None;
         sticky.unit = None;
         hovered.set_if_neq(empty);
         return;
     }
     let Some(cursor) = window.single().ok().and_then(Window::cursor_position) else {
-        cadence.last_ray = None;
         hovered.set_if_neq(empty);
         return;
     };
     let Some(ray) = cursor_ray(&camera, cursor) else {
-        cadence.last_ray = None;
         hovered.set_if_neq(empty);
         return;
     };
-    let bits = ray_bits(ray);
-    let looking = rig.is_looking();
-    let occ_bits = occlusion.distance.to_bits();
-    let dt = time.as_deref().map_or(0.0, Time::delta_secs);
-    let stale_entity = hovered.target.is_some_and(|e| picker.units.get(e).is_err())
-        || hovered.corpse.is_some_and(|e| picker.units.get(e).is_err());
-    let force = dt <= 0.0
-        || cadence.last_ray != Some(bits)
-        || cadence.last_occlusion_bits != occ_bits
-        || cadence.last_plate_hover != plate_hover.0
-        || cadence.last_looking != looking
-        || cadence.last_pointer_over_ui != pointer_over_ui.0
-        || picker.target_state.filters_changed()
-        || stale_entity;
-    if !force {
-        cadence.elapsed += dt;
-        if cadence.elapsed < IDLE_HOVER_PERIOD_SECS {
-            return;
-        }
-    }
-    cadence.last_ray = Some(bits);
-    cadence.last_occlusion_bits = occ_bits;
-    cadence.last_plate_hover = plate_hover.0;
-    cadence.last_looking = looking;
-    cadence.last_pointer_over_ui = pointer_over_ui.0;
-    cadence.elapsed = 0.0;
     let next = picker.pick(ray, occlusion.distance, &mut sticky.unit);
     hovered.set_if_neq(next);
 }
