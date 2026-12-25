@@ -393,6 +393,9 @@ fn tile_bounds_for_rect(bbox: Rect, inv_cell_x: f32, inv_cell_y: f32) -> [u8; 4]
     [x0, y0, x1, y1]
 }
 
+/// The [`BaseQuadSlot::tile_bounds`] of a quad clipped away: no cell.
+const NO_TILES: [u8; 4] = [1, 1, 0, 0];
+
 /// O(1) 2D non-overlapping run batcher over a 16×16 screen grid (512 bytes, L1-resident).
 /// `last_writer[y * 16 + x]` holds `run_idx + 1` (0 = untouched) of the highest run covering that
 /// cell, so any candidate run `cand` is safe to merge into iff every cell of the new quad has
@@ -436,6 +439,33 @@ impl RunPacker {
             for x in usize::from(x0)..=usize::from(x1) {
                 if self.last_writer[row + x] > tag {
                     return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Whether `slots`, in paint order, still draw right run after run: in every cell, no quad's run
+    /// comes before the run of an earlier quad. `false` as well when a slot's run is not known.
+    fn runs_keep_order(&mut self, slots: &[BaseQuadSlot]) -> bool {
+        self.last_writer.fill(0);
+        for slot in slots {
+            let [x0, y0, x1, y1] = slot.tile_bounds;
+            if x0 > x1 {
+                continue;
+            }
+            if slot.run_idx >= u32::from(u16::MAX) - 1 {
+                return false;
+            }
+            #[allow(clippy::cast_possible_truncation)]
+            let tag = (slot.run_idx + 1) as u16;
+            for y in usize::from(y0)..=usize::from(y1) {
+                let row = y * 16;
+                for cell in &mut self.last_writer[row + usize::from(x0)..=row + usize::from(x1)] {
+                    if *cell > tag {
+                        return false;
+                    }
+                    *cell = tag;
                 }
             }
         }
@@ -1899,12 +1929,15 @@ fn rebuild_ui_mesh(
 
         // Fast path: in-place patch of only the spliced base quads when `counts_stable == true`
         // and no overlay straddles `base_z_ranges`. Validates every patched quad before mutating
-        // any run buffer so any structural/tile-boundary change aborts cleanly into a full rebuild.
+        // any run buffer so any structural change aborts cleanly into a full rebuild. A quad that
+        // leaves its tiles stays in its run while the runs still draw in paint order there.
         let mut patched_in_place = false;
         let mut patched_quad_count = 0usize;
         if can_try_patch && !overlay_straddles {
             pools.pending_patches.clear();
             let mut ok = true;
+            // A quad reached cells it was not batched for.
+            let mut moved = false;
             'validate: for range in &q.patched_ranges {
                 if range.end > q.quads.len() {
                     ok = false;
@@ -1967,8 +2000,9 @@ fn rebuild_ui_mesh(
                     let nb = tile_bounds_for_rect(bbox, inv_cell_x, inv_cell_y);
                     let ob = slot.tile_bounds;
                     if nb[0] < ob[0] || nb[1] < ob[1] || nb[2] > ob[2] || nb[3] > ob[3] {
-                        ok = false;
-                        break 'validate;
+                        // Written now, right or wrong: a failed patch builds every slot again.
+                        pools.base_slots[qi].tile_bounds = nb;
+                        moved = true;
                     }
                     let (corners, colors) = match (quad.corners, plain) {
                         (Some(c), _) => {
@@ -1997,6 +2031,9 @@ fn rebuild_ui_mesh(
                         flags: pack_quad_flags(quad),
                     });
                 }
+            }
+            if ok && moved {
+                ok = pools.packer.runs_keep_order(&pools.base_slots);
             }
             if ok {
                 patched_in_place = true;
@@ -2100,7 +2137,7 @@ fn rebuild_ui_mesh(
                             z_key: quad.z_key,
                             run_idx: u32::MAX,
                             quad_in_run: 0,
-                            tile_bounds: [0; 4],
+                            tile_bounds: NO_TILES,
                             was_solid: quad.texture.is_none(),
                             modulate: quad.blend == BlendMode::Mod,
                             has_mask: quad.mask.is_some(),
@@ -3299,9 +3336,108 @@ mod tests {
         assert_eq!(cost.rewrites, 1, "only the resized overlay run rewrites");
     }
 
+    /// Random piles of quads, some of which move every frame, patched or built whole: every quad
+    /// not clipped away is drawn where it is, and of two that overlap the later one is drawn later.
+    #[test]
+    fn moving_quads_keep_the_paint_order() {
+        let mut seed = 0x9e37_79b9u32;
+        let mut roll = move |n: u32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed % n
+        };
+        let (mut patched, mut whole) = (0, 0);
+        for _ in 0..80 {
+            let mut app = rebuild_app();
+            app.world_mut()
+                .resource_mut::<crate::ui_script::UiCostWanted>()
+                .0 = true;
+            let textures: Vec<Handle<Image>> = (0..3)
+                .map(|_| app.world_mut().resource_mut::<Assets<Image>>().add(Image::default()))
+                .collect();
+            let n = 12 + roll(30) as usize;
+            let spread = 200 + roll(900);
+            {
+                let mut q = app.world_mut().resource_mut::<UiQuads>();
+                q.quads = (0..n)
+                    .map(|i| {
+                        let at = Vec2::new(roll(spread) as f32, roll(spread * 6 / 10) as f32);
+                        UiQuad {
+                            rect: Rect::from_corners(at, at + Vec2::splat(20.0 + roll(90) as f32)),
+                            // Its number, to find it by in the vertices.
+                            uv: UvRect { corners: [[i as f32; 2]; 4] },
+                            texture: textures.get(roll(4) as usize).cloned(),
+                            clip: (roll(5) == 0)
+                                .then(|| Rect::new(0.0, 0.0, spread as f32 * 0.8, 500.0)),
+                            z_key: 10 * i as u128,
+                            ..default()
+                        }
+                    })
+                    .collect();
+                q.overlays = (0..roll(3))
+                    .map(|_| UiQuad {
+                        rect: Rect::new(0.0, 0.0, 30.0, 30.0),
+                        uv: UvRect { corners: [[-1.0; 2]; 4] },
+                        z_key: 10 * u128::from(roll(n as u32)) + 5,
+                        ..default()
+                    })
+                    .collect();
+                q.dirty = true;
+            }
+            app.update();
+            for _ in 0..25 {
+                {
+                    let mut q = app.world_mut().resource_mut::<UiQuads>();
+                    for _ in 0..=roll(4) {
+                        let i = roll(n as u32) as usize;
+                        let by = Vec2::new(roll(161) as f32 - 80.0, roll(161) as f32 - 80.0);
+                        let rect = q.quads[i].rect;
+                        q.quads[i].rect = Rect::from_corners(rect.min + by, rect.max + by);
+                        q.mark_base_patched(i..i + 1);
+                    }
+                }
+                app.update();
+                if app.world().resource::<UiMeshCost>().quads < n {
+                    patched += 1;
+                } else {
+                    whole += 1;
+                }
+                let stream = app.world().resource::<UiQuadStream>();
+                let quads = &app.world().resource::<UiQuads>().quads;
+                let window = Vec2::new(1280.0, 720.0) * 0.5;
+                let mut drawn = Vec::new();
+                for run in stream.runs.iter().filter(|r| !r.is_overlay) {
+                    let first = run.first_quad as usize * 4;
+                    for v in stream.base_verts[first..][..run.quad_count as usize * 4].chunks(4) {
+                        let i = v[0].uv[0] as usize;
+                        let at = Vec2::from(v[0].pos) + Vec2::from(run.offset);
+                        drawn.push((i, Vec2::new(at.x + window.x, window.y - at.y)));
+                    }
+                }
+                let shown = |i: usize| match quads[i].clip {
+                    Some(clip) => quads[i].rect.intersect(clip),
+                    None => quads[i].rect,
+                };
+                for (place, &(i, at)) in drawn.iter().enumerate() {
+                    assert!((shown(i).min - at).abs().max_element() < 0.01, "quad {i} at {at}");
+                    for &(before, _) in &drawn[..place] {
+                        assert!(
+                            before < i || shown(before).intersect(shown(i)).is_empty(),
+                            "{i} is drawn after {before}"
+                        );
+                    }
+                }
+                let visible = (0..n).filter(|&i| !shown(i).is_empty()).count();
+                assert_eq!(drawn.len(), visible);
+            }
+        }
+        assert!(patched > 1000 && whole > 100, "{patched} patched, {whole} built whole");
+    }
+
     /// `mark_base_patched` updates only the affected run(s) in place when geometry stays inside the
     /// quad's reserved 16×16 tile bounds, and cleanly falls back to a full rebuild when a quad
-    /// moves across a tile boundary.
+    /// moves onto one of another run that its own run would draw on the wrong side of.
     #[test]
     fn incremental_base_patch_updates_only_touched_runs_and_falls_back_on_tile_escape() {
         let mut app = rebuild_app();
