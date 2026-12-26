@@ -924,12 +924,10 @@ pub(super) fn paint_script(
                     return CacheStep::Settled(entries.len());
                 }
                 if let PaintChange::InPlace(dirty) = change {
-                    const SPLICE_MAX: usize = 1024;
                     if prev.cache_synced
                         && meta_eq
                         && !ui_diff_enabled()
                         && !dirty.is_empty()
-                        && dirty.len() <= SPLICE_MAX
                         && prev.extracted.len() == entries.len()
                         && prev.spans.len() == entries.len()
                         && prev.spans.last().copied().unwrap_or(0) as usize == quads.quads.len()
@@ -1065,14 +1063,12 @@ pub(super) fn paint_script(
                         prev.cache_synced = true;
                         return CacheStep::Settled(entries.len());
                     }
-                    const SPLICE_MAX: usize = 1024;
                     if !ui_diff_enabled()
                         && !gate_log_enabled()
                         && prev.spans.len() == prev.extracted.len()
                         && prev.spans.last().copied().unwrap_or(0) as usize == quads.quads.len()
                     {
-                        if prev.align.changed.len() + prev.align.dropped.len() <= SPLICE_MAX
-                            && !(prev.align.changed.is_empty() && prev.align.dropped.is_empty())
+                        if !(prev.align.changed.is_empty() && prev.align.dropped.is_empty())
                             && prev.align.changed
                                 .iter()
                                 .map(|&j| &entries[j])
@@ -3229,6 +3225,65 @@ mod extract_gate_tests {
                 == reference.world().resource::<UiQuads>().quads,
             "the post-deletion list equals the full conversion of the same model"
         );
+    }
+
+    /// However many entries come, go or change, only they convert.
+    #[test]
+    fn a_large_change_splices_and_matches_the_full_conversion() {
+        const BUILD: &str = r#"
+            local function grid(name, x)
+              local f = CreateFrame("Frame", name)
+              f:SetPoint("TOPLEFT", x, 0)
+              f:SetWidth(300); f:SetHeight(300)
+              f.cells = {}
+              for i = 1, 1500 do
+                local t = f:CreateTexture(nil, "ARTWORK")
+                t:SetTexture(1, 0, 0)
+                t:SetPoint("TOPLEFT", math.mod(i, 50) * 6, -math.floor(i / 50) * 6)
+                t:SetWidth(5); t:SetHeight(5)
+                f.cells[i] = t
+              end
+              return f
+            end
+            local function paint(f)
+              for i, t in ipairs(f.cells) do t:SetTexture(0, 1, i / 1500) end
+            end
+            still = grid("Still", 0)
+            many = grid("Many", 320)
+            many:Hide()
+            function show() many:Show() end
+            function recolour() paint(many) end
+        "#;
+        let mut app = app_from_script(BUILD);
+        app.world_mut()
+            .resource_mut::<crate::ui_script::UiCostWanted>()
+            .0 = true;
+        app.update();
+        let mut history = BUILD.to_string();
+        for step in ["show()", "recolour()", "many:Hide()"] {
+            app.world_mut().resource_mut::<UiQuads>().dirty = false;
+            app.world_mut()
+                .non_send_resource_mut::<UiScript>()
+                .run(step)
+                .unwrap();
+            app.update();
+            let cost = app.world().resource::<crate::ui_script::UiFrameCost>();
+            assert!(
+                (1500..1600).contains(&cost.spliced.max(cost.dropped)),
+                "{step}: the grid alone converts (spliced={}, dropped={})",
+                cost.spliced,
+                cost.dropped
+            );
+            history.push_str(step);
+            history.push('\n');
+            let mut reference = app_from_script(&history);
+            reference.update();
+            assert!(
+                app.world().resource::<UiQuads>().quads
+                    == reference.world().resource::<UiQuads>().quads,
+                "{step}: the spliced list equals the full conversion"
+            );
+        }
     }
 
     /// The held quads were rasterized under the old seam, so a resize takes the full path.
