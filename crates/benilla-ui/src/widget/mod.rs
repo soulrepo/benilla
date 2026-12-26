@@ -669,6 +669,21 @@ impl WidgetArena {
             .map(|(index, generation, f)| (FrameHandle { index, generation }, f))
     }
 
+    /// The visible frames of [`Self::iter_frames`], in its order, the others not loaded.
+    pub(crate) fn visible_frames(&self) -> impl Iterator<Item = (FrameHandle, &Frame)> + '_ {
+        self.visible_bits.iter().enumerate().flat_map(move |(at, &word)| {
+            let mut left = word;
+            std::iter::from_fn(move || {
+                let bit = (left != 0).then(|| left.trailing_zeros())?;
+                left &= left - 1;
+                let index = at as u32 * 64 + bit;
+                let slot = &self.frames.slots[index as usize];
+                let handle = FrameHandle { index, generation: slot.generation };
+                Some((handle, slot.value.as_ref().expect("a visible frame is live")))
+            })
+        })
+    }
+
     /// Every live frame, mutably, for [`Frame::kind_state`].
     pub fn iter_frames_mut(&mut self) -> impl Iterator<Item = (FrameHandle, &mut Frame)> + '_ {
         self.paint_full_dirty = true;

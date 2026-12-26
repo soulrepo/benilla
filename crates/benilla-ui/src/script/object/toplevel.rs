@@ -136,8 +136,8 @@ pub(in crate::script) fn refresh_overlap_bits(model: &mut Model) {
     // The shown frames of the dirty strata with a rect, gathered once for every toplevel's scan.
     let shown: Vec<(FrameHandle, crate::order::Strata, u16, Rect)> = model
         .arena
-        .iter_frames()
-        .filter(|(_, f)| f.effective_visible && in_dirty(f))
+        .visible_frames()
+        .filter(|(_, f)| in_dirty(f))
         .filter_map(|(h, f)| Some((h, f.strata, f.level, *model.frame_rects.get(&h)?)))
         .collect();
     for t in tops {

@@ -521,6 +521,8 @@ fn the_visible_bits_follow_the_frames() {
             hidden_seen += u32::from(!visible);
             assert_eq!(a.visible_bit(h), visible);
         }
+        let scan: Vec<_> = a.iter_frames().filter(|(_, f)| f.effective_visible).map(|(h, _)| h).collect();
+        assert_eq!(a.visible_frames().map(|(h, _)| h).collect::<Vec<_>>(), scan);
         assert_eq!(a.destroyed(), dead);
     }
     assert!(hidden_seen > 1000 && dead > 300, "{hidden_seen} hidden, {dead} destroyed");
