@@ -42,6 +42,7 @@ impl WidgetArena {
             }
         }
         f.effective_visible = true;
+        self.set_visible_bit(h, true);
         if paint_effect {
             self.mark_paint_dirty(h);
             self.relink_paint(h);
@@ -76,6 +77,7 @@ impl WidgetArena {
                 if let KindState::Model(m) = &mut f.kind_state {
                     m.release_on_hide();
                 }
+                self.set_visible_bit(h, false);
                 if paint_effect {
                     self.mark_paint_dirty(h);
                     // Non-ScrollFrame hides are handled incrementally by tombstoning the hidden

@@ -430,6 +430,9 @@ pub(crate) struct Model {
     pub(crate) scripts: FastHashMap<FrameHandle, FastHashSet<&'static str>>,
     /// Frames with an `OnUpdate` script, kept by `SetScript`, from which the update walk starts.
     pub(crate) on_update_frames: Vec<FrameHandle>,
+    /// [`WidgetArena::destroyed`](crate::widget::WidgetArena) when dead handles last left
+    /// [`Self::on_update_frames`].
+    pub(crate) on_update_destroyed: u64,
     /// Bumped each time a frame joins [`Self::on_update_frames`], so the walk notices a frame that
     /// gains an `OnUpdate` before its turn.
     pub(crate) on_update_joins: u64,
@@ -1529,6 +1532,7 @@ impl Model {
             region_by_name: HashMap::new(),
             scripts: FastHashMap::default(),
             on_update_frames: Vec::new(),
+            on_update_destroyed: 0,
             on_update_joins: 0,
             on_size_changed_frames: Vec::new(),
             on_update_model_frames: Vec::new(),

@@ -478,6 +478,54 @@ fn a_region_leaving_its_parent_empties_the_kind_slot_that_held_it() {
     assert_eq!((s.checked_tex, s.normal), (None, None));
 }
 
+/// [`WidgetArena::visible_bit`] answers what [`Frame::effective_visible`] holds, through every way
+/// a frame comes, shows, hides, moves and goes, a reused index included.
+#[test]
+fn the_visible_bits_follow_the_frames() {
+    let mut a = arena();
+    let mut live: Vec<FrameHandle> = Vec::new();
+    let mut dead = 0u64;
+    let mut seed = 7u64;
+    let mut roll = |n: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % n as u64) as usize
+    };
+    let kinds = [FrameKind::Frame, FrameKind::StatusBar, FrameKind::EditBox, FrameKind::Model];
+    let mut hidden_seen = 0;
+    for _ in 0..6000 {
+        let what = roll(20);
+        if live.len() < 4 || what < 6 {
+            let parent = (!live.is_empty() && roll(4) > 0).then(|| live[roll(live.len())]);
+            live.push(a.create(kinds[roll(kinds.len())], None, parent));
+        } else if what < 16 {
+            a.set_shown(live[roll(live.len())], roll(2) == 0);
+        } else if what < 18 {
+            let (h, p) = (live[roll(live.len())], live[roll(live.len())]);
+            let mut up = Some(p);
+            while up.is_some() && up != Some(h) {
+                up = a.frame(up.unwrap()).unwrap().parent;
+            }
+            if up.is_none() {
+                a.set_parent(h, Some(p));
+            }
+        } else {
+            a.destroy(live[roll(live.len())]);
+            let before = live.len();
+            live.retain(|&h| a.frame(h).is_some());
+            dead += (before - live.len()) as u64;
+        }
+        for &h in &live {
+            let visible = a.frame(h).unwrap().effective_visible;
+            hidden_seen += u32::from(!visible);
+            assert_eq!(a.visible_bit(h), visible);
+        }
+        assert_eq!(a.destroyed(), dead);
+    }
+    assert!(hidden_seen > 1000 && dead > 300, "{hidden_seen} hidden, {dead} destroyed");
+}
+
 // ── Region places ────────────────────────────────────────────────────────────────────────────
 
 /// A renumber at the key's cap keeps the registration order, not the list order: a region

@@ -87,11 +87,8 @@ impl UiScript {
             let (renumbers, mut joins) = {
                 let mut model = self.model_mut();
                 // `SetScript` keeps the OnUpdate list; a destroyed frame's handle compacts out here.
-                if model
-                    .on_update_frames
-                    .iter()
-                    .any(|&h| model.arena.frame(h).is_none())
-                {
+                if model.on_update_destroyed != model.arena.destroyed() {
+                    model.on_update_destroyed = model.arena.destroyed();
                     let arena = &model.arena;
                     let live: Vec<FrameHandle> = model
                         .on_update_frames
@@ -110,6 +107,9 @@ impl UiScript {
                     .chain(model.arena.walked_kinds())
                     .chain(&sc.plates)
                 {
+                    if !model.arena.visible_bit(h) {
+                        continue;
+                    }
                     if let Some(f) = model.arena.frame(h).filter(|f| f.effective_visible) {
                         if sc.seen.insert(h) {
                             let place = (f.strata as u8, f.level, 0, u64::from(f.insertion_seq));

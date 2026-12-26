@@ -375,6 +375,11 @@ pub struct WidgetArena {
     tooltip_kinds: Vec<FrameHandle>,
     /// The live Minimaps, kept the same way, for the containment, zoom and arrow-facing feeds.
     minimap_kinds: Vec<FrameHandle>,
+    /// Which frames are visible ([`Frame::effective_visible`]), a bit per arena index, so a sweep
+    /// over many frames passes a hidden one without loading it.
+    visible_bits: Vec<u64>,
+    /// How many frames were ever destroyed.
+    destroyed: u64,
     /// The live EditBoxes, kept the same way, for the resize re-seat (`reseat_resized`).
     editbox_kinds: Vec<FrameHandle>,
     /// The live MessageFrames and ScrollingMessageFrames, kept the same way, so post-resolve and
@@ -445,6 +450,8 @@ impl WidgetArena {
             walked_kinds: Vec::new(),
             tooltip_kinds: Vec::new(),
             minimap_kinds: Vec::new(),
+            visible_bits: Vec::new(),
+            destroyed: 0,
             editbox_kinds: Vec::new(),
             message_kinds: Vec::new(),
             toplevels: Vec::new(),
@@ -464,6 +471,34 @@ impl WidgetArena {
     /// The frames whose kind has an update of its own in the walk ([`FrameKind::kind_update`]).
     pub fn walked_kinds(&self) -> &[FrameHandle] {
         &self.walked_kinds
+    }
+
+    /// Whether the frame at this handle's index is visible. For a dead handle the answer may be
+    /// another frame's, so a `true` is checked against [`Self::frame`].
+    #[inline]
+    pub(crate) fn visible_bit(&self, h: FrameHandle) -> bool {
+        self.visible_bits
+            .get(h.index as usize / 64)
+            .is_some_and(|word| word & (1 << (h.index % 64)) != 0)
+    }
+
+    /// Follows every write of [`Frame::effective_visible`].
+    fn set_visible_bit(&mut self, h: FrameHandle, on: bool) {
+        let word = h.index as usize / 64;
+        if word >= self.visible_bits.len() {
+            self.visible_bits.resize(word + 1, 0);
+        }
+        let bit = 1 << (h.index % 64);
+        if on {
+            self.visible_bits[word] |= bit;
+        } else {
+            self.visible_bits[word] &= !bit;
+        }
+    }
+
+    /// How many frames were ever destroyed; equal counts mean no live handle went dead.
+    pub(crate) fn destroyed(&self) -> u64 {
+        self.destroyed
     }
 
     /// The toplevel frames, and any whose toplevel bit was cleared since.
@@ -865,6 +900,7 @@ impl WidgetArena {
         let (strata, level) = (frame.strata, frame.level);
         let (index, generation) = self.frames.insert(frame);
         let handle = FrameHandle { index, generation };
+        self.set_visible_bit(handle, visible);
         if visible {
             self.link_bound(strata, level);
             if let Some(log) = &mut self.link_log {
@@ -947,6 +983,8 @@ impl WidgetArena {
         let parent = frame.parent;
         let name = frame.name.clone();
         // Each recursive call removes its own handle, so the registries hold no dead frame.
+        self.destroyed += 1;
+        self.set_visible_bit(h, false);
         self.model_kinds.retain(|&t| t != h);
         self.walked_kinds.retain(|&t| t != h);
         self.tooltip_kinds.retain(|&t| t != h);
